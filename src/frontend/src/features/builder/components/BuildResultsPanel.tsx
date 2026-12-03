@@ -17,7 +17,6 @@ import {
 import { BuildSummary } from '../../../api/pipeline';
 import { publishApi } from '../../../api/governance';
 import { publishWithDomain } from './publishFlow';
-import IssuesDrawer from './IssuesDrawer';
 import QualityPanel from './QualityPanel';
 import AxiomDrawer from './AxiomDrawer';
 import DecoConstellation from '../../../components/DecoConstellation';
@@ -26,7 +25,6 @@ import { ReadOutlined } from '@ant-design/icons';
 interface Props {
   projectId: number;
   summary: BuildSummary;
-  checks?: BuildSummary['checks'];
   /** 已发布时的版本号（展示"已发布 vN"标签） */
   publishedVersionNo?: number | null;
   /** 项目是否已有知识域：false 时直接弹选择器，不再发一次注定 400 的探测请求 */
@@ -34,10 +32,9 @@ interface Props {
   onPublishedChange?: () => void;
 }
 
-const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publishedVersionNo, hasDomain, onPublishedChange }) => {
+const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersionNo, hasDomain, onPublishedChange }) => {
   const navigate = useNavigate();
   const [publishing, setPublishing] = useState(false);
-  const [issuesOpen, setIssuesOpen] = useState(false);
   const [axiomOpen, setAxiomOpen] = useState(false);
   // 发布状态以后端 is_published 为准；版本号仅取自 publication 快照供展示
   // （单看版本号会把"刚入库的 schema/full 快照"误判成已发布——2026-11-06 实测修复）
@@ -84,11 +81,8 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publis
     { title: '实例', value: summary.instances.total, c: '#2F62D8', t: 'rgba(91,141,239,0.16)', icon: <ClusterOutlined /> },
     { title: '公理', value: summary.axioms.total, c: '#B8790F', t: 'rgba(242,185,80,0.24)', icon: <SafetyCertificateOutlined /> },
   ];
-  const checkOk = !checks || checks.error_count === 0;
   // R27：映射模板命中 / 机器诊断（有数据才展示这一行）
-  const issuesTotal = Number(summary.issues_summary?.total || 0);
-  const issuesBySeverity = summary.issues_summary?.by_severity || {};
-  const showQualityStrip = !!(summary.mapping_template_hits || issuesTotal);
+  const showQualityStrip = !!summary.mapping_template_hits;
 
   return (
     <Card size="small"
@@ -194,13 +188,6 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publis
       {showQualityStrip && (
         <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#8A94AB]">
           {summary.mapping_template_hits ? <span>映射模板命中 <b style={{ color: '#6D3FD8' }}>{summary.mapping_template_hits}</b>（零 LLM 复用）</span> : null}
-          {issuesTotal ? (
-            <Button type="link" size="small" className="!p-0 !h-auto !text-[12px]"
-                    onClick={() => setIssuesOpen(true)}>
-              机器诊断 {issuesTotal} 条
-              {issuesBySeverity.warning ? `（警告 ${issuesBySeverity.warning}）` : ''}
-            </Button>
-          ) : null}
         </div>
       )}
       {/* R28：骨架演化摘要（新增自动、冲突/待移除进审核） */}
@@ -233,21 +220,8 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publis
         );
       })()}
       {/* R27：本体质量评估（构建后展示，指标口径与记分卡一致） */}
-      <QualityPanel projectId={projectId} axiomTotal={summary.axioms?.total}
-                    issuesTotal={issuesTotal}
-                    onOpenIssues={() => setIssuesOpen(true)} />
-      {/* 质量自检行只保留"有问题"态（2026-11-26）：「机检通过」这类常态提示不再展示 */}
-      {checks && !checkOk && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
-          <span className="flex items-center gap-1.5" style={{ color: '#B42318' }}>
-            <span className="h-[7px] w-[7px] flex-none rounded-full"
-                  style={{ background: '#F2685C', boxShadow: '0 0 6px rgba(242,104,92,0.75)' }} />
-            {`机检 ${checks.error_count} 处问题（发布会被拦截）`}
-          </span>
-        </div>
-      )}
-      <IssuesDrawer projectId={projectId} open={issuesOpen}
-                    onClose={() => setIssuesOpen(false)} />
+      <QualityPanel projectId={projectId} axiomTotal={summary.axioms?.total} />
+
       <AxiomDrawer projectId={projectId} open={axiomOpen}
                    onClose={() => setAxiomOpen(false)} />
       <style>{`

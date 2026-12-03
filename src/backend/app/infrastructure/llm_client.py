@@ -1484,7 +1484,8 @@ class LLMClient:
 
     @_limit_llm_concurrency
     def call_llm_stream(self, system_prompt: str, user_prompt: str,
-                        timeout: Optional[float] = None) -> Iterator[str]:
+                        timeout: Optional[float] = None,
+                        max_tokens: int = 2200) -> Iterator[str]:
         """流式文本生成（M5 问答 SSE，07 §4）：逐 delta 产出 content 片段。
 
         与 call_llm_text 不同：不重试（中途重试会导致已发出的 token 重复）、
@@ -1498,7 +1499,7 @@ class LLMClient:
             ],
             "temperature": 0.1,
             "stream": True,
-            "max_tokens": 8000,
+            "max_tokens": max_tokens,
         }
         # 关思考方言与 call_llm_text 同款（QA 流式此前漏接——方舟 glm-5-3-flash
         # 思考间歇性吞掉全部输出预算 → 0 chunk 空壳响应，346 实测 153s 零 token）
@@ -1544,7 +1545,8 @@ class LLMClient:
     @_profile_llm_call
     def call_llm_text(self, system_prompt: str, user_prompt: str, max_retries: int = 3, stream: Optional[bool] = None,
                       timeout: Optional[float] = None, task_id: Optional[str] = None,
-                      temperature: Optional[float] = None) -> Dict[str, Any]:
+                      temperature: Optional[float] = None,
+                      max_tokens: int = 16000) -> Dict[str, Any]:
         from app.infrastructure.task_manager import task_manager
         model_name = getattr(self, 'model', 'unknown-model')
         call_start_time = time.time()
@@ -1570,7 +1572,7 @@ class LLMClient:
                     ],
                     "temperature": temperature if temperature is not None else 0.1,
                     "stream": stream,
-                    "max_tokens": 16000,
+                    "max_tokens": max_tokens,
                     "stop": ["</s>", "\n\n\n"]
                 }
 

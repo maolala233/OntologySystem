@@ -100,12 +100,19 @@ def _keyword_chunk_evidence(db: Session, project_id: int, question: str,
                         UploadedDocument.deleted_at.is_(None)).all())
     except Exception:  # noqa: BLE001
         return ""
-    scored: list[tuple[int, int, str]] = []
+    # 中文问题没有空格：再用问题字符二元组做相关性加权，避免多个切片
+    # 命中同样的 1-2 个类名时按切片序号误选（会漏掉含“反馈/统计”的正文）。
+    q_bigrams = {q[i:i + 2] for i in range(len(q) - 1)
+                 if all("\u4e00" <= ch <= "\u9fff" for ch in q[i:i + 2])}
+    scored: list[tuple[float, int, str]] = []
     for text, idx, fname in rows:
         t = str(text or "")
-        hits = sum(1 for term in terms if term in t)
-        if hits:
-            scored.append((hits, idx or 0, f"【原文 {fname} 第{(idx or 0) + 1}段】\n{t[:per_chunk_chars]}"))
+        term_hits = sum(1 for term in terms if term in t)
+        if not term_hits:
+            continue
+        bigram_hits = sum(1 for bg in q_bigrams if bg in t)
+        score = term_hits * 3 + min(bigram_hits, 30) / 10
+        scored.append((score, idx or 0, f"【原文 {fname} 第{(idx or 0) + 1}段】\n{t[:per_chunk_chars]}"))
     scored.sort(key=lambda x: (-x[0], x[1]))
     return "\n---\n".join(x[2] for x in scored[:max_chunks])
 
@@ -352,7 +359,7 @@ def cq_eval_fingerprint(db: Session, project_id: int) -> str:
         "cqs": [[str(c.question or ""), str(getattr(c, "sparql", "") or "")]
                 for c in cqs],
         # 判定口径版本：加入「答对答全」复核后，旧缓存（无 answer/missing）必须失效
-        "judge": "llm_answer_v7",
+        "judge": "llm_answer_v8",
     }
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True)
                           .encode("utf-8")).hexdigest()

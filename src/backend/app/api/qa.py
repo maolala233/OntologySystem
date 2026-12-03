@@ -99,7 +99,7 @@ def _sources_out(result: QAResult) -> list[dict]:
 
 class QaRequest(BaseModel):
     question: str = Field(min_length=1, max_length=MAX_QUESTION_LEN)
-    top_k: int = 12
+    top_k: int = Field(default=12, ge=1, le=30)
     use_graph: bool = True
     use_inferred: bool = True  # 注入语义推理引用（来源标注区分，不与事实混排）
     stream: bool = True

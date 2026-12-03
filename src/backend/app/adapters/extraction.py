@@ -1487,14 +1487,17 @@ ASSEMBLE_SYSTEM_PROMPT = (
     "锚点，删掉会导致整份文档抽不出实例；只有取值全是属性值/状态词的列名才可删；\n"
     "3. label/parent/into 必须逐字取自类清单；\n"
     "4. 每条动作给出业务依据（reason），拿不准就不要动——宁少勿多；\n"
-    "5. 顶层若缺领域根类概念，可把相互孤立的类归到清单中已有的最通用类下，不要造新根。\n"
+    "5. 顶层若缺领域根类概念，可把相互孤立的类归到清单中已有的最通用类下，不要造新根；\n"
+    "6. 窄类/文档结构类治理（重要）：类名以「表」「清单」「列表」「模板」「字段」结尾，\n"
+    "   或只是表格标题/页面栏目/操作项时，不是独立业务事物——有上位类就 merge_alias 并入上位类，\n"
+    "   无上位类且无实例、无关系连接才 remove_class；但规则 2 的数据行主体类必须保留。\n"
     "只输出一个 JSON 对象，结构严格遵循给定的 JSON Schema。"
 )
 
-_ASSEMBLY_MAX_CLASSES = 150
-_ASSEMBLY_MAX_CHARS = 12000   # 类清单部分预算（对齐 pipeline_selfcheck 素材预算口径）
+_ASSEMBLY_MAX_CLASSES = 300
+_ASSEMBLY_MAX_CHARS = 24000   # 类清单部分预算（对齐 pipeline_selfcheck 素材预算口径）
 _ASSEMBLY_EXCERPT_CHARS = 8000  # 文档摘录部分预算（列名+内容抽样）
-_ASSEMBLY_MAX_ACTIONS = 60
+_ASSEMBLY_MAX_ACTIONS = 120
 _ASSEMBLY_DEF_CHARS = 40
 
 

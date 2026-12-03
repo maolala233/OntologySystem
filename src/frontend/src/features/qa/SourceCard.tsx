@@ -16,7 +16,7 @@
 import { Button } from 'antd';
 import { FileTextOutlined } from '@ant-design/icons';
 import type { QaSource } from '../../api/qa';
-import { cleanQuote, classSummaryLine, toCitationMarkdown } from './quoteText';
+import { cleanQuote, ontologyCitationView, toCitationMarkdown } from './quoteText';
 import MarkdownAnswer from './MarkdownAnswer';
 import Tip from '../../shared/Tip';
 
@@ -37,7 +37,7 @@ export const EVIDENCE_KIND_LABEL: Record<string, string> = {
     rule: '业务规则',
     inference: '语义推理',
     document: '文档证据',
-    tool: '工具查询',
+    tool: '图谱查询',
 };
 
 const KIND_BY_REF: Record<string, string> = {
@@ -79,7 +79,16 @@ export function tripleTitle(source: QaSource): { subject: string; predicate: str
     const hierarchy = HIERARCHY_PREDICATE[predicate];
     if (hierarchy) {
         if (subject === tail) return null;  // instance_of 自指：标题没有增量信息
+        // 聚合的“类下有哪些数据”：别写成「AB能力 属于类 共 6 个主体」
+        if (source.object_count && predicate === 'instance_of') {
+            return { subject, predicate: '下登记了', tail: `${source.object_count} 条数据`, plain: true };
+        }
         return { subject, predicate: hierarchy, tail, plain: true };
+    }
+    if (source.object_count) {
+        // 聚合关系事实：把「—[谓词]→ 共 N 个」翻成业务语序
+        return { subject, predicate: predicate || '关联到',
+                 tail: `${source.object_count} 个${source.object || '对象'}` };
     }
     return { subject, predicate, tail };
 }
@@ -93,11 +102,12 @@ export default function SourceCard({ index, source, highlighted }: {
         if (source.doc_url) window.open(source.doc_url, '_blank');
     };
 
-    const isNodeList = source.ref_type === 'graph_node';
+    // 本体类引用（图谱清单/确定性查询）走「标题 + markdown 列表」，
+    // 不再把 query_facts 参数、长串实例分布直接糊给用户
+    const isOntologyStructured = source.ref_type === 'graph_node' || source.ref_type === 'tool_query';
+    const ontologyView = isOntologyStructured ? ontologyCitationView(source.quote, source.ref_type) : null;
     const quote = cleanQuote(source.quote);
-    // 图节点清单引用 → 摘要行 + 实例列表分块；其余类型统一走 markdown
-    const cls = isNodeList ? classSummaryLine(quote) : null;
-    const md = cls ? '' : toCitationMarkdown(source.quote);
+    const md = ontologyView ? '' : toCitationMarkdown(source.quote);
 
     // 高亮：正文角标点过来时左侧亮一条品牌竖条 + 一层淡底（inset 阴影，不占布局宽度）
     const cardCls = highlighted
@@ -142,13 +152,16 @@ export default function SourceCard({ index, source, highlighted }: {
                     <span className="text-[#3B4A63]">{triple.tail}</span>
                 </div>
             )}
-            {cls ? (
-                /* 图节点清单：摘要行粗体 + 实例列表；列表过长时卡内滚动 */
+            {ontologyView ? (
+                /* 本体结构化引用：标题 + markdown 列表；长列表卡内滚动 */
                 <div className="pl-1">
-                    <div className="font-medium leading-[1.7] text-[#3B4A63]">{cls.summary}</div>
-                    {cls.rest && (
-                        <div className="mt-0.5 max-h-[360px] overflow-auto whitespace-pre-wrap leading-[1.7] text-[#52607A]">
-                            {cls.rest}
+                    {ontologyView.title && (
+                        <div className="font-medium leading-[1.7] text-[#3B4A63]">{ontologyView.title}</div>
+                    )}
+                    {ontologyView.rest && (
+                        <div className="mt-0.5 max-h-[360px] overflow-auto pl-1">
+                            <MarkdownAnswer content={toCitationMarkdown(ontologyView.rest)}
+                                            sourceCount={0} onCite={() => {}} dense citations={false} />
                         </div>
                     )}
                 </div>

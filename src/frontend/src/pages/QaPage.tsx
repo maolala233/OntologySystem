@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { message, notifyError } from '../shared/feedback';
-import { Button, Input, Popconfirm, Select, Tag } from 'antd';
+import { Button, Input, Popconfirm, Segmented, Select, Tag, Tooltip } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import { QA_LAST_PROJECT_ID_KEY } from '../shared/keys';
 import BrandMark from '../components/BrandMark';
@@ -135,6 +135,8 @@ export default function QaPage() {
     // 项目列表未回来前不展示「还没有可用项目」，否则空状态先错后对、整体跳一下
     const [projectsLoading, setProjectsLoading] = useState(true);
     const [projectId, setProjectId] = useState<number | null>(null);
+    // 检索方式：本体增强（图谱事实+规则+原文） / 仅文档（向量+关键词原文）
+    const [retrievalMode, setRetrievalMode] = useState<'graph' | 'docs'>('graph');
     const [models, setModels] = useState<QaModelItem[]>([]);
     const [modelId, setModelId] = useState<number | null>(null);
 
@@ -484,6 +486,8 @@ export default function QaPage() {
                     signal: controller.signal,
                     conversation_id: convId,
                     model_config_id: modelId,
+                    use_graph: retrievalMode === 'graph',
+                    use_inferred: retrievalMode === 'graph',
                 },
             );
             // 正常结束但没有 done 帧：补刷缓冲区尾部
@@ -509,7 +513,7 @@ export default function QaPage() {
             setBusy(false);
             abortRef.current = null;
         }
-    }, [question, projectId, activeConvId, modelId, loadConversations, scheduleFlush, flushTokens, clearTokenFlush]);
+    }, [question, projectId, activeConvId, modelId, retrievalMode, loadConversations, scheduleFlush, flushTokens, clearTokenFlush]);
 
     // 停止生成：中断 SSE 请求；已产出的部分回答保留，本轮标记「已停止」
     const stop = useCallback(() => {
@@ -920,6 +924,21 @@ export default function QaPage() {
                                         }))}
                                         notFoundContent={<span className="text-xs text-[#66738F]">暂无可用模型，请在管理后台「模型配置」添加</span>}
                                     />
+                                </div>
+                                <span className="mx-1 h-4 w-px shrink-0 bg-[#E4EBF7]" aria-hidden />
+                                <div className="flex min-w-0 items-center gap-1.5 px-1">
+                                    <span className="shrink-0 text-[13px] font-semibold text-[#3D4B66]">检索方式</span>
+                                    <Tooltip title="本体增强：图谱事实/规则与原文一起检索；仅文档：只看向量+关键词原文。可对比同一问题的差异。">
+                                        <Segmented
+                                            size="small"
+                                            value={retrievalMode}
+                                            onChange={(v) => setRetrievalMode(v as 'graph' | 'docs')}
+                                            options={[
+                                                { label: '本体增强', value: 'graph' },
+                                                { label: '仅文档', value: 'docs' },
+                                            ]}
+                                        />
+                                    </Tooltip>
                                 </div>
                             </div>
                         </div>

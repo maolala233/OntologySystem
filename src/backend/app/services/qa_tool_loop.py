@@ -90,7 +90,7 @@ def _normalize_qa_args(args: dict | None) -> dict:
 
 
 def run_qa_tool_loop(db: Session, project_id: int, question: str, llm,
-                     max_rounds: int = 2) -> dict:
+                     max_rounds: int = 1) -> dict:
     """返回 {observations, calls, prefetch_complete}；失败不阻断问答主链路。"""
     observations: list[dict] = []
     calls: list[dict] = []

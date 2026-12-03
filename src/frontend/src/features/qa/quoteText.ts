@@ -95,3 +95,33 @@ export function toCitationMarkdown(raw: string | undefined | null): string {
     }
     return out.join('\n').trim();
 }
+
+/** 本体类引用的展示视图：首行作人话标题，正文转 markdown 列表。 */
+export function ontologyCitationView(raw: string | undefined | null,
+                                     refType: string): { title: string; rest: string } | null {
+    const q = cleanQuote(raw);
+    if (!q) return null;
+    const lines = q.split('\n');
+    if (refType === 'tool_query') {
+        if (q.startsWith('确定性图谱查询：')) {
+            return { title: lines[0], rest: lines.slice(1).join('\n') };
+        }
+        if (q.startsWith('query_facts(')) {
+            const idx = q.indexOf('\n');
+            if (idx > 0) return { title: '图谱查询结果', rest: q.slice(idx + 1) };
+        }
+        return null;
+    }
+    if (refType === 'graph_node') {
+        const old = classSummaryLine(q);
+        if (old) return { title: old.summary, rest: old.rest };
+        const idx = q.indexOf('\n');
+        if (idx > 0) {
+            const first = lines[0].trim();
+            if (first.endsWith('：') || first.startsWith('「') || first.startsWith('全图数据概览')) {
+                return { title: first.replace(/：$/, ''), rest: lines.slice(1).join('\n') };
+            }
+        }
+    }
+    return null;
+}

@@ -354,18 +354,8 @@ const SkeletonManagementPage: React.FC = () => {
                             label: '粘贴 JSON',
                             children: (
                                 <div>
-                                    <div className="mb-2 flex items-center justify-between gap-3 text-xs" style={{ color: '#8A94AB' }}>
-                                        <span>粘贴大模型生成的骨架 JSON（classes / object_properties / datatype_properties）。</span>
-                                        <Button size="small" onClick={() => void navigator.clipboard.writeText(
-                                            '你是本体建模助手。请只输出一个 JSON 对象：'
-                                            + '{"classes":[{"label":"类名","definition":"定义","parent":"父类或空",'
-                                            + '"properties":[{"name":"属性名","data_type":"string|integer|float|boolean|date|enum",'
-                                            + '"enum_values":["..."],"required":false}]}],'
-                                            + '"object_properties":[{"label":"关系名","domain":"起点类","range":"终点类"}]}。'
-                                            + '使用简体中文命名；parent/domain/range 必须在 classes 中；只输出 JSON。',
-                                        ).then(() => message.success('提示词已复制')).catch(() => message.warning('复制失败'))}>
-                                            复制提示词
-                                        </Button>
+                                    <div className="mb-2 text-xs" style={{ color: '#8A94AB' }}>
+                                        粘贴大模型生成的骨架 JSON（classes / object_properties / datatype_properties）。
                                     </div>
                                     <Input.TextArea rows={16} value={jsonText}
                                                     onChange={(e) => setJsonText(e.target.value)}

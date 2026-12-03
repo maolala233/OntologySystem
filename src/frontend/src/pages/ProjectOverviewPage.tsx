@@ -682,7 +682,7 @@ const ProjectOverviewPage: React.FC = () => {
                                      onChanged={bumpPipelineSignal} />
 
                     {!building && summary && summary.schema.classes_total > 0 && (
-                        <BuildResultsPanel projectId={pid} summary={summary} checks={summary.checks}
+                        <BuildResultsPanel projectId={pid} summary={summary}
                                            publishedVersionNo={publishedVersionNo}
                                            // 项目元数据还没回来时传 undefined：退回探测逻辑，避免误弹选择器
                                            hasDomain={projectReady ? !!domainName : undefined}

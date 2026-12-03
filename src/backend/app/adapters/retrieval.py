@@ -95,6 +95,25 @@ def _milvus_expr(query: RetrievalQuery) -> str:
     return expr
 
 
+
+
+def _label_parts(label: str) -> list[str]:
+    """实体/类名的可匹配片段：全名 + 括号/连字符/斜杠等分隔出的业务片段。
+
+    "电商管家系统-EMSS（一页纸运维V2.0）" → 电商管家系统 / EMSS / 一页纸运维V2.0。
+    跨文档问答常只写系统缩写（EMSS/GTM），整名不在问题里，需要片段级链接。
+    """
+    raw = str(label or "").strip()
+    if not raw:
+        return []
+    parts = [raw]
+    for token in re.split(r"[\s\-_/（）()\[\]【】·:：,，、|]+", raw):
+        token = token.strip()
+        if len(token) >= 3 and token not in parts:
+            parts.append(token)
+    return parts
+
+
 def _match_entities(db: Session, query: RetrievalQuery) -> list[Entity]:
     """问题与候选实体加权匹配（EvoOntology browse 打分思想）：
     label/别名整词命中（5+，长名更特异加分）> 属性值命中（4，编码/编号级锚点）。
@@ -119,6 +138,12 @@ def _match_entities(db: Session, query: RetrievalQuery) -> list[Entity]:
             n = (name or "").strip().lower()
             if len(n) >= 2 and n in ql:
                 best = max(best, 5.0 + min(len(n), 20) / 20.0)
+            else:
+                # 整名不命中时按片段链接（EMSS/GTM 这类缩写）
+                for part in _label_parts(name):
+                    pn = part.lower()
+                    if len(pn) >= 3 and pn in ql:
+                        best = max(best, 4.5 + min(len(pn), 20) / 40.0)
         if best == 0.0:
             # 属性值锚点：值长 ≥4（排除"已接入"/评级"A"这类低区分度值）
             for v in (e.props or {}).values():
@@ -154,6 +179,11 @@ def _match_class_labels(db: Session, query: RetrievalQuery) -> list[str]:
             n = (name or "").strip().lower()
             if len(n) >= 2 and n in ql:
                 scored.append((min(len(n), 20) / 20.0, c.label))
+                break
+            part_hit = next((part for part in _label_parts(name)
+                             if len(part) >= 3 and part.lower() in ql), None)
+            if part_hit:
+                scored.append((min(len(part_hit), 20) / 30.0, c.label))
                 break
     scored.sort(key=lambda t: t[0], reverse=True)
     return [label for _s, label in scored[:2]]
@@ -282,8 +312,8 @@ def _prop_distribution_sources(db: Session, query: RetrievalQuery) -> list[Retri
                     doc_file="本体图谱",
                     # cap=4000：成员清单与表格枚举同待遇（默认 1500 会截断长名单）
                     quote=_quote_clip(
-                        f"「{label}」共 {len(insts)} 个实例的属性分布"
-                        f"（按登记属性聚合）：{'；'.join(dist_parts[:3])}",
+                        f"「{label}」属性分布：共 {len(insts)} 条实例\n"
+                        + "\n".join(f"- {part}" for part in dist_parts[:3]),
                         cap=4000),
                     ref_type="graph_node",
                     score=0.93,
@@ -406,9 +436,8 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
                 pv = "；".join(f"{k}={v}" for k, v in list((e.props or {}).items())[:3]
                               if v not in (None, ""))
                 items.append(e.label + (f"（{pv}）" if pv else ""))
-            body = "；".join(items)
         else:
-            body = "、".join(e.label for e in insts)
+            items = [e.label for e in insts]
         # 来源文档分布（provenance 有数据才带；MVP 直落项目无溯源则跳过）——
         # 让 LLM 能解释口径构成（"152 来自基线 + 30 来自梳理"）而不只是念总数
         doc_part = ""
@@ -438,7 +467,9 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
             logger.warning(f"[retrieval] 类 {label} 来源分布查询失败：{e}")
         out.append(RetrievedSource(
             doc_file="本体图谱",
-            quote=_quote_clip(f"「{label}」类共 {len(insts)} 个实例{doc_part}：{body}"),
+            quote=_quote_clip(
+                f"「{label}」实例清单：共 {len(insts)} 条{doc_part}\n"
+                + "\n".join(f"- {item}" for item in items)),
             ref_type="graph_node",
             score=0.95,
             evidence_kind="fact",
@@ -481,8 +512,8 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
                             # cap=4000：成员清单型引用与表格枚举同待遇——1500 默认
                             # 上限会把 51 个成员名截到前 7 个，模型又数可见项（349）
                             quote=_quote_clip(
-                                f"「{label}」共 {len(insts)} 个实例的属性分布"
-                                f"（按登记属性聚合）：{';'.join(dist_parts[:3])}",
+                                f"「{label}」属性分布：共 {len(insts)} 条实例\n"
+                                + "\n".join(f"- {part}" for part in dist_parts[:3]),
                                 cap=4000),
                             ref_type='graph_node',
                             score=0.93,
@@ -517,7 +548,7 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
                         return f"{lab} {cnt} 个"
                     srcs = "、".join(f"{fn} {c} 个" for fn, c in sorted(dd.items(), key=lambda x: -x[1])[:3])
                     return f"{lab} {cnt} 个（{srcs}）"
-                overview = "；".join(_lab_part(lab, cnt) for lab, cnt in dist_rows[:8])
+                overview_lines = [f"- {_lab_part(lab, cnt)}" for lab, cnt in dist_rows[:8]]
                 shown = dist_rows[:8]
                 n_cls = (
                     db.query(func.count(func.distinct(Entity.class_label)))
@@ -539,10 +570,13 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
                     .scalar()
                 )
                 tail = "" if all_total == sum(c for _l, c in shown) else \
-                    f"（其余 {n_cls - len(shown)} 个类合计 {all_total - sum(c for _l, c in shown)} 个）"
+                    f"其余 {n_cls - len(shown)} 个类合计 {all_total - sum(c for _l, c in shown)} 个"
                 out.append(RetrievedSource(
                     doc_file="本体图谱",
-                    quote=_quote_clip(f"全图实例总数 {all_total} 个、共 {n_cls} 个类。主要类分布：{overview}{tail}"),
+                    quote=_quote_clip(
+                        f"全图数据概览：实例 {all_total} 条、类 {n_cls} 个。主要类分布：\n"
+                        + "\n".join(overview_lines)
+                        + (f"\n- {tail}" if tail else "")),
                     ref_type="graph_node",
                     score=0.72,
                     evidence_kind="fact",
@@ -598,10 +632,10 @@ def _schema_axioms(schema: dict | None) -> list[dict]:
         p = str(op["label"])
         dom, rng = str(op.get("domain") or ""), str(op.get("range") or "")
         if dom:
-            out.append({"preds": [p], "clses": [dom],
+            out.append({"preds": [p], "clses": [dom], "kind": "domain",
                         "quote": f"关系「{p}」的定义域是「{dom}」：只有「{dom}」的实例能作主体"})
         if rng:
-            out.append({"preds": [p], "clses": [rng],
+            out.append({"preds": [p], "clses": [rng], "kind": "range",
                         "quote": f"关系「{p}」的值域是「{rng}」：客体只能是「{rng}」的实例"})
         if op.get("functional"):
             out.append({"preds": [p], "clses": [],
@@ -648,6 +682,16 @@ def _axiom_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     for order, ax in enumerate(axioms):
         rel_hit = sum(1 for lbl in ax["preds"] if lbl in question or lbl in terms)
         cls_hit = sum(1 for lbl in ax["clses"] if lbl in question or lbl in terms)
+        # 定义域/值域公理必须同时命中端点类，否则「服务」这类通用动词会把
+        # 不相干的 domain/range 约束灌进上下文（如「服务的域是电商管家系统」）。
+        if ax.get("kind") in ("domain", "range") and cls_hit == 0:
+            continue
+        # 泛动词（服务/关联/包含…）单独命中时也不注入纯谓词公理，
+        # 避免「服务有哪些」被“服务是反函数性的”这类无关约束带偏。
+        _GENERIC = {"服务", "关联", "包含", "使用", "调用", "支持", "属于",
+                    "提供", "涉及", "对接", "流转", "到达", "处理"}
+        if cls_hit == 0 and any(str(p) in _GENERIC for p in ax["preds"]):
+            continue
         relevance = rel_hit * 2 + cls_hit
         # 类对公理（互斥/等价）两个类名同时命中 = 问题正面问这两类的关系，+2 加成
         if ax.get("pair") and cls_hit >= 2:
@@ -1147,11 +1191,26 @@ _QA_SYSTEM_PROMPT = """你是一位熟悉这套业务系统的数据分析同事
 _ANSWER_TAIL = "\n\n请根据以上信息回答问题，并在适当位置标注引用标号："
 
 
+MAX_QA_CONTEXT_CHARS = 12000
+
+
 def _build_user_prompt(question: str, sources: list[RetrievedSource]) -> str:
-    context = "\n\n".join(
-        f"[{i + 1}] 来源：{s.doc_file}（{s.ref_type}）\n    内容：{s.quote}"
-        for i, s in enumerate(sources)
-    )
+    """拼 QA 上下文（预算 12k 字符，优先保图谱事实/清单，文本切片后置压缩）。
+
+    17-19k 字符的长上下文会把首 token 拖到几十秒；图事实/清单是枚举题的决定性
+    证据，给 2400 字符额度，普通原文切片 1100 字符；总额耗尽后只保留来源标题。
+    """
+    budget = MAX_QA_CONTEXT_CHARS
+    lines: list[str] = []
+    for i, s in enumerate(sources):
+        cap = 2400 if s.ref_type in ("graph_edge", "graph_node", "axiom") else 1100
+        allowed = max(0, min(cap, budget))
+        quote = str(s.quote or "")
+        if allowed and len(quote) > allowed:
+            quote = quote[:allowed].rstrip() + "…"
+        budget -= len(quote)
+        lines.append(f"[{i + 1}] 来源：{s.doc_file}（{s.ref_type}）\n    内容：{quote}")
+    context = "\n\n".join(lines)
     return f"【用户问题】\n{question}\n\n【参考信息列表】\n{context}{_ANSWER_TAIL}"
 
 
@@ -1163,8 +1222,29 @@ def _confidence(sources: list[RetrievedSource]) -> float:
     return round(min(0.95, sum(s.score for s in top) / len(top) * 0.9 + 0.05), 3)
 
 
+def _tool_args_desc(args: dict) -> str:
+    """query_facts 条件 → 用户能看懂的查询说明（不再暴露 JSON/工具名）。"""
+    kind = str(args.get("kind") or "relations")
+    kind_desc = "关联关系" if kind in ("relation", "relations", "关系") else "实例清单"
+    parts: list[str] = []
+    if args.get("entity_label"):
+        parts.append(f"实体「{args['entity_label']}」")
+    if args.get("subject_label"):
+        parts.append(f"主体「{args['subject_label']}」")
+    if args.get("object_label"):
+        parts.append(f"客体「{args['object_label']}」")
+    if args.get("class_label"):
+        parts.append(f"类「{args['class_label']}」")
+    if args.get("predicate"):
+        parts.append(f"关系「{args['predicate']}」")
+    if args.get("label_contains"):
+        parts.append(f"名称含「{args['label_contains']}」")
+    cond = "、".join(parts) if parts else "全图"
+    return f"{cond}的{kind_desc}"
+
+
 def _tool_observations_to_sources(observations: list[dict]) -> list[RetrievedSource]:
-    """query_facts 工具结果 → 一条高信任图谱引用（带 total/翻页提示）。"""
+    """query_facts 工具结果 → 用户能读的图谱引用（不再暴露 JSON/工具名）。"""
     out: list[RetrievedSource] = []
     seen: set[str] = set()
     for obs in observations or []:
@@ -1185,23 +1265,22 @@ def _tool_observations_to_sources(observations: list[dict]) -> list[RetrievedSou
         lines: list[str] = []
         for x in items[:300]:
             if isinstance(x, dict) and "predicate" in x:
-                lines.append(f"{x.get('subject') or '?'} —[{x.get('predicate')}]→ "
+                lines.append(f"- {x.get('subject') or '?'} —[{x.get('predicate')}]→ "
                              f"{x.get('object') or '?'}")
             elif isinstance(x, dict):
                 props = x.get("props") or {}
                 prop_txt = "；".join(f"{k}={v}" for k, v in list(props.items())[:8])
-                lines.append(f"{x.get('label') or '?'}（{x.get('class_label') or ''}）"
+                lines.append(f"- {x.get('label') or '?'}（{x.get('class_label') or ''}）"
                              + (f"：{prop_txt}" if prop_txt else ""))
         more = ""
         if res.get("has_more"):
-            more = (f"；还有 {total - returned} 条未展示，next_offset="
-                    f"{res.get('next_offset')}")
-        quote = (f"query_facts({json.dumps(args, ensure_ascii=False, default=str)}) "
-                 f"共 {total} 条，本页 {returned} 条{more}。\n" + "\n".join(lines))
+            more = f"（还有 {total - returned} 条未展示）"
+        quote = (f"图谱查询：{_tool_args_desc(args)}\n"
+                 f"共 {total} 条，本页 {returned} 条{more}\n" + "\n".join(lines))
         if len(quote) > 12000:
-            quote = quote[:12000] + "\n（工具结果过长已截断，按 next_offset 翻页取余量）"
+            quote = quote[:12000] + "\n（结果过长已截断，完整数据在图谱里）"
         out.append(RetrievedSource(
-            doc_file="本体图谱 · query_facts（确定性查询）",
+            doc_file="本体图谱 · 确定性查询",
             quote=quote,
             ref_type="tool_query",
             score=0.995,
@@ -1220,6 +1299,14 @@ def _augment_with_qa_tools(query: RetrievalQuery, sources: list[RetrievedSource]
         from app.services.qa_tool_loop import run_qa_tool_loop, should_use_tools
 
         if not should_use_tools(query.question):
+            return sources, [], 0, []
+        # 首轮图谱证据已足够（清单/边事实 ≥3 条）时不再让模型做工具规划：
+        # 工具规划多一次 LLM 往返，是 90s+ 时延的主要增量之一。
+        _graph_hits = sum(1 for s in sources
+                          if s.ref_type in ("graph_edge", "graph_node", "tool_query"))
+        _has_code = bool(re.search(r"(?<![A-Za-z0-9])[A-Za-z]{1,5}\d{4,}[A-Za-z]?(?![A-Za-z0-9])",
+                                   query.question or ""))
+        if _graph_hits >= 3 and not _has_code:
             return sources, [], 0, []
         info = run_qa_tool_loop(db, query.project_id, query.question, llm)
         observations = info.get("observations") or []
@@ -1289,6 +1376,7 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
                 stream=None,  # 跟随模型行 params.streaming_enabled（349 修复：硬编码 False 使行配置对 QA 不生效）
                 timeout=300.0,
                 temperature=temperature,
+                max_tokens=2200,
             )
             answer = (resp.get("content", "") if isinstance(resp, dict) else str(resp)).strip()
             model_name = getattr(llm, "model", None)
@@ -1458,6 +1546,7 @@ def iter_answer(query: RetrievalQuery, db: Session | None = None,
                 system_prompt=_QA_SYSTEM_PROMPT,
                 user_prompt=_build_user_prompt(query.question, sources),
                 timeout=300.0,
+                max_tokens=2200,
             ):
                 answer_parts.append(delta)
                 yield ("token", delta)

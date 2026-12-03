@@ -100,6 +100,144 @@ def _collapse_active_chains(schema: dict, keep: set, used: dict,
     return collapsed, keep_after, archived_after
 
 
+def _merge_zero_instance_children(schema: dict, keep: set, used: dict,
+                                  table_subjects: set, archived_labels: set):
+    """零实例子类收敛：有父类、零实例、非表格主体、且无“有实例的后代”的窄类，
+    并入父类（别名+属性合并，关系端点改指父类）。
+
+    这是「…表/…角色/…系统」窄类治理的确定性兜底：LLM 组装没并掉的零数据
+    子类，不再占用类分母，也不影响任何实例。返回 (merged_rows, keep_after, archived_after)。
+    """
+    classes = [c for c in (schema.get("classes") or [])
+               if isinstance(c, dict) and c.get("label")]
+    ops = [o for o in (schema.get("object_properties") or []) if isinstance(o, dict)]
+    by_label = {str(c["label"]): c for c in classes}
+    keep_after = set(keep)
+    archived_after = set(archived_labels)
+    merged: list[dict] = []
+    for _round in range(6):
+        children_by_parent: dict[str, list[str]] = {}
+        for c in classes:
+            label = str(c["label"])
+            if label not in keep_after:
+                continue
+            ps = c.get("parent_classes") or ([c["parent"]] if c.get("parent") else [])
+            for p in ps:
+                p = str(p or "")
+                if p and p != label and p in keep_after and p in by_label:
+                    children_by_parent.setdefault(p, []).append(label)
+        changed = False
+        for c in list(classes):
+            label = str(c["label"])
+            if label not in keep_after:
+                continue
+            if int(used.get(label, 0) or 0) > 0:
+                continue
+            if label in table_subjects:
+                continue
+            ps = [str(p) for p in (c.get("parent_classes")
+                                   or ([c["parent"]] if c.get("parent") else [])) if p]
+            parent = next((p for p in ps if p in keep_after and p in by_label), "")
+            if not parent or parent not in keep_after:
+                continue
+            # 子类自己有实例后代时保留层级（避免把有数据的子类一起拍平）
+            descendants = children_by_parent.get(label, [])
+            if any(int(used.get(d, 0) or 0) > 0 for d in descendants):
+                continue
+            P = by_label.get(parent)
+            if P is None:
+                continue
+            aliases = list(P.get("aliases") or [])
+            for a in [label] + list(c.get("aliases") or []):
+                if a and a != parent and a not in aliases:
+                    aliases.append(a)
+            if aliases:
+                P["aliases"] = aliases
+            if not str(P.get("definition") or "").strip() and c.get("definition"):
+                P["definition"] = c["definition"]
+            pprops = list(P.get("properties") or [])
+            names = {str(x.get("name")) for x in pprops if isinstance(x, dict)}
+            for prop in c.get("properties") or []:
+                if isinstance(prop, dict) and str(prop.get("name")) not in names:
+                    pprops.append(prop)
+            P["properties"] = pprops
+            for child in descendants:
+                C = by_label.get(child)
+                if C is None:
+                    continue
+                cps = C.get("parent_classes") or []
+                C["parent_classes"] = sorted({str(x) for x in cps if str(x) != label} | {parent})
+            for op in ops:
+                for side in ("domain", "range"):
+                    if str(op.get(side) or "") == label:
+                        op[side] = parent
+            classes.remove(c)
+            by_label.pop(label, None)
+            keep_after.discard(label)
+            archived_after.discard(label)
+            merged.append({"collapsed_parent": label, "into": parent,
+                           "reason": "zero_instance_child"})
+            changed = True
+        if not changed:
+            break
+    if merged:
+        schema["collapsed_classes"] = list(schema.get("collapsed_classes") or []) + merged
+        schema["classes"] = [c for c in classes
+                             if str(c.get("label")) not in {x["collapsed_parent"] for x in merged}]
+    return merged, keep_after, archived_after
+
+
+def _break_parent_cycles(schema: dict) -> int:
+    """层级自检兜底：若治理合并后出现类层次环，移除“子→父”中造成回边的边。"""
+    classes = [c for c in (schema.get("classes") or []) if isinstance(c, dict)]
+    by_label = {str(c.get("label")): c for c in classes if c.get("label")}
+    removed = 0
+
+    def _reach(start: str, target: str, skip: tuple[str, str]) -> bool:
+        stack = [start]
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == target:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            node = by_label.get(cur)
+            if node is None:
+                continue
+            for p in (node.get("parent_classes") or []):
+                p = str(p)
+                if (cur, p) == skip:
+                    continue
+                if p in by_label:
+                    stack.append(p)
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for c in classes:
+            label = str(c.get("label"))
+            ps = [str(p) for p in (c.get("parent_classes") or []) if p]
+            kept = []
+            for p in ps:
+                if p in by_label and _reach(p, label, (label, p)):
+                    removed += 1
+                    changed = True
+                    continue
+                kept.append(p)
+            if kept != ps:
+                c["parent_classes"] = kept
+                if kept:
+                    c["parent"] = kept[0]
+                else:
+                    c.pop("parent", None)
+        if changed:
+            break
+    return removed
+
+
 def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
     # 索引对账会用 raw UPDATE 改 graph_data；同一 session 的 identity map 可能还是旧值，
     # 不刷新会把刚补的多类边/节点覆盖掉。
@@ -169,10 +307,16 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
     collapsed_rows, keep, archived_labels_after = _collapse_active_chains(
         schema, keep, dist, table_subjects,
         {str(c.get("label")) for c in archived})
+    # 零实例子类收敛（窄类阈值治理）：再并入父类，减少「…表/…角色/…系统」空类分母
+    zero_rows, keep, archived_labels_after = _merge_zero_instance_children(
+        schema, keep, dist, table_subjects, archived_labels_after)
+    collapsed_rows = list(collapsed_rows) + list(zero_rows)
     if collapsed_rows:
         _collapsed_parents = {x["collapsed_parent"] for x in collapsed_rows}
         archived = [c for c in archived if str(c.get("label")) not in _collapsed_parents]
         archived_labels = archived_labels_after
+    # 合并可能放大已有层级环：治理收尾统一断回边（物理节点⊑节点这类方向错误）
+    _cycles_removed = _break_parent_cycles(schema)
 
     stats = {
         "classes_before": len(classes),
