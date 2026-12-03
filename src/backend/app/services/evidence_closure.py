@@ -86,6 +86,11 @@ def tbox_evidence_closure(db: Session, project_id: int, gd: dict) -> dict:
             continue
         label = str(op_["label"])
         anchor = op_.get("evidence")
+        # R27：关系证据可能只有 quote（字符串）；优先用 schema 上补的 doc/chunk 锚点
+        if not isinstance(anchor, dict) and op_.get("source_document_id") is not None \
+                and op_.get("source_chunk_no") is not None:
+            anchor = {"source_document_id": op_["source_document_id"],
+                      "source_chunk_no": op_["source_chunk_no"]}
         if not anchor:
             d = canvas_edges_by_rel.get(label) or {}
             if d.get("source_document_id") is not None \

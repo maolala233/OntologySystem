@@ -10,9 +10,20 @@ export interface QaSource {
     quote: string;
     char_start: number | null;
     char_end: number | null;
-    ref_type: 'vector_chunk' | 'graph_edge' | 'graph_node' | 'keyword_chunk' | 'inference' | 'axiom';
+    ref_type: 'vector_chunk' | 'graph_edge' | 'graph_node' | 'keyword_chunk' | 'inference' | 'axiom' | 'tool_query';
     score: number;
     source_document_id: number | null;
+    /** 展示层业务分层（2026-12-02）：fact/rule/inference/document/tool */
+    evidence_kind?: 'fact' | 'rule' | 'inference' | 'document' | 'tool' | null;
+    /** 关系事实的结构化三元组（证据卡标题行用） */
+    subject?: string | null;
+    predicate?: string | null;
+    object?: string | null;
+    /** 聚合关系事实的对象总数 */
+    object_count?: number | null;
+    class_label?: string | null;
+    /** 该条引用涉及的业务实体（答案卡「涉及实体」chips） */
+    entities?: string[];
     /** 溯源详情端点附加字段 */
     doc_name?: string;
     doc_url?: string;

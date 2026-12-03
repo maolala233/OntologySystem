@@ -11,7 +11,7 @@ import {
     PlusOutlined, QuestionCircleOutlined, ReloadOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 
-import { CqEvaluationRow, CqRow, cqApi } from '../../../api/cqs';
+import { CqCoverageReport, CqEvaluationRow, CqRow, cqApi } from '../../../api/cqs';
 
 const SOURCE_META: Record<string, { color: string; text: string }> = {
     manual: { color: 'blue', text: '人工' },
@@ -42,18 +42,22 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
     const [evaluations, setEvaluations] = useState<CqEvaluationRow[]>([]);
     const [activeEvalId, setActiveEvalId] = useState<number | null>(null);
     const [evaluating, setEvaluating] = useState(false);
+    // R27：目标覆盖（CQ → 类/关系 元素级支撑）
+    const [coverage, setCoverage] = useState<CqCoverageReport | null>(null);
 
     const canEdit = true; // 编辑权限由后端 require_project_role 把关（403 时报错提示）
 
     const load = useCallback(async () => {
         setLoading(true);
         try {
-            const [list, evals] = await Promise.all([
+            const [list, evals, cov] = await Promise.all([
                 cqApi.list(projectId),
                 cqApi.evaluations(projectId, 10),
+                cqApi.coverage(projectId).catch(() => null),
             ]);
             setItems(list.items || []);
             setEvaluations(evals.items || []);
+            setCoverage(cov);
             setActiveEvalId((prev) => prev ?? (evals.items || [])[0]?.id ?? null);
         } catch (e: any) {
             notifyError(e, '加载 CQ 列表失败');
@@ -147,7 +151,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
         setEvaluating(true);
         try {
             const ev = await cqApi.evaluate(projectId);
-            message.success(`评测完成：${ev.answerable_count}/${ev.total_cq} 可回答，覆盖率 ${(ev.coverage_rate * 100).toFixed(0)}%`);
+            message.success(`评测完成：${ev.answerable_count}/${ev.total_cq} 能答对答全，覆盖率 ${(ev.coverage_rate * 100).toFixed(0)}%`);
             const evals = await cqApi.evaluations(projectId, 10);
             setEvaluations(evals.items || []);
             setActiveEvalId(ev.id);
@@ -293,7 +297,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                         <Space wrap>
                             <Tag color="geekblue">{TRIGGER_META[activeEval.trigger] || activeEval.trigger}</Tag>
                             <span className="text-sm">
-                                可回答 <b>{activeEval.answerable_count}</b> / {activeEval.total_cq}
+                                能答对答全 <b>{activeEval.answerable_count}</b> / {activeEval.total_cq}
                             </span>
                             <span className="text-sm">证据覆盖率 <b>{(activeEval.coverage_rate * 100).toFixed(0)}%</b></span>
                             <span className="text-xs text-gray-500">
@@ -310,9 +314,18 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                                 expandedRowRender: (r: any) => (
                                     <div className="space-y-1 text-xs text-gray-600">
                                         <div>检索到 <b>{r.source_count ?? 0}</b> 条引用，证据覆盖率 <b>{((r.coverage ?? 0) * 100).toFixed(0)}%</b>
-                                            {r.answerable
-                                                ? '（达到可回答阈值）'
-                                                : '（引用不足，可能图谱里还没有能回答该问题的内容，或问题措辞与本体词汇差异较大）'}</div>
+                                            {r.judged
+                                                ? (r.answerable ? '（答对且答全）' : '（证据不足或答案不完整）')
+                                                : (r.answerable ? '（达到引用阈值，尚未做答对答全复核）' : '（引用不足）')}</div>
+                                        {r.answer && (
+                                            <div>答案：<span className="text-gray-800">{r.answer}</span></div>
+                                        )}
+                                        {r.missing && (
+                                            <div>还缺：<span className="text-amber-700">{r.missing}</span></div>
+                                        )}
+                                        {r.criteria && (
+                                            <div>答案要点：{r.criteria}</div>
+                                        )}
                                     </div>
                                 ),
                             }}
@@ -325,6 +338,70 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                             ? '还没有评测问题：先在下方添加 CQ，再运行评测'
                             : '还没有评测报告：点击「运行评测」生成'}
                     />
+                )}
+            </div>
+
+            {/* R27：目标覆盖（CQ → 类/关系 元素级支撑） */}
+            <div className="border rounded p-3">
+                <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+                    <span className="font-medium">目标覆盖</span>
+                    <Tooltip title="每个能力问题（建模目标）应至少被一个类或关系支撑；未挂目标的元素说明模型里存在与业务目标无关的抽取">
+                        <QuestionCircleOutlined className="text-gray-400" />
+                    </Tooltip>
+                </div>
+                {coverage ? (
+                    coverage.total_cq === 0 ? (
+                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
+                               description="暂无启用 CQ；添加后重新构建即可生成目标覆盖" />
+                    ) : (
+                        <div className="space-y-2">
+                            <Space wrap>
+                                <Tag color="geekblue">
+                                    覆盖 {coverage.covered_cq}/{coverage.total_cq}
+                                </Tag>
+                                <span className="text-sm">
+                                    类挂接 <b>{coverage.class_linked}</b>/{coverage.class_total}
+                                </span>
+                                <span className="text-sm">
+                                    关系挂接 <b>{coverage.relation_linked}</b>/{coverage.relation_total}
+                                </span>
+                                <span className="text-sm text-gray-500">
+                                    CQ 覆盖率 <b>{(coverage.coverage_rate * 100).toFixed(0)}%</b>
+                                </span>
+                            </Space>
+                            {coverage.uncovered_cq.length > 0 && (
+                                <Alert type="warning" showIcon
+                                       message={`${coverage.uncovered_cq.length} 条目标没有任何元素支撑`}
+                                       description={coverage.uncovered_cq.slice(0, 5).map((x) => x.question).join('；')} />
+                            )}
+                            <Table
+                                size="small"
+                                rowKey="cq_id"
+                                pagination={false}
+                                dataSource={coverage.per_cq}
+                                columns={[
+                                    { title: '能力问题', dataIndex: 'question', ellipsis: true },
+                                    {
+                                        title: '支撑类', dataIndex: 'classes', width: 84,
+                                        render: (v: string[]) => (v || []).length,
+                                    },
+                                    {
+                                        title: '支撑关系', dataIndex: 'relations', width: 92,
+                                        render: (v: string[]) => (v || []).length,
+                                    },
+                                ]}
+                            />
+                            {coverage.unlinked_classes.length > 0 && (
+                                <div className="text-xs text-gray-500">
+                                    未挂目标的类（前 10）：{coverage.unlinked_classes.slice(0, 10).join('、')}
+                                    {coverage.unlinked_classes.length > 10 ? ' …' : ''}
+                                </div>
+                            )}
+                        </div>
+                    )
+                ) : (
+                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
+                           description="暂无目标覆盖数据（构建一次后生成）" />
                 )}
             </div>
 

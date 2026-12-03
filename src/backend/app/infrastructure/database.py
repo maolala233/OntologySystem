@@ -55,11 +55,41 @@ class Project(Base):
     # 最近一次一键构建的 8 阶段时间线快照（约 1KB；Redis 24h 过期后详情页回退展示）。
     # 列随迁移 b2c3d4e5f6a7 已存在，这里补上 ORM 声明；读写都在 services/pipeline_snapshot.py。
     build_progress = Column(JSON, nullable=True)
+    # R28：骨架锁定（用户自定义/导入的骨架为权威，构建不再重抽/合并）
+    schema_locked = Column(Boolean, nullable=False, server_default=sa_text("0"))
+    schema_locked_at = Column(DateTime, nullable=True)
+    schema_locked_by = Column(Integer, nullable=True)
+    schema_lock_source = Column(String(32), nullable=True)  # import_json/import_ttl/import_from/manual
+    # R29：当前项目引用的骨架资产（skeleton_templates.id）；实际生效的是应用时的
+    # schema 快照（graph_data.schema.skeleton），骨架资产后续编辑不自动改变本项目
+    skeleton_id = Column(Integer, nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
 
     owner = relationship("User", back_populates="projects")
     domain = relationship("KnowledgeDomain", back_populates="projects")
+
+
+class SkeletonTemplate(Base):
+    """R29：可复用骨架资产（非专家模式的「骨架管理」）。
+
+    只存 TBox（classes/object_properties/datatype_properties）；项目引用时复制成
+    自身 schema 快照并锁定，资产后续编辑不影响已应用项目（重新应用才生效）。
+    """
+    __tablename__ = "skeleton_templates"
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String(200), nullable=False, index=True)
+    description = Column(String(1000), nullable=True)
+    schema = Column(JSON, nullable=True)
+    class_count = Column(Integer, nullable=False, server_default=sa_text("0"))
+    relation_count = Column(Integer, nullable=False, server_default=sa_text("0"))
+    property_count = Column(Integer, nullable=False, server_default=sa_text("0"))
+    # manual（在线编辑）/ import_json / import_file / import_ttl / from_project
+    source = Column(String(32), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
 
 class KnowledgeDomain(Base):
     """
@@ -317,6 +347,7 @@ class ProvenanceRecord(Base):
     char_end = Column(Integer, nullable=True)
     extraction_method = Column(String(32), nullable=True)  # llm_ner/llm_re/manual/merge
     checksum = Column(String(64), nullable=False)  # SHA-256(对象键|偏移|证据)，防篡改
+    locator = Column(JSON, nullable=True)  # 行级定位：{kind:'table_row',signature,row_index,row_text}
     created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
 
 
@@ -333,7 +364,8 @@ class ReviewItem(Base):
                             "low_confidence_entity", "low_confidence_relation",
                             "conflict_value", "conflict_type", "conflict_relationship",
                             "missing_evidence", "conflict_axiom", "axiom_suggestion",
-                            "schema_match_suggestion", "cq_suggestion",
+                            "schema_match_suggestion", "cq_suggestion", "mapping_issue",
+                            "schema_change",
                             name="review_item_type"), nullable=False)
     payload = Column(JSON, nullable=False)
     reason = Column(String(255), nullable=True)
@@ -1151,3 +1183,118 @@ class EvolutionReport(Base):
     review_item_ids = Column(JSON, nullable=True)
     created_by = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
+
+
+# ══════════ qOntology 对齐（2026-11-30，R27）：issues / 映射模板 / 列规则 / CQ 覆盖 ══════════
+
+class PipelineIssue(Base):
+    """抽取期确定性守卫产出的问题（不入审核队列，供展示/统计/回归对比）。
+
+    code 口径：missing_evidence / evidence_unlocatable / prop_type_mismatch /
+    prop_enum_mismatch / prop_required_missing / orphan_relation /
+    dangling_domain / dangling_range / unmapped_column / template_conflict /
+    data_rule_violation。severity: info|warning|error。
+    """
+    __tablename__ = "pipeline_issues"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, nullable=False, index=True)
+    task_id = Column(String(64), nullable=True)
+    stage = Column(String(32), nullable=True)  # schema/instances/...
+    code = Column(String(64), nullable=False)
+    severity = Column(Enum("info", "warning", "error",
+                           name="pipeline_issue_severity"),
+                      nullable=False, server_default="warning")
+    target = Column(JSON, nullable=True)     # {kind,label,class_label,chunk_index,...}
+    detail = Column(Text, nullable=True)
+    evidence = Column(JSON, nullable=True)   # 与 review 证据锚点同形：{source_document_id,chunk_no,quote,char_*}
+    created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
+
+
+class MappingTemplate(Base):
+    """表头签名 → 结构映射资产（qOntology 映射模板的对应物）。
+
+    命中条件：signature_hash 相同且 fingerprint（列数/样例值分布）校验通过；
+    命中即零 LLM 展开。scope=project 优先，其次 domain，最后 global。
+    """
+    __tablename__ = "mapping_templates"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scope = Column(Enum("global", "domain", "project", name="mapping_template_scope"),
+                   nullable=False, server_default="project")
+    project_id = Column(Integer, nullable=True, index=True)
+    domain_id = Column(Integer, nullable=True)
+    signature = Column(String(1024), nullable=False)
+    signature_hash = Column(String(64), nullable=False, index=True)
+    fingerprint = Column(JSON, nullable=True)       # {column_count, sample_tokens}
+    fingerprint_hash = Column(String(64), nullable=True)
+    subject_class = Column(String(128), nullable=False)
+    key_column = Column(String(128), nullable=True)
+    columns = Column(JSON, nullable=False)          # [{column,kind,predicate?,target_class?,attribute_name?}]
+    source = Column(Enum("llm", "manual", name="mapping_template_source"),
+                    nullable=False, server_default="llm")
+    status = Column(Enum("candidate", "active", "disabled", name="mapping_template_status"),
+                    nullable=False, server_default="candidate")
+    hit_count = Column(Integer, nullable=False, server_default="0")
+    last_used_at = Column(DateTime, nullable=True)
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
+    updated_at = Column(DateTime, nullable=False,
+                        server_default=sa_text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"))
+
+
+class DataRule(Base):
+    """列级数据规则（REQUIRED/ENUM/RANGE/FORMAT，确定性列画像推断）。
+
+    与 ontology_rules（产生式推理规则）互补：此表是数据约束，用于实例校验/展示。
+    status=candidate 由列画像自动产出，active 供校验，disabled 停用。
+    """
+    __tablename__ = "data_rules"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, nullable=False, index=True)
+    rule_type = Column(Enum("REQUIRED", "ENUM", "RANGE", "FORMAT", name="data_rule_type"),
+                       nullable=False)
+    target_class = Column(String(128), nullable=True)
+    target_column = Column(String(128), nullable=False)
+    operator = Column(String(8), nullable=True)   # RANGE: LT/LE/EQ/NE/GE/GT
+    value = Column(Text, nullable=True)
+    level = Column(Enum("INFO", "WARNING", "ERROR", name="data_rule_level"),
+                   nullable=False, server_default="WARNING")
+    failure_message = Column(String(255), nullable=True)
+    evidence = Column(JSON, nullable=True)        # {signature,row_indexes,sample_values}
+    source = Column(Enum("column_profile", "llm", "manual", name="data_rule_source"),
+                    nullable=False, server_default="column_profile")
+    status = Column(Enum("candidate", "active", "disabled", name="data_rule_status"),
+                    nullable=False, server_default="candidate")
+    violation_count = Column(Integer, nullable=False, server_default="0")
+    last_evaluated_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
+    updated_at = Column(DateTime, nullable=False,
+                        server_default=sa_text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"))
+
+
+class CqElementLink(Base):
+    """CQ（能力问题 = 建模目标）与本体元素的元素级支撑关系。
+
+    来源：lexical=问题词项与 label/alias 词法匹配；llm=歧义项批量裁决；manual=人工。
+    用于目标覆盖度：每个 CQ 被多少类/关系支撑、哪些元素没有挂目标。
+    """
+    __tablename__ = "cq_element_links"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, nullable=False, index=True)
+    cq_id = Column(Integer, ForeignKey("competency_questions.id", ondelete="CASCADE"),
+                   nullable=False, index=True)
+    element_type = Column(Enum("class", "relation", name="cq_element_type"), nullable=False)
+    element_label = Column(String(255), nullable=False)
+    match_method = Column(Enum("lexical", "llm", "manual", name="cq_match_method"),
+                          nullable=False, server_default="lexical")
+    score = Column(Numeric(4, 3), nullable=True)
+    evidence = Column(JSON, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "cq_id", "element_type", "element_label",
+                         name="uk_cqel"),
+    )

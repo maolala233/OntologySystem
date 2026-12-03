@@ -31,7 +31,8 @@ class ProjectBase(BaseModel):
     description: Optional[str] = None
 
 class ProjectCreate(ProjectBase):
-    pass
+    # R29：非专家模式新建项目时可选一个骨架资产（应用后锁定，构建跳过骨架提炼）
+    skeleton_id: Optional[int] = None
 
 class ProjectUpdate(BaseModel):
     name: Optional[str] = None
@@ -76,6 +77,8 @@ class ProjectListItem(ProjectResponse):
     status: str = "draft"  # draft | building | scheduled | ready | published
     classes_total: int = 0
     instances_total: int = 0
+    # R28：骨架锁定（项目级，前端据此展示锁定状态/禁用重抽入口）
+    schema_locked: bool = False
     # 已发布后内容又更新过（重新构建过）：前端据此显示「有新版本」标记，提示可重新发布
     stale_published: bool = False
     # 定时构建（未到点）：scheduled_at 为 UTC ISO；schedule 含 depth/restart/trigger_user_id
@@ -100,6 +103,8 @@ class ProjectBrief(ProjectBase):
     status: str = "draft"  # draft | building | scheduled | ready | published
     classes_total: int = 0
     instances_total: int = 0
+    # R28：骨架锁定（项目级，前端据此展示锁定状态/禁用重抽入口）
+    schema_locked: bool = False
     nodes_total: int = 0
     # 已发布后内容又更新过（重新构建过）：前端据此显示「有新版本」标记，提示可重新发布
     stale_published: bool = False

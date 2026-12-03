@@ -59,6 +59,8 @@ export interface ProvenanceRow {
     char_end: number | null;
     method: string | null;
     checksum: string | null;
+    /** R27：行级定位（表格行：signature/row_index/row_text） */
+    locator?: { kind?: string; signature?: string; row_index?: number; row_text?: string } | null;
     created_at: string | null;
 }
 

@@ -375,7 +375,7 @@ def run_resolution(project_id: int, scope: str = "all",
             try:
                 _mrows = (db.query(Entity.label, Entity.class_label)
                           .filter(Entity.id.in_(c.member_ids)).all())
-                member_classes = {lbl: cl for lbl, cl in _mrows}
+                member_classes = [{"label": lbl, "class": cl} for lbl, cl in _mrows]
             except Exception:  # noqa: BLE001 —— 素材缺失不阻断项创建
                 member_classes = {}
             db.add(ReviewItem(
@@ -420,7 +420,11 @@ def run_resolution(project_id: int, scope: str = "all",
                 "subclass_edges_added": subclass_added,
                 "blob_nodes_merged": blob_n,
                 "relations_migrated": relations_migrated + prop_key_migrated + bridge_migrated,
-                "entities_scanned": len(ents)}
+                "entities_scanned": len(ents),
+                "merged_groups": [{"canonical": str(c), "class": str(cl),
+                                   "duplicates": [str(x[0]) if isinstance(x, tuple) else str(x)
+                                                  for x in (dups or [])]}
+                                  for c, cl, dups in merge_specs[:100]]}
     except Exception:
         if own:
             db.rollback()

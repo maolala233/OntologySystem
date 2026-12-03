@@ -42,6 +42,7 @@ import {
     DashboardOutlined,
     UploadOutlined,
     DownloadOutlined,
+    ProfileOutlined,
 } from '@ant-design/icons';
 import type { MenuProps } from 'antd';
 import { OntologyNode, OntologyEdge, DataPropertyDef } from '../../../types/ontology';
@@ -59,6 +60,8 @@ import { graphApi } from '../../../api/graphview';
 import { setUnsavedGuard } from '../../../utils/unsavedGuard';
 import { setCopilotSelection, pickSelection, COPILOT_CANVAS_REFRESH } from '../../../shared/copilotBus';
 import CqPanel from './CqPanel';
+import MappingRulesDrawer from './MappingRulesDrawer';
+import SkeletonEditorDrawer from './SkeletonEditorDrawer';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import SuggestionCard from '../../../components/Copilot/SuggestionCard';
 import { listCopilotSuggestions } from '../../../api/copilot';
@@ -308,6 +311,22 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
 
     // 评测问题（CQ）管理抽屉（O3-F8）：CQ 约束抽取 + 发布门控
     const [isCqDrawerOpen, setIsCqDrawerOpen] = useState(false);
+    // R27：映射模板 + 列级数据规则抽屉
+    const [isRulesDrawerOpen, setIsRulesDrawerOpen] = useState(false);
+    // R28：导入骨架（粘贴 JSON/TTL）+ 骨架锁定
+    const [isSkeletonModalOpen, setIsSkeletonModalOpen] = useState(false);
+    const [skeletonTab, setSkeletonTab] = useState<'paste' | 'file'>('paste');
+    const [skeletonText, setSkeletonText] = useState('');
+    const [skeletonFile, setSkeletonFile] = useState<File | null>(null);
+    const [skeletonLock, setSkeletonLock] = useState(true);
+    const [skeletonPreview, setSkeletonPreview] = useState<any>(null);
+    const [importingSkeleton, setImportingSkeleton] = useState(false);
+    // R28 Phase 2：在线表格编辑器
+    const [isSkeletonEditorOpen, setIsSkeletonEditorOpen] = useState(false);
+    // 权威 schema（含属性 enum/required 等画布节点未携带的字段），编辑器据此还原表格
+    const [schemaClasses, setSchemaClasses] = useState<any[]>([]);
+    const [schemaOps, setSchemaOps] = useState<any[]>([]);
+    const [schemaLocked, setSchemaLocked] = useState(false);
     // 首轮诊断建议（O5-B27/F14）：顶栏"N 条建议"入口 + 建议抽屉
     const [sugOpen, setSugOpen] = useState(false);
     const [sugItems, setSugItems] = useState<CopilotSuggestionItem[]>([]);
@@ -571,6 +590,11 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
         try {
             const project = await projectsApi.getProject(Number(projectId));
             setProjectName(project.name);
+            setSchemaLocked(Boolean(
+                (project as any)?.schema_locked
+                || (project.graph_data as any)?.schema?.locked));
+            setSchemaClasses((project.graph_data as any)?.schema?.classes || []);
+            setSchemaOps((project.graph_data as any)?.schema?.object_properties || []);
 
             if (!project.graph_data || !project.graph_data.nodes || project.graph_data.nodes.length === 0) {
                 setNodes([]);
@@ -600,8 +624,144 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
         }
     };
 
-    const onNodeClick = (node: any) => {
-        setSelectedElement(node);
+    // ── R28：导入骨架 + 锁定 ──
+    const SKELETON_LLM_PROMPT = [
+        '你是本体建模助手。请只输出一个 JSON 对象（不要 Markdown 代码块、不要解释），格式：',
+        '{"classes":[{"label":"类名","definition":"定义","parent":"父类名或空","aliases":["别名"],',
+        '"properties":[{"name":"属性名","data_type":"string|integer|float|boolean|date|enum",',
+        '"enum_values":["..."],"required":false}]}],',
+        '"object_properties":[{"label":"关系名","domain":"起点类名","range":"终点类名"}],',
+        '"datatype_properties":[{"name":"属性名","data_type":"string"}]}',
+        '要求：使用简体中文命名；parent/domain/range 必须出现在 classes 中；只输出 JSON。',
+    ].join('');
+
+    const openSkeletonImport = () => {
+        setSkeletonTab('paste');
+        setSkeletonText('');
+        setSkeletonFile(null);
+        setSkeletonPreview(null);
+        setSkeletonLock(true);
+        setIsSkeletonModalOpen(true);
+    };
+
+    const SKELETON_IMPORT_ACCEPT = '.json,.csv,.tsv,.xlsx,.xlsm,.ttl,.owl,.rdf,.n3,.nt,.jsonld';
+    const SKELETON_TTL_EXTS = ['ttl', 'owl', 'rdf', 'n3', 'nt', 'jsonld'];
+
+    const pickSkeletonFile = (file: File) => {
+        setSkeletonFile(file);
+        setSkeletonPreview(null);
+    };
+
+    const downloadSkeletonTemplate = async () => {
+        try {
+            await projectsApi.downloadSchemaTemplate(Number(projectId), 'xlsx');
+        } catch (e: any) {
+            notifyError(e, '模板下载失败');
+        }
+    };
+
+    const copySkeletonPrompt = async () => {
+        try {
+            await navigator.clipboard.writeText(SKELETON_LLM_PROMPT);
+            message.success('提示词已复制，粘贴给大模型即可生成骨架 JSON');
+        } catch {
+            message.warning('复制失败，请手动选择提示词文本');
+        }
+    };
+
+    const previewSkeletonImport = async () => {
+        try {
+            if (skeletonTab === 'file') {
+                if (!skeletonFile) {
+                    message.warning('请先选择骨架文件');
+                    return;
+                }
+                const ext = (skeletonFile.name.split('.').pop() || '').toLowerCase();
+                if (SKELETON_TTL_EXTS.includes(ext)) {
+                    message.info('TTL/OWL 会自动按三元组解析，导入时给出结果，暂不支持预览');
+                    return;
+                }
+                const r = await projectsApi.importSchemaFile(Number(projectId), skeletonFile, {
+                    mode: 'replace', dry_run: true, lock: skeletonLock,
+                });
+                setSkeletonPreview(r);
+                return;
+            }
+            if (!skeletonText.trim()) {
+                message.warning('请先粘贴骨架 JSON');
+                return;
+            }
+            const r = await projectsApi.importSchemaJson(Number(projectId), {
+                content: skeletonText, dry_run: true, lock: skeletonLock,
+            });
+            setSkeletonPreview(r);
+        } catch (e: any) {
+            notifyError(e, '骨架校验失败');
+        }
+    };
+
+    const confirmSkeletonImport = async () => {
+        if (skeletonTab === 'file') {
+            if (!skeletonFile) {
+                message.warning('请先选择骨架文件');
+                return;
+            }
+            setImportingSkeleton(true);
+            try {
+                const ext = (skeletonFile.name.split('.').pop() || '').toLowerCase();
+                if (SKELETON_TTL_EXTS.includes(ext)) {
+                    await projectsApi.uploadTTLFile(Number(projectId), skeletonFile);
+                    if (skeletonLock) await projectsApi.setSchemaLock(Number(projectId), true);
+                    message.success('TTL/OWL 骨架已导入' + (skeletonLock ? '（已锁定）' : ''));
+                } else {
+                    const r = await projectsApi.importSchemaFile(Number(projectId), skeletonFile, {
+                        mode: 'replace', lock: skeletonLock, keep_aux: false,
+                    });
+                    message.success(`骨架导入成功：${r.classes} 类 / ${r.relations} 关系`
+                        + (r.locked ? '（已锁定）' : ''));
+                }
+                setIsSkeletonModalOpen(false);
+                await loadProject();
+            } catch (e: any) {
+                notifyError(e, '骨架导入失败');
+            } finally {
+                setImportingSkeleton(false);
+            }
+            return;
+        }
+        if (!skeletonText.trim()) {
+            message.warning('请先粘贴骨架 JSON');
+            return;
+        }
+        setImportingSkeleton(true);
+        try {
+            const r = await projectsApi.importSchemaJson(Number(projectId), {
+                content: skeletonText, lock: skeletonLock,
+            });
+            message.success(`骨架导入成功：${r.classes} 类 / ${r.relations} 关系`
+                + (r.locked ? '（已锁定）' : ''));
+            setIsSkeletonModalOpen(false);
+            await loadProject();
+        } catch (e: any) {
+            notifyError(e, '骨架导入失败');
+        } finally {
+            setImportingSkeleton(false);
+        }
+    };
+
+    const toggleSchemaLock = async (next: boolean) => {
+        try {
+            await projectsApi.setSchemaLock(Number(projectId), next);
+            setSchemaLocked(next);
+            message.success(next
+                ? '骨架已锁定：后续构建不会重抽/合并，实例严格按此骨架生成'
+                : '骨架已解锁：后续构建可按文档变更增量演化');
+        } catch (e: any) {
+            notifyError(e, '骨架锁定操作失败');
+        }
+    };
+
+    const onNodeClick = (node: any) => {        setSelectedElement(node);
         setIsDrawerOpen(true);
         setDrawerTab('detail');   // 点击类/实例默认展示详情（与实例探索一致），编辑在第二个页签
         setDetailNodeId(null);
@@ -1721,6 +1881,8 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
             label: '导入导出',
             children: [
                 { key: 'import-ttl', icon: <FileTextOutlined />, label: '导入 TTL / JSON' },
+                { key: 'import-skeleton', icon: <FileTextOutlined />, label: '导入骨架（JSON/Excel/TTL）…' },
+                { key: 'edit-skeleton', icon: <EditOutlined />, label: '在线编辑骨架…' },
                 { key: 'import-project', icon: <CloudDownloadOutlined />, label: '从其他项目导入框架' },
                 { key: 'export', icon: <ExportOutlined />, label: '导出图谱…' },
             ],
@@ -1771,6 +1933,24 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
             case 'import-ttl': {
                 const el = document.getElementById('ttl-import-input');
                 if (el) el.click();
+                break;
+            }
+            case 'import-skeleton': {
+                openSkeletonImport();
+                break;
+            }
+            case 'edit-skeleton': {
+                if (schemaLocked) {
+                    confirmModal({
+                        title: '骨架已锁定，仍要编辑？',
+                        content: '在线编辑保存会用表格内容替换当前骨架（实例与规则保留），并视为你确认修改。',
+                        okText: '继续编辑',
+                        cancelText: '取消',
+                        onOk: () => setIsSkeletonEditorOpen(true),
+                    });
+                } else {
+                    setIsSkeletonEditorOpen(true);
+                }
                 break;
             }
             case 'import-project': {
@@ -1853,7 +2033,17 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                                     {hasSchema ? <CheckCircleOutlined /> : '1'}
                                 </span>
                                 <div className="leading-tight">
-                                    <div className="text-sm font-medium" style={{ color: '#E6EAF2' }}>抽取框架</div>
+                                    <div className="flex items-center gap-1.5">
+                                        <span className="text-sm font-medium" style={{ color: '#E6EAF2' }}>抽取框架</span>
+                                        {schemaLocked && (
+                                            <Tooltip title="骨架已锁定：构建不再重抽/合并，实例严格按此骨架生成；点击解锁">
+                                                <Tag color="gold" style={{ marginInlineEnd: 0, cursor: 'pointer' }}
+                                                     onClick={(e) => { e.stopPropagation(); toggleSchemaLock(false); }}>
+                                                    骨架已锁定 · 解锁
+                                                </Tag>
+                                            </Tooltip>
+                                        )}
+                                    </div>
                                     <div className="text-xs" style={{ color: '#8B94AB' }}>定义类与关系 · {classCount} 个类</div>
                                 </div>
                             </div>
@@ -2175,6 +2365,12 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                                         评测问题
                                     </Button>
                                 </Tooltip>
+                                <Tooltip title="映射模板与列级规则：表格结构映射可复用（命中零 LLM），列规则由数据自动推断">
+                                    <Button size="small" type="primary" ghost icon={<ProfileOutlined />}
+                                            onClick={() => setIsRulesDrawerOpen(true)}>
+                                        映射与规则
+                                    </Button>
+                                </Tooltip>
                             </div>
                         </div>
 
@@ -2202,7 +2398,15 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                                     <Button type="primary" size="large" icon={<ThunderboltOutlined />} onClick={handleSchemaButtonClick}>
                                         {docsLoaded && uploadedDocuments.length > 0 ? 'AI 抽取框架' : docsLoaded ? '去上传文档并抽取' : 'AI 抽取框架'}
                                     </Button>
-                                    <div className="text-xs mt-2" style={{ color: '#8B94AB' }}>
+                                    {/* 已有骨架的旁路入口（R28）：空画布时不强迫用户走 AI 抽取，
+                                        LLM 生成 / 手工整理的 JSON、Excel、TTL 都能直接导入 */}
+                                    <div className="mt-2">
+                                        <Button type="link" size="small" icon={<FileTextOutlined />}
+                                                onClick={openSkeletonImport}>
+                                            已有骨架？直接导入（JSON / Excel / TTL）
+                                        </Button>
+                                    </div>
+                                    <div className="text-xs mt-1" style={{ color: '#8B94AB' }}>
                                         抽取通常需要几分钟（视文档数量与篇幅）；进度弹窗会显示分片批次与预计剩余时间
                                     </div>
                                 </div>
@@ -3032,6 +3236,116 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                             )}
                         </Modal>
 
+                        {/* R28：导入骨架（粘贴 JSON / 上传文件 / TTL / 锁定） */}
+                        <Modal
+                            title="导入骨架（粘贴 / 文件 / 锁定）"
+                            open={isSkeletonModalOpen}
+                            width={760}
+                            onCancel={() => setIsSkeletonModalOpen(false)}
+                            footer={[
+                                <Button key="template" onClick={downloadSkeletonTemplate}>下载模板</Button>,
+                                <Button key="edit" onClick={() => {
+                                    setIsSkeletonModalOpen(false);
+                                    setIsSkeletonEditorOpen(true);
+                                }}>在线编辑表格…</Button>,
+                                skeletonTab === 'paste'
+                                    ? <Button key="prompt" onClick={copySkeletonPrompt}>复制提示词</Button>
+                                    : null,
+                                <Button key="preview" onClick={previewSkeletonImport}>校验预览</Button>,
+                                <Button key="ok" type="primary" loading={importingSkeleton}
+                                        onClick={confirmSkeletonImport}>
+                                    导入并{skeletonLock ? '锁定' : '保存'}
+                                </Button>,
+                            ]}
+                        >
+                            <Tabs
+                                activeKey={skeletonTab}
+                                onChange={(k) => { setSkeletonTab(k as 'paste' | 'file'); setSkeletonPreview(null); }}
+                                items={[
+                                    {
+                                        key: 'paste',
+                                        label: '粘贴 JSON',
+                                        children: (
+                                            <>
+                                                <div className="text-xs mb-2" style={{ color: '#8B94AB' }}>
+                                                    支持任意大模型生成的骨架 JSON（classes / object_properties /
+                                                    datatype_properties）。导入会替换 TBox 并保留已有实例。
+                                                </div>
+                                                <Input.TextArea
+                                                    rows={12}
+                                                    value={skeletonText}
+                                                    onChange={(e) => {
+                                                        setSkeletonText(e.target.value);
+                                                        setSkeletonPreview(null);
+                                                    }}
+                                                    placeholder={'粘贴骨架 JSON，例如：\n{"classes":[{"label":"合同","definition":"法律合同","parent":"","properties":[{"name":"金额","data_type":"float"}]}],"object_properties":[],"datatype_properties":[]}'}
+                                                    style={{ fontFamily: 'monospace', fontSize: 12 }}
+                                                />
+                                            </>
+                                        ),
+                                    },
+                                    {
+                                        key: 'file',
+                                        label: '上传文件',
+                                        children: (
+                                            <>
+                                                <div className="text-xs mb-2" style={{ color: '#8B94AB' }}>
+                                                    Excel / CSV 按「元素类型 · 名称 · 父类/所属类 · 目标类」模板填写，
+                                                    可先点「下载模板」；TTL / OWL 按三元组解析（导入后同样可锁定）。
+                                                </div>
+                                                <Upload.Dragger
+                                                    accept={SKELETON_IMPORT_ACCEPT}
+                                                    maxCount={1}
+                                                    beforeUpload={(f) => { pickSkeletonFile(f as File); return false; }}
+                                                    onRemove={() => { setSkeletonFile(null); setSkeletonPreview(null); }}
+                                                    fileList={skeletonFile
+                                                        ? [{ uid: 'skeleton', name: skeletonFile.name, status: 'done' } as any]
+                                                        : []}
+                                                >
+                                                    <p className="ant-upload-drag-icon">
+                                                        <CloudUploadOutlined />
+                                                    </p>
+                                                    <p className="ant-upload-text">
+                                                        点击或拖入骨架文件（.json / .csv / .xlsx / .ttl / .owl）
+                                                    </p>
+                                                    <p className="ant-upload-hint">
+                                                        表格模板：类/关系/属性三行式；单文件不超过 8MB
+                                                    </p>
+                                                </Upload.Dragger>
+                                            </>
+                                        ),
+                                    },
+                                ]}
+                            />
+                            <div className="mt-3 flex items-center gap-2">
+                                <Switch checked={skeletonLock} onChange={setSkeletonLock} />
+                                <span className="text-xs" style={{ color: '#3D4663' }}>
+                                    导入后锁定骨架（推荐：后续构建不重抽/不合并，实例严格按此骨架生成）
+                                </span>
+                            </div>
+                            {skeletonPreview && (
+                                <div className="mt-2 text-xs" style={{ color: '#3D4663' }}>
+                                    预览：{skeletonPreview.classes} 类 / {skeletonPreview.relations} 关系 /
+                                    {' '}{skeletonPreview.datatype_properties} 数据类型属性；机检
+                                    {' '}{skeletonPreview.checks?.error_count ?? 0} 硬伤 /
+                                    {' '}{skeletonPreview.checks?.warning_count ?? 0} 提醒
+                                </div>
+                            )}
+                        </Modal>
+
+                        {/* R28 Phase 2：在线表格编辑器（少量手工调整） */}
+                        <SkeletonEditorDrawer
+                            open={isSkeletonEditorOpen}
+                            projectId={projectId}
+                            nodes={nodes}
+                            edges={edges}
+                            schemaClasses={schemaClasses}
+                            schemaOps={schemaOps}
+                            schemaLocked={schemaLocked}
+                            onClose={() => setIsSkeletonEditorOpen(false)}
+                            onSaved={loadProject}
+                        />
+
                         {/* 从其他项目导入框架 Modal（跨项目框架复用） */}
                         <Modal
                             title="从其他项目导入框架"
@@ -3087,6 +3401,11 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                         >
                             <CqPanel projectId={Number(projectId)} open={isCqDrawerOpen} />
                         </Drawer>
+
+                        {/* R27：映射模板 + 列级数据规则 */}
+                        <MappingRulesDrawer projectId={Number(projectId)}
+                                            open={isRulesDrawerOpen}
+                                            onClose={() => setIsRulesDrawerOpen(false)} />
 
                         {/* 首轮诊断建议抽屉（O5-B27/F14）：建议卡 = 理由 + 证据 + 转提案/转审核项/忽略 */}
                         <Drawer

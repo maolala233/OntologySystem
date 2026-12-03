@@ -104,6 +104,24 @@ def _rule_axiom_suggestion(item):
     return ("approve", None, "AI 自动申报公理：候选已过五道机检闸（可撤销）")
 
 
+def _rule_schema_change(item):
+    """R30：骨架演化项全部由 AI 决策落地，不再留 pending。
+
+    - 删档待移除（change=remove）：支撑文档已删除，确定性移除；
+    - 定义/父类/端点冲突：返回 None → 交给 LLM 复核（读 payload 的 before/after
+      和项目框架决定采纳新值还是保留旧值）；模型不可用时遗留兜底 reject（保留旧值）。
+    """
+    payload = item.payload or {}
+    change = str(payload.get("change") or "")
+    label = str(payload.get("label") or "")
+    kind = str(payload.get("kind") or "class")
+    if change == "remove":
+        return ("approve", None,
+                f"AI 判断：支撑文档已删除，移除{('类' if kind == 'class' else '关系')}「{label}」")
+    # 语义变更交 LLM 理解后决定；这里不给固定结论
+    return None
+
+
 CONSERVATIVE_RULES: dict[str, Callable] = {
     "entity_merge": _rule_entity_merge,
     "conflict_value": _rule_low_priority_close,
@@ -111,7 +129,9 @@ CONSERVATIVE_RULES: dict[str, Callable] = {
     "low_confidence_entity": _rule_low_priority_close,
     "low_confidence_relation": _rule_low_priority_close,
     "missing_evidence": _rule_low_priority_close,
+    "mapping_issue": _rule_low_priority_close,
     "axiom_suggestion": _rule_axiom_suggestion,
+    "schema_change": _rule_schema_change,
 }
 
 # fast 档遗留项兜底（2026-11-16）：只有“留痕关闭、不改数据”的类型可以 approve；
@@ -120,7 +140,7 @@ CONSERVATIVE_RULES: dict[str, Callable] = {
 _LEFTOVER_SAFE_APPROVE = {
     "conflict_value", "conflict_relationship",
     "low_confidence_entity", "low_confidence_relation",
-    "missing_evidence", "conflict_axiom",
+    "missing_evidence", "conflict_axiom", "mapping_issue",
 }
 
 
@@ -130,6 +150,77 @@ def _leftover_fallback_action(item) -> str:
 
 def _mark_auto(item, rule: str) -> None:
     item.result_ref = {**(item.result_ref or {}), AUTO_RULE_KEY: rule}
+
+
+def _merge_outcome(db: Session, project_id: int, candidate_ids: list[int]) -> dict:
+    """汇总本轮相似叫法的 AI 判断（合并/保持分开），供同义收敛步骤展示与明细。
+
+    只统计进入本轮裁决的聚类项（不含量表留痕行），因此前端显示的数字与
+    「合并重复对象」小步的明细能逐条对上。
+    """
+    from app.infrastructure.database import ReviewItem
+
+    if not candidate_ids:
+        return {"reviewed": 0, "merged": 0, "kept_separate": 0, "groups": []}
+    rows = (db.query(ReviewItem)
+            .filter(ReviewItem.id.in_(candidate_ids)).all())
+    merged_groups: list[dict] = []
+    merged = kept = 0
+    for r in rows:
+        if r.status not in ("approved", "edited", "rejected"):
+            continue
+        cluster = (r.payload or {}).get("cluster") or {}
+        labels = [str(x) for x in (cluster.get("member_labels") or []) if str(x).strip()]
+        canonical = str(cluster.get("canonical_label") or (labels[0] if labels else ""))
+        if not labels and not canonical:
+            continue
+        is_merged = r.status in ("approved", "edited")
+        if is_merged:
+            merged += 1
+        else:
+            kept += 1
+        merged_groups.append({
+            "canonical": canonical,
+            "class": cluster.get("class_label"),
+            "labels": labels or [canonical],
+            "duplicates": [x for x in labels if x != canonical],
+            "decision": "merged" if is_merged else "kept",
+        })
+    return {"reviewed": merged + kept, "merged": merged,
+            "kept_separate": kept, "groups": merged_groups}
+
+
+def _is_stale_merge(db: Session, item) -> bool:
+    """合并项引用的实体 id 是否已被行表重建淘汰。
+
+    graph_data 每次写入会触发 entities/relations 整表重建（id 全换）。消解在
+    创建待审项后立刻回写 blob，id 当场就会失效；此时不能直接判过期——先按
+    (label, class) 重新绑定到现存实体，绑定成功照常交给 AI 裁决（否则所有
+    相似叫法都会被静默跳过，AI 没有任何合并机会）。
+    """
+    if item.item_type != "entity_merge":
+        return False
+    payload = item.payload or {}
+    cluster = payload.get("cluster") or {}
+    ids = cluster.get("member_ids") or []
+    ids = [int(x) for x in ids if isinstance(x, (int, float, str)) and str(x).isdigit()]
+    if not ids:
+        return False
+    from app.infrastructure.database import Entity
+
+    existing = {int(r[0]) for r in
+                db.query(Entity.id).filter(Entity.id.in_(ids)).all()}
+    missing = set(ids) - existing
+    if not missing:
+        return False
+
+    from app.services.review_service import rebind_merge_cluster
+
+    rebound = rebind_merge_cluster(db, item.project_id, payload)
+    if rebound is None:
+        return True
+    item.payload = rebound
+    return False
 
 
 # ── 公理自动申报 + 一致性复验撤回 ──
@@ -246,7 +337,9 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
         return ents, rels
 
     baseline = {u["class"] for u in find_unsatisfiable_classes(_schema())}
-    base_contra_keys = {c["key"] for c in find_data_contradictions(_schema(), *_ents_rels())}
+    # 预载一次实体/关系：逐条复验时复用，避免每条都全表查询（1337/3597 规模下是核检主要耗时）
+    all_ents, all_rels = _ents_rels()
+    base_contra_keys = {c["key"] for c in find_data_contradictions(_schema(), all_ents, all_rels)}
     approved = rolled_back = 0
     for item in items:
         if budget_left_fn is not None and budget_left_fn() <= 0:
@@ -266,10 +359,26 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
         _mark_auto(item, "axiom_auto_declare")
         if axiom_key:
             item.result_ref = {**(item.result_ref or {}), "axiom_key": axiom_key}
-        unsat_now = find_unsatisfiable_classes(_schema())
+        risky = str(payload.get("kind") or "") not in _AXIOM_SAFE_KINDS
+        if not risky:
+            db.commit()
+            approved += 1
+            continue
+        _kind = str(payload.get("kind") or "")
+        # 前置 commit 会触发 graph_data → 行表重建（Entity 行 id 全换），预载的
+        # ORM 对象随即失效；复验前必须重新加载，否则 find_data_contradictions
+        # 访问旧对象抛 ObjectDeletedError 把整个核检阶段打挂（2026-12-03 实测）。
+        try:
+            db.expire_all()
+            all_ents, all_rels = _ents_rels()
+        except Exception:  # noqa: BLE001 —— 重载失败沿用旧集合，复验会自然失败
+            pass
+        unsat_now = (find_unsatisfiable_classes(_schema())
+                     if _kind in _AXIOM_UNSAT_KINDS else [])
         new_unsat = [u for u in unsat_now if u["class"] not in baseline]
-        new_contra = [c for c in find_data_contradictions(_schema(), *_ents_rels())
-                      if c["key"] not in base_contra_keys]
+        new_contra = ([c for c in find_data_contradictions(_schema(), all_ents, all_rels)
+                       if c["key"] not in base_contra_keys]
+                      if _kind in _AXIOM_CONTRA_KINDS else [])
         if new_unsat or new_contra:
             try:
                 undo()
@@ -312,8 +421,17 @@ def _decide_item_fn():
 
 # ── LLM 裁决器（level=llm 默认档）：剩余待审项由 LLM 判断并直接落盘 ──
 
-ADJUDICATOR_MAX_ITEMS = 40       # 单次 LLM 裁决条数上限（超出下轮/下次再裁）
-ADJUDICATOR_TIMEOUT = 180.0      # 单次调用上限：复核 prompt 小（1-8k 字符），正常 5-60s 应回；600s×串行十几次会让"结果确认"小时级（2026-11-09 实测）
+ADJUDICATOR_MAX_ITEMS = 12       # 单次 LLM 裁决条数上限（超出下轮/下次再裁）
+                                 # 2026-12-03：合并聚类一条含 3-12 个成员，40 条/批的 prompt
+                                 # 曾把 glm-5-3 拖过 90s → 整批判失败被兜底关闭；12 条/批更稳
+ADJUDICATOR_TIMEOUT = 120.0      # 单次调用上限：小批复核正常 20-60s 应回，超时走文本兜底
+# 不影响数据矛盾/不可满足判定的公理类型：跳过逐条全量复验（加速核检）
+_AXIOM_SAFE_KINDS = {"transitive", "symmetric", "inverse_of", "subproperty_of"}
+# 按公理类型选择复验通道：子类/等价/互斥只可能 TBox 不可满足；函数类只可能数据反证
+_AXIOM_UNSAT_KINDS = {"subclass_of", "equivalent_classes", "disjoint_with",
+                      "cardinality", "domain_fix", "range_fix"}
+_AXIOM_CONTRA_KINDS = {"functional", "inverse_functional", "cardinality",
+                       "domain_fix", "range_fix"}
 ADJUDICATE_WALL_BUDGET = 600.0   # 整阶段墙钟预算：超时停止复核，剩余项留待下次构建
 
 _ADJUDICATOR_JSON_SCHEMA = {
@@ -353,6 +471,9 @@ ADJUDICATOR_SYSTEM_PROMPT = (
     "4. 公理违例/逻辑冲突（conflict_axiom）：approve = 以现状留痕关闭（不改数据）；"
     "该违例是真实数据错误且需要保留警示时也 approve；噪音才 reject。\n"
     "5. 低置信/缺证据项：approve = 接受现状留痕；明显是抽取错误才 reject。\n"
+    "6. 框架变更（schema_change）：change=remove（支撑文档已删）→ approve；"
+    "definition/parent/endpoints 对比 before/after：新描述更具体、且与类/关系清单不矛盾才 approve"
+    "（采纳新值），否则 reject（保留旧值）；没有 before/after 或证据不足 → reject。\n"
     "每条给一句话 reason。只输出 JSON：{\"verdicts\":[...]}。"
 )
 
@@ -400,6 +521,13 @@ def _slim_item(item, reason_cap: int = 160) -> dict:
     elif item.item_type == "axiom_suggestion":
         slim["axiom"] = {"kind": payload.get("kind"),
                          "summary": (payload.get("summary") or "")[:reason_cap]}
+    elif item.item_type == "schema_change":
+        # R30：让 LLM 看到变更前后值，才谈得上"根据理解"决定采纳新值还是保留旧值
+        slim["change"] = payload.get("change")
+        slim["kind"] = payload.get("kind")
+        slim["label"] = payload.get("label")
+        slim["before"] = str(payload.get("before") or "")[:200]
+        slim["after"] = str(payload.get("after") or "")[:200]
     return slim
 
 
@@ -424,10 +552,9 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
     approved = rejected = failed = 0
     by_type: dict[str, int] = {}
     item_by_id = {i.id: i for i in items}
-    for batch_start in range(0, len(items), ADJUDICATOR_MAX_ITEMS):
-        if budget_left_fn is not None and budget_left_fn() <= 0:
-            break  # 阶段墙钟预算耗尽：剩余项留待下次构建复核
-        batch = items[batch_start:batch_start + ADJUDICATOR_MAX_ITEMS]
+
+    def _call_batch(batch: list) -> tuple[list, list | None]:
+        """只做 LLM 调用（无 DB），供线程池并发执行。"""
         user_prompt = ("【本体类清单】" + "、".join(classes[:150]) +
                        "\n【关系清单】" + "、".join(props[:150]) +
                        "\n【待审核项】\n" +
@@ -442,8 +569,6 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
         except Exception:  # noqa: BLE001 —— 走文本通道兜底
             verdicts = None
         if not isinstance(verdicts, list):
-            # json_object 降级场景（glm 等不支持 json_schema 的模型）：修复器可能返回
-            # None（空回复）或键漂移（模型写 verdict 而非 action）——退文本通道宽容解析
             try:
                 from app.adapters.axiom_llm import _coerce_json
 
@@ -455,6 +580,26 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
                 verdicts = data.get("verdicts") if isinstance(data, dict) else None
             except Exception:  # noqa: BLE001
                 verdicts = None
+        return batch, verdicts if isinstance(verdicts, list) else None
+
+    batches = [items[i:i + ADJUDICATOR_MAX_ITEMS]
+               for i in range(0, len(items), ADJUDICATOR_MAX_ITEMS)]
+    results: list[tuple[list, list | None]] = []
+    if batches:
+        # 并发抓取模型判断，落盘仍在主线程串行（db session 不跨线程）。
+        from concurrent.futures import ThreadPoolExecutor
+
+        _workers = min(4, len(batches))
+        with ThreadPoolExecutor(max_workers=_workers) as ex:
+            futs = []
+            for batch in batches:
+                if budget_left_fn is not None and budget_left_fn() <= 0:
+                    break
+                futs.append(ex.submit(_call_batch, batch))
+            for f in futs:
+                results.append(f.result())
+
+    for batch, verdicts in results:
         if not isinstance(verdicts, list):
             failed += len(batch)
             continue
@@ -494,9 +639,14 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
 
 
 def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
-                          level: Optional[str] = None) -> dict:
+                          level: Optional[str] = None,
+                          item_types: Optional[list[str]] = None,
+                          skip_priority: Optional[tuple[str, ...]] = None) -> dict:
     """对项目 pending 审核项跑一遍自动裁决（claimed 不动——可能正被人看着）。
 
+    item_types：只处理指定审核类型（分歧调和阶段先做一次冲突裁决，避免全部
+    堆到最后一步，也让「AI 判断处理」小步有真实结果可展示）。
+    skip_priority：跳过指定优先级（分歧调和先处理低风险，critical/high 留到结果核检）。
     返回 {"level", "scanned", "auto_approved", "rolled_back", "by_type": {...}}。
     """
     own = db is None
@@ -522,6 +672,14 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                    .filter(ReviewItem.project_id == project_id,
                            ReviewItem.status == "pending")
                    .all())
+        if item_types:
+            _allow = {str(x) for x in item_types}
+            pending = [it for it in pending if it.item_type in _allow]
+        if skip_priority:
+            _skip = set(skip_priority)
+            pending = [it for it in pending if it.priority not in _skip]
+        merge_candidate_ids = [it.id for it in pending
+                               if it.item_type == "entity_merge"]
         rules = dict(CONSERVATIVE_RULES)
 
         # 公理项走申报+复验专用通道；其余按规则表
@@ -535,6 +693,19 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
         decide = _decide_item_fn()
         for item in pending:
             if item.item_type == "axiom_suggestion":
+                continue
+            # 过期合并项（实体行已被重建）：直接留痕关闭，不能执行合并
+            if _is_stale_merge(db, item):
+                try:
+                    decide(item, SYSTEM_ACTOR, "reject",
+                           note="数据已更新，跳过过期合并（可在 AI 处理记录中查看）",
+                           db=db)
+                    _mark_auto(item, "stale_merge")
+                    db.commit()
+                    by_type[item.item_type] = by_type.get(item.item_type, 0) + 1
+                    auto_approved += 1
+                except Exception:  # noqa: BLE001
+                    db.rollback()
                 continue
             rule = rules.get(item.item_type)
             if rule is None:
@@ -565,6 +736,10 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             decide2 = _decide_item_fn()
             for item in pending:
                 if item.status != "pending":
+                    continue
+                # R28/R30：骨架演化项由 _rule_schema_change 在规则表阶段决策
+                # （留/删/保持现状），fast 循环不再二次处理，避免把刚 rejected 的项又 approve。
+                if item.item_type == "schema_change":
                     continue
                 if item.item_type == "entity_merge":
                     payload = item.payload or {}
@@ -597,7 +772,29 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                         .filter(ReviewItem.project_id == project_id,
                                 ReviewItem.status == "pending")
                         .all())
+            if item_types:
+                _allow = {str(x) for x in item_types}
+                leftover = [it for it in leftover if it.item_type in _allow]
+            if skip_priority:
+                _skip = set(skip_priority)
+                leftover = [it for it in leftover if it.priority not in _skip]
             leftover_before = len(leftover)
+            # 过期合并项先关闭，别送进 LLM（否则模型批准后会触发已删除实体合并）
+            stale_items = [it for it in leftover if _is_stale_merge(db, it)]
+            if stale_items:
+                decide_stale = _decide_item_fn()
+                for it in stale_items:
+                    try:
+                        decide_stale(it, SYSTEM_ACTOR, "reject",
+                                     note="数据已更新，跳过过期合并", db=db)
+                        _mark_auto(it, "stale_merge")
+                    except Exception:  # noqa: BLE001
+                        db.rollback()
+                try:
+                    db.commit()
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                leftover = [it for it in leftover if it not in stale_items]
             llm_leftover: dict = {}
             if leftover and _budget_left() > 0:
                 try:
@@ -618,6 +815,12 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                              .filter(ReviewItem.project_id == project_id,
                                      ReviewItem.status == "pending")
                              .all())
+            if item_types:
+                _allow = {str(x) for x in item_types}
+                still_pending = [it for it in still_pending if it.item_type in _allow]
+            if skip_priority:
+                _skip = set(skip_priority)
+                still_pending = [it for it in still_pending if it.priority not in _skip]
             decide3 = _decide_item_fn()
             for item in still_pending:
                 try:
@@ -638,7 +841,8 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                    "leftover_before": leftover_before,
                    "llm_leftover": {k: v for k, v in llm_leftover.items()
                                     if k != "by_type"},
-                   "fallback_closed": fallback_closed}
+                   "fallback_closed": fallback_closed,
+                   "merge_outcome": _merge_outcome(db, project_id, merge_candidate_ids)}
             if _budget_left() < 0:
                 out["budget_exceeded"] = True
             return out
@@ -652,11 +856,18 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                          .filter(_RI.project_id == project_id,
                                  _RI.status == "pending")
                          .all())
+            if item_types:
+                _allow = {str(x) for x in item_types}
+                remaining = [it for it in remaining if it.item_type in _allow]
+            if skip_priority:
+                _skip = set(skip_priority)
+                remaining = [it for it in remaining if it.priority not in _skip]
             llm_res = _llm_adjudicate(db, project_id, remaining,
                                       budget_left_fn=_budget_left)
             by_type.update(llm_res.pop("by_type", {}) or {})
         out = {"level": lvl, "scanned": len(pending), "auto_approved": auto_approved,
-               "rolled_back": rolled_back, "by_type": by_type}
+               "rolled_back": rolled_back, "by_type": by_type,
+               "merge_outcome": _merge_outcome(db, project_id, merge_candidate_ids)}
         if llm_res:
             out["llm"] = llm_res
         return out

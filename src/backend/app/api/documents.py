@@ -36,19 +36,35 @@ def _ext_of(filename: str) -> str:
     return name.rsplit(".", 1)[1].lower()
 
 
-def _reject_if_building(project_id: int, action: str) -> None:
+def _reject_if_building(project_id: int, action: str, *,
+                        allow_stopping: bool = False) -> None:
     """构建进行中禁止改文档集合（2026-11-16）。
 
     管线各阶段按阶段开头的文档/切片快照推进：运行中上传的文档只会出现在
     后续阶段的切片查询里（骨架没见过它、实例却抽到了它的实体）；删除则会把
     正在铺的切片凭空抽走，甚至让后续阶段直接报「没有可用的已解析切片」。
     一律 409 拒绝，等构建结束（或先停止构建）再改。
+
+    allow_stopping：用户已经点过「停止」、任务正在收尾（cancelling）时，允许
+    继续上传新增文档（2026-12-02 用户反馈：停止后立刻重传会撞 409，被误判成
+    "构建进行中"）。删除/清空仍保持拒绝——老任务可能正在读切片，删文档风险更高。
     """
     from app.tasks.pipeline_tasks import pipeline_build_active
 
-    if pipeline_build_active(project_id):
+    if pipeline_build_active(project_id, allow_stopping=allow_stopping):
+        stopping = False
+        try:
+            from app.tasks.pipeline_tasks import get_task_progress, pipeline_running_task_id
+
+            tid = pipeline_running_task_id(project_id)
+            prog = get_task_progress(tid) if tid else None
+            stopping = bool(prog and prog.get("status") == "cancelling")
+        except Exception:  # noqa: BLE001
+            stopping = False
+        hint = ("上次构建正在停止，请稍等几秒再试" if stopping
+                else "请等待本次构建结束，或先停止构建再操作")
         raise APIError(
-            f"构建进行中，暂不能{action}。请等待本次构建结束，或先停止构建再操作",
+            f"构建进行中，暂不能{action}。{hint}",
             code="PIPELINE_RUNNING", http_status=409)
 
 
@@ -95,7 +111,7 @@ async def upload_documents(
 ):
     """多文件上传：服务端算 sha256 → 同项目命中即 409（带既有 doc，整批拒绝不落半批）→ MinIO → 记录 →（可选）parse 队列。"""
     require_project_role(project_id, "editor", current_user, db)
-    _reject_if_building(project_id, "上传文档")
+    _reject_if_building(project_id, "上传文档", allow_stopping=True)
     if not files:
         raise APIError("请至少上传一个文件", code="EMPTY_UPLOAD", http_status=400)
     allowed_backends = {"auto", "docling_ocr", "docling", "vl_model", "native"}
@@ -139,6 +155,26 @@ async def upload_documents(
                                    "uploaded_filenames": [s["filename"] for s in staged
                                                           if s["sha"] in {e.sha256 for e in existing}]})
 
+        # 同名文件更新（2026-12-03 用户要求）：文件名不变、内容变化 → 视为新版本。
+        # 旧版本软删并清理分块/向量（与删除接口同口径），新文件按 uploaded 重新解析；
+        # 这样不会出现同一份资料新旧两版同时参与抽取。
+        replaced: list[str] = []
+        _names = {s["filename"] for s in staged}
+        _new_shas = {s["sha"] for s in staged}
+        _old_same_name = (db.query(UploadedDocument)
+                          .filter(UploadedDocument.project_id == project_id,
+                                  UploadedDocument.deleted_at.is_(None),
+                                  UploadedDocument.filename.in_(_names),
+                                  UploadedDocument.sha256.notin_(list(_new_shas)))
+                          .all())
+        now = datetime.utcnow()
+        for old in _old_same_name:
+            _purge_document_derived(db, old)
+            old.deleted_at = now
+            replaced.append(old.filename)
+        if replaced:
+            db.flush()
+
         saved = []
         for s in staged:
             key = minio.build_key(project_id, s["filename"])
@@ -179,15 +215,21 @@ async def upload_documents(
                 logger.warning(f"[documents] 解析任务批量派发失败（可手动 POST parse 重试）: {e}")
         logger.info(f"[documents] 项目 {project_id} 上传 {len(saved)} 个文档 by user {current_user.id}"
                     + (f"，派发 {len(task_ids)} 个解析任务（{inline_count} 个进程内执行）" if auto_parse else ""))
-        if saved and inline_count == len(saved):
+        if not auto_parse:
+            msg = f"已存储 {len(saved)} 个文档（未自动解析，可在列表点「解析」开始）"
+        elif saved and inline_count == len(saved):
             msg = f"已存储 {len(saved)} 个文档，未检测到解析 worker，已在本服务进程内自动解析"
         elif inline_count:
             msg = f"已存储 {len(saved)} 个文档，解析任务已派发（{inline_count} 个进程内执行）"
         else:
             msg = f"已存储 {len(saved)} 个文档，解析任务已派发"
+        if replaced:
+            msg += f"；同名文件已更新 {len(replaced)} 个，旧版本已停用"
+            msg += "并重新解析" if auto_parse else "，请手动解析新版本"
         return {
             "status": "success",
             "saved": [{**_doc_out(d), "task_id": task_ids.get(d.id)} for d in saved],
+            "replaced": sorted(set(replaced)),
             "auto_parse": auto_parse,
             "message": msg,
         }

@@ -169,6 +169,7 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
             char_end=int(ce) if isinstance(ce, int) else None,
             extraction_method="llm_ner",
             checksum=sha256_hex(f"{data.get('source_document')}|{chunk_index}||{evidence}"),
+            locator=data.get("locator") if isinstance(data.get("locator"), dict) else None,
         ))
         n_prov += 1
 

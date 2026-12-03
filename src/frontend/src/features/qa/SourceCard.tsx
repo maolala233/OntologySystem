@@ -30,6 +30,26 @@ export const REF_TYPE_LABEL: Record<string, string> = {
     axiom: '本体公理',
 };
 
+/** 业务分层（2026-12-02，参考 qOntology 答案卡的「本体 / 规则」标签）：
+ *  技术 ref_type 翻译成人话，卡片头只露这一层；原始通道名挂 tooltip。 */
+export const EVIDENCE_KIND_LABEL: Record<string, string> = {
+    fact: '本体事实',
+    rule: '业务规则',
+    inference: '语义推理',
+    document: '文档证据',
+    tool: '工具查询',
+};
+
+const KIND_BY_REF: Record<string, string> = {
+    graph_edge: 'fact',
+    graph_node: 'fact',
+    axiom: 'rule',
+    inference: 'inference',
+    tool_query: 'tool',
+    vector_chunk: 'document',
+    keyword_chunk: 'document',
+};
+
 /** 推演类引用（不是检索命中，而是规则/公理推出来的）用品牌紫，其余用品牌蓝 */
 const REF_TYPE_TONE: Record<string, 'brand' | 'violet'> = {
     vector_chunk: 'brand',
@@ -40,6 +60,29 @@ const REF_TYPE_TONE: Record<string, 'brand' | 'violet'> = {
     inference: 'violet',
     axiom: 'violet',
 };
+
+/** 内部层次谓词翻成人话；instance_of 自指（"X 属于类 X"）没有信息量，直接不显示标题 */
+const HIERARCHY_PREDICATE: Record<string, string> = {
+    instance_of: '属于类',
+    subclass_of: '父类为',
+};
+
+/** 关系事实的结构化标题（实体 —关系→ 实体/共 N 个对象）；无三元组返回空 */
+export function tripleTitle(source: QaSource): { subject: string; predicate: string; tail: string; plain?: boolean } | null {
+    const subject = (source.subject || '').trim();
+    const predicate = (source.predicate || '').trim();
+    if (!subject || !predicate) return null;
+    const tail = source.object_count
+        ? `共 ${source.object_count} 个${source.object ? source.object : '对象'}`
+        : (source.object || '').trim();
+    if (!tail) return null;
+    const hierarchy = HIERARCHY_PREDICATE[predicate];
+    if (hierarchy) {
+        if (subject === tail) return null;  // instance_of 自指：标题没有增量信息
+        return { subject, predicate: hierarchy, tail, plain: true };
+    }
+    return { subject, predicate, tail };
+}
 
 export default function SourceCard({ index, source, highlighted }: {
     index: number;
@@ -61,12 +104,17 @@ export default function SourceCard({ index, source, highlighted }: {
         ? 'bg-[rgba(91,141,239,0.10)] shadow-[inset_2px_0_0_0_#5B8DEF]'
         : 'hover:bg-[rgba(255,255,255,0.55)]';
     const toneCls = REF_TYPE_TONE[source.ref_type] === 'violet' ? 'tk-chip tk-chip--violet' : 'tk-chip';
+    const kind = source.evidence_kind || KIND_BY_REF[source.ref_type] || '';
+    const kindLabel = EVIDENCE_KIND_LABEL[kind] || REF_TYPE_LABEL[source.ref_type] || source.ref_type;
+    const triple = tripleTitle(source);
 
     return (
         <div className={`rounded-[8px] px-2.5 py-2 text-[12px] transition-colors ${cardCls}`}>
             <div className="mb-1 flex flex-wrap items-center gap-1.5">
                 <span className="tk-chip tk-chip--quiet tk-mono !px-1.5">[{index + 1}]</span>
-                <span className={toneCls}>{REF_TYPE_LABEL[source.ref_type] ?? source.ref_type}</span>
+                <Tip text={`检索通道：${REF_TYPE_LABEL[source.ref_type] ?? source.ref_type}`}>
+                    <span className={toneCls}>{kindLabel}</span>
+                </Tip>
                 {/* 文件名直接可见，不再挂同文悬停提示（2026-11-25）：
                     气泡内容和这行文字完全一样，只是干扰 */}
                 <span className="flex min-w-0 items-center gap-1 text-[#3B4A63]">
@@ -81,6 +129,19 @@ export default function SourceCard({ index, source, highlighted }: {
                     </Tip>
                 )}
             </div>
+            {triple && (
+                /* 结构化标题行（参考 qOntology 证据卡「实体：X / 关系：Y」）：
+                   原文引述仍在下文，这里只把三元组一眼讲清 */
+                <div className="mb-1 flex flex-wrap items-center gap-x-1 gap-y-0.5 pl-1 text-[12px] leading-[1.7]">
+                    <span className="font-medium text-[#3B4A63]">{triple.subject}</span>
+                    <span className={triple.plain
+                        ? 'text-[11.5px] text-[#5B8DEF]'
+                        : 'tk-mono text-[11px] text-[#5B8DEF]'}>
+                        {triple.plain ? triple.predicate : `—[${triple.predicate}]→`}
+                    </span>
+                    <span className="text-[#3B4A63]">{triple.tail}</span>
+                </div>
+            )}
             {cls ? (
                 /* 图节点清单：摘要行粗体 + 实例列表；列表过长时卡内滚动 */
                 <div className="pl-1">

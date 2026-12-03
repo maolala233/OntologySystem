@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 
 from collections.abc import Callable
 from typing import Any, Optional
@@ -25,6 +26,18 @@ MANUAL_REVIEW_THRESHOLD = 0.75  # 0.75–0.85 生成 review_items(entity_merge)�
 # 拼音层候选判定（04 §5：jaro_winkler≥0.9 或 leva≤2）
 PINYIN_JW_THRESHOLD = 0.9
 PINYIN_LEVA_MAX = 2
+
+
+def _differs_only_by_numbers(a: str, b: str) -> bool:
+    """两个名字只差数字/IP → 是不同节点（redis1/redis2、不同 IP），绝不合并。"""
+    na, nb = normalize_label(a), normalize_label(b)
+    if not na or not nb or na == nb:
+        return False
+    return re.sub(r"\d+", "#", na) == re.sub(r"\d+", "#", nb)
+
+
+def _label_shape_ratio(a: str, b: str) -> float:
+    return SequenceMatcher(None, normalize_label(a), normalize_label(b)).ratio()
 
 
 class DuplicateCluster(BaseModel):
@@ -297,6 +310,8 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
                         # 短编码余弦虚高，绝不做模糊合并
                         if _is_code_like(ents[i]["label"]) and _is_code_like(ents[j]["label"]):
                             continue
+                        if _differs_only_by_numbers(ents[i]["label"], ents[j]["label"]):
+                            continue  # 同名骨架不同编号/IP：不同对象
                         vector_pairs.append((min(i, j), max(i, j)))
             continue
         # blocking 桶：全拼键 + 首字母键 + 音节键（防"星辰1号/星辰一号"这类接续差异漏配）
@@ -323,6 +338,8 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
                     seen_pairs.add(pair)
                     # 编码形对：拼音/JW 相似无意义（长公共前缀虚高），跳过
                     if _is_code_like(ents[i]["label"]) and _is_code_like(ents[j]["label"]):
+                        continue
+                    if _differs_only_by_numbers(ents[i]["label"], ents[j]["label"]):
                         continue
                     sim = _pinyin_similar(ents[i]["label"], ents[j]["label"])
                     if sim is None:
@@ -354,6 +371,10 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
                         # props 抬高的伪相似：降为待复核（sim 压到 auto 线下，
                         # 簇聚合按 max(event) 定 needs_review）
                         sim = round(auto_threshold - 0.01, 4)
+                    elif _label_shape_ratio(ents[i]["label"], ents[j]["label"]) < 0.98:
+                        # 标签只是"像"（共享长前缀/后缀，中间语义不同）：
+                        # 向量易高估，压回复核区，不自动合并
+                        sim = round(auto_threshold - 0.01, 4)
                 union(i, j, sim, "vector")  # <0.60 放行
 
     # 输出簇：根 → 成员；相似度/层取该簇 union 事件的最大值
@@ -371,6 +392,26 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
                 best_sim, best_layer = sim, layer
         if best_sim <= 0.0:  # 簇必有 union 事件；防御缺省回 L1
             best_sim, best_layer = 1.0, "normalized"
+        # 自动合并安全闸（2026-12-03 实测：单链接聚类会把 A~B~C 串成一大簇，
+        # 最大相似度却按 A~B 计算 → 组内语义不同的成员被自动并掉）。要求：
+        # ① 簇内所有 vector 边 ≥auto；② 每个成员与 canonical 有直接边且 ≥auto
+        # （或与 canonical 归一化同名）。不满足则整簇转 AI/人工复核。
+        cluster_events = [(i, j, sim_, layer_) for i, j, sim_, layer_ in events
+                          if i in member_set and j in member_set]
+        _vector_edges = [(i, j, sim_) for i, j, sim_, layer_ in cluster_events
+                         if layer_ == "vector"]
+        _safe = not any(sim_ < auto_threshold for _i, _j, sim_ in _vector_edges)
+        if _safe:
+            for m in members:
+                if m == root:
+                    continue
+                if normalize_label(ents[m]["label"]) == normalize_label(ents[root]["label"]):
+                    continue
+                _direct = max((sim_ for i, j, sim_, _l in cluster_events
+                               if {i, j} == {root, m}), default=0.0)
+                if _direct < auto_threshold:
+                    _safe = False
+                    break
         cluster = DuplicateCluster(
             canonical_label=ents[root]["label"],
             class_label=ents[root]["class_label"],
@@ -382,9 +423,7 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
             # 拼音层证据弱（长名共享前/后缀即可过 JW/leva 阈值：2026-11-03 项目 238 实测
         # 「零售管理域/财务管理域/风险管理域」等 60 个不同实体被误并）——一律转人工，
         # 自动合并只认 L1 归一化同名、L1.5 编码形精确同名、L3 向量 ≥auto 三条硬证据
-        needs_review=((best_layer not in ("normalized", "codeish")
-                       and best_sim < auto_threshold)
-                      or best_layer in ("pinyin", "crossclass")),
+        needs_review=(not _safe) or best_layer in ("pinyin", "crossclass"),
         )
         clusters.append(cluster)
     clusters.sort(key=lambda c: (-c.similarity, c.canonical_label))
@@ -437,6 +476,7 @@ def merge_entities(canonical_id: int, duplicate_ids: list[int],
         canonical.aliases = aliases[:64]
 
         merged_ids = []
+        merged_labels: list[str] = []
         relations_migrated = 0
         seen_edges: set[tuple[int, str, int]] = {
             (r.subject_id, r.predicate, r.object_id)
@@ -469,12 +509,14 @@ def merge_entities(canonical_id: int, duplicate_ids: list[int],
             d.status = "merged"
             d.canonical_id = canonical_id
             merged_ids.append(d_id)
+            merged_labels.append(str(d.label or ""))
 
         # 可逆登记（审核队列留痕，状态直接 approved——合并不需要人再裁决）
         db.add(ReviewItem(
             project_id=canonical.project_id,
             item_type="entity_merge",
             payload={"canonical_id": canonical_id, "merged_ids": merged_ids,
+                     "merged_labels": merged_labels,
                      "canonical_label": canonical.label,
                      "strategy": property_strategy},
             reason="自动/手动合并留痕（可逆拆分依据）",

@@ -320,6 +320,7 @@ def _entity_provenance(db: Session, project_id: int, entity_id: int) -> list[dic
              "chunk_index": p.chunk_index, "evidence": p.evidence_text,
              "char_start": p.char_start, "char_end": p.char_end,
              "method": p.extraction_method, "checksum": p.checksum,
+             "locator": p.locator if isinstance(p.locator, dict) else None,
              "created_at": p.created_at.isoformat() if p.created_at else None}
             for p, d in rows]
 
@@ -459,6 +460,7 @@ def edge_detail(project_id: int, edge_id: int,
                             "document_name": d.filename if d else None,
                             "chunk_index": p.chunk_index, "evidence": p.evidence_text,
                             "method": p.extraction_method,
+                            "locator": p.locator if isinstance(p.locator, dict) else None,
                             "created_at": p.created_at.isoformat() if p.created_at else None}
                            for p, d in prov_rows]}
 

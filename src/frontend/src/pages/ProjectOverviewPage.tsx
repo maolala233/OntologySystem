@@ -5,8 +5,8 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { message } from '../shared/feedback';
-import { Button, Tag, Tooltip } from 'antd';
+import { message, confirmModal, notifyError } from '../shared/feedback';
+import { Button, Input, Modal, Select, Tag, Tooltip } from 'antd';
 
 const fmtDate = (v?: string | null) =>
     v ? new Date(v).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
@@ -15,6 +15,7 @@ import { NodeIndexOutlined, RocketOutlined } from '@ant-design/icons';
 import { BuildSummary, pipelineApi } from '../api/pipeline';
 import type { PipelineStatus } from '../api/pipeline';
 import { versionsApi } from '../api/governance';
+import { projectSkeletonApi, skeletonsApi, type SkeletonTemplate } from '../api/skeletons';
 import { useAuthStore } from '../shared/auth/authStore';
 import { PROJECT_STATUS, statusChip } from '../shared/projectStatus';
 import PipelinePanel from '../features/builder/components/PipelinePanel';
@@ -43,6 +44,13 @@ const ProjectOverviewPage: React.FC = () => {
     const [publishedVersionNo, setPublishedVersionNo] = useState<number | null>(null);
     // 实时管线状态（5s 轮询权威值，比摘要里的 last_pipeline 新）+ 文档数
     const [pipeStatus, setPipeStatus] = useState<string | null>(null);
+    // R29：当前骨架 / 选择骨架（非专家模式）
+    const [skelPickerOpen, setSkelPickerOpen] = useState(false);
+    const [skelOptions, setSkelOptions] = useState<SkeletonTemplate[]>([]);
+    const [skelPickId, setSkelPickId] = useState<number | null>(null);
+    const [skelBusy, setSkelBusy] = useState(false);
+    const [saveSkelOpen, setSaveSkelOpen] = useState(false);
+    const [saveSkelName, setSaveSkelName] = useState('');
 
     const load = useCallback(async () => {
         if (!Number.isFinite(pid) || pid <= 0) return;
@@ -137,6 +145,9 @@ const ProjectOverviewPage: React.FC = () => {
     // 「停止中（cancelling）」backend 仍持锁（老任务可能还在写产物），继续锁住（2026-11-19）
     const docsLocked = ['running', 'queued', 'cancelling'].includes(pipeStatus || '')
         || (!pipeStatus && ['running', 'queued', 'cancelling'].includes(summary?.pipeline?.status || ''));
+    // R30：停止中允许继续上传新文档（后端已放行）；删除仍按 docsLocked 置灰
+    const pipelineStopping = pipeStatus === 'cancelling'
+        || (!pipeStatus && summary?.pipeline?.status === 'cancelling');
 
     // 管线状态跃迁自动刷新（2026-11-07 SSE 版）：PipelinePanel 订阅后端事件流
     // （运行锁为事实源），状态经 onPipeStatus 上抛——页面不再自建 5s 轮询
@@ -193,6 +204,118 @@ const ProjectOverviewPage: React.FC = () => {
         // idle/running/queued/scheduled 之间跃迁一律不重拉（2026-11-19）：
         // 结果区是否显示由 building 决定，徽标由上面的 pipeStatus 推导，
         // 项目元数据（名称/领域/时间）在这段时间不会变；终态才需要同步一次
+    }, [pid, load, loadProject]);
+
+    // ── R29：骨架资产（选择/更换/重新应用/改用 AI）──
+    const openSkeletonPicker = useCallback(async () => {
+        setSkelPickerOpen(true);
+        setSkelPickId(summary?.skeleton?.id ?? null);
+        setSkelBusy(true);
+        try {
+            const r = await skeletonsApi.list();
+            const items = r.items || [];
+            setSkelOptions(items);
+            // 当前骨架资产可能已删除：不要用不在下拉里的 id 预选（否则显示成裸数字）
+            const cur = summary?.skeleton?.id;
+            setSkelPickId(cur && items.some((x) => x.id === cur) ? cur : null);
+        } catch {
+            setSkelOptions([]);
+            setSkelPickId(null);
+        } finally {
+            setSkelBusy(false);
+        }
+    }, [summary?.skeleton?.id]);
+
+    const applySkeletonPick = useCallback(async () => {
+        if (!skelPickId) {
+            message.warning('请选择一个骨架');
+            return;
+        }
+        setSkelBusy(true);
+        try {
+            const r = await projectSkeletonApi.apply(pid, skelPickId, {
+                rebuild_instances: true,
+            });
+            const hasDocs = (summary?.parse_quality?.total ?? 0) > 0;
+            message.success(`已应用骨架「${r.skeleton_name}」：${r.classes} 类 / ${r.relations} 关系`
+                + (hasDocs ? '，开始清空旧实例并按新骨架重新抽取' : '；上传文档后构建即可抽取实例'));
+            setSkelPickerOpen(false);
+            if (hasDocs) {
+                await pipelineApi.runWhenIdle(pid, {});
+                setPipelineSignal((v) => v + 1);
+            }
+            await load();
+            await loadProject(pid);
+        } catch (e: any) {
+            notifyError(e, '应用骨架失败');
+        } finally {
+            setSkelBusy(false);
+        }
+    }, [pid, skelPickId, summary?.parse_quality?.total, load, loadProject]);
+
+    const saveProjectAsSkeleton = useCallback(async () => {
+        const name = saveSkelName.trim();
+        if (!name) {
+            message.warning('请输入骨架名称');
+            return;
+        }
+        setSkelBusy(true);
+        try {
+            const tpl = await projectSkeletonApi.saveAs(pid, name);
+            message.success(`已存为骨架资产「${tpl.name}」：${tpl.class_count} 类 / ${tpl.relation_count} 关系`);
+            setSaveSkelOpen(false);
+            setSaveSkelName('');
+            await load();
+        } catch (e: any) {
+            notifyError(e, '存为骨架失败');
+        } finally {
+            setSkelBusy(false);
+        }
+    }, [pid, saveSkelName, load]);
+
+    const reapplyCurrentSkeleton = useCallback(async () => {
+        const cur = summary?.skeleton;
+        if (!cur) return;
+        setSkelBusy(true);
+        try {
+            await projectSkeletonApi.apply(pid, cur.id, { rebuild_instances: true });
+            const hasDocs = (summary?.parse_quality?.total ?? 0) > 0;
+            message.success(hasDocs
+                ? `已重新应用骨架「${cur.name}」，开始按新版本骨架抽取实例`
+                : `已重新应用骨架「${cur.name}」；上传文档后构建即可抽取实例`);
+            if (hasDocs) {
+                await pipelineApi.runWhenIdle(pid, {});
+                setPipelineSignal((v) => v + 1);
+            }
+            await load();
+            await loadProject(pid);
+        } catch (e: any) {
+            notifyError(e, '重新应用骨架失败');
+        } finally {
+            setSkelBusy(false);
+        }
+    }, [pid, summary?.skeleton, summary?.parse_quality?.total, load, loadProject]);
+
+    const clearSkeleton = useCallback(() => {
+        confirmModal({
+            title: '改用 AI 抽取？',
+            content: '将清除当前骨架和已有实例，构建时由 AI 从文档重新提炼骨架与实例。'
+                + '此操作会生成版本快照，可回滚，但会覆盖当前手工骨架。',
+            okText: '清空并重新抽取',
+            cancelText: '取消',
+            onOk: async () => {
+                try {
+                    await projectSkeletonApi.clear(pid, true);
+                    await pipelineApi.runWhenIdle(pid, { restart: true });
+                    message.success('已改回 AI 抽取，开始全量重建');
+                    setPipelineSignal((v) => v + 1);
+                    await load();
+                    await loadProject(pid);
+                } catch (e: any) {
+                    notifyError(e, '改用 AI 抽取失败');
+                }
+            },
+        });
     }, [pid, load, loadProject]);
 
     return (
@@ -464,10 +587,98 @@ const ProjectOverviewPage: React.FC = () => {
                                        ? (isExpert ? `/projects/${pid}/reviews` : `/projects/${pid}/result`)
                                        : `/projects/${pid}/${tab}`)} />
 
+                    {/* R29：当前骨架（非专家模式）——项目引用的是骨架资产的应用快照 */}
+                    {projectReady && summary && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-[rgba(91,141,239,0.10)] px-5 py-2.5 text-[12.5px]">
+                            <span className="shrink-0 text-[#8A94AB]">当前骨架</span>
+                            {summary.skeleton ? (
+                                <>
+                                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>{summary.skeleton.name}</Tag>
+                                    <span className="text-[#66738F]">
+                                        {summary.skeleton.class_count} 类 · {summary.skeleton.relation_count} 关系 ·{' '}
+                                        {summary.skeleton.property_count} 属性
+                                    </span>
+                                    {!summary.skeleton.exists && (
+                                        <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                                            资产已删除（快照仍生效）
+                                        </Tag>
+                                    )}
+                                    {summary.skeleton.stale && (
+                                        <Tag color="gold" style={{ marginInlineEnd: 0 }}>骨架有更新</Tag>
+                                    )}
+                                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                                        {summary.skeleton.stale && (
+                                            <Button type="link" size="small" loading={skelBusy}
+                                                    onClick={() => void reapplyCurrentSkeleton()}>
+                                                重新应用
+                                            </Button>
+                                        )}
+                                        {summary.skeleton.exists && (
+                                            <Button type="link" size="small"
+                                                    onClick={() => navigate(`/skeletons?edit=${summary.skeleton!.id}`)}>
+                                                编辑骨架
+                                            </Button>
+                                        )}
+                                        <Button type="link" size="small" onClick={() => void openSkeletonPicker()}>
+                                            重新选择骨架
+                                        </Button>
+                                        <Button type="link" size="small" danger onClick={clearSkeleton}>
+                                            改用 AI 抽取
+                                        </Button>
+                                    </div>
+                                </>
+                            ) : summary.schema_locked ? (
+                                <>
+                                    <span className="text-[#66738F]">已锁定骨架（自定义/导入，未登记为资产）</span>
+                                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                                        <Button type="link" size="small"
+                                                disabled={(summary?.schema.classes_total ?? 0) === 0}
+                                                onClick={() => {
+                                                    setSaveSkelName(`${projectName || '项目'}骨架`);
+                                                    setSaveSkelOpen(true);
+                                                }}>
+                                            存为骨架资产
+                                        </Button>
+                                        <Button type="link" size="small" onClick={() => void openSkeletonPicker()}>
+                                            重新选择骨架
+                                        </Button>
+                                        <Button type="link" size="small" danger onClick={clearSkeleton}>
+                                            改用 AI 抽取
+                                        </Button>
+                                    </div>
+                                </>
+                            ) : (
+                                <>
+                                    <span className="text-[#66738F]">AI 自动抽取（从文档提炼）</span>
+                                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                                        <Button type="link" size="small"
+                                                disabled={(summary?.schema.classes_total ?? 0) === 0}
+                                                onClick={() => {
+                                                    setSaveSkelName(`${projectName || '项目'}骨架`);
+                                                    setSaveSkelOpen(true);
+                                                }}>
+                                            存为骨架资产
+                                        </Button>
+                                        <Button type="link" size="small"
+                                                onClick={() => void openSkeletonPicker()}>
+                                            选择骨架
+                                        </Button>
+                                        <Button type="link" size="small" onClick={() => navigate('/skeletons')}>
+                                            骨架管理
+                                        </Button>
+                                    </div>
+                                </>
+                            )}
+                        </div>
+                    )}
+
                     {/* 不再挂 onChanged：「解析告一段落」不改变构建产物，摘要由终态跃迁统一刷新；
                         挂了只会在构建结束那一秒和终态刷新撞车，白拉一次 summary（2026-11-19） */}
                     <ProjectDocsCard projectId={pid} pipelineStage={pipeStage}
                                      locked={docsLocked}
+                                     hasSchema={(summary?.schema.classes_total ?? 0) > 0}
+                                     schemaLocked={!!summary?.schema_locked}
+                                     allowUploadWhileStopping={pipelineStopping}
                                      onChanged={bumpPipelineSignal} />
 
                     {!building && summary && summary.schema.classes_total > 0 && (
@@ -479,6 +690,66 @@ const ProjectOverviewPage: React.FC = () => {
                     )}
                 </div>
             </PageScroll>
+
+            {/* R29：选择/重新选择骨架 */}
+            <Modal
+                title={summary?.skeleton ? '重新选择骨架' : '选择骨架'}
+                open={skelPickerOpen}
+                onCancel={() => setSkelPickerOpen(false)}
+                onOk={() => void applySkeletonPick()}
+                okText="应用骨架并重新抽取"
+                confirmLoading={skelBusy}
+                okButtonProps={{ disabled: !skelPickId }}
+                width={520}
+            >
+                <div className="mb-3 text-[12.5px] text-[#52607A]">
+                    应用后会替换当前骨架（TBox）。构建将跳过骨架提炼，并<b>清空旧实例、按新骨架重新抽取</b>，
+                    确保实例与骨架一致。
+                </div>
+                <div className="flex items-end gap-2">
+                    <div className="min-w-0 flex-1">
+                        <Select
+                            className="w-full"
+                            showSearch
+                            optionFilterProp="label"
+                            loading={skelBusy}
+                            placeholder={skelOptions.length ? '选择一个骨架' : '还没有骨架，可先去「骨架管理」创建'}
+                            value={skelPickId ?? undefined}
+                            onChange={(v) => setSkelPickId(v)}
+                            options={skelOptions.map((s) => ({
+                                value: s.id,
+                                label: `${s.name}（${s.class_count} 类 / ${s.relation_count} 关系）`,
+                            }))}
+                        />
+                    </div>
+                    <Button onClick={() => { setSkelPickerOpen(false); navigate('/skeletons'); }}>
+                        骨架管理
+                    </Button>
+                </div>
+                <div className="mt-3 rounded-[8px] bg-[rgba(91,141,239,0.06)] px-3 py-2 text-[11.5px] text-[#52607A]">
+                    选择骨架后点「应用骨架并重新抽取」：旧实例会先清空，再按新骨架生成；无需再手动勾选。
+                </div>
+            </Modal>
+
+            {/* 项目骨架存为可复用资产 */}
+            <Modal
+                title="存为骨架资产"
+                open={saveSkelOpen}
+                onCancel={() => setSaveSkelOpen(false)}
+                onOk={() => void saveProjectAsSkeleton()}
+                okText="保存"
+                confirmLoading={skelBusy}
+                width={440}
+            >
+                <div className="mb-2 text-[12.5px] text-[#52607A]">
+                    把当前项目的骨架（{summary?.schema.classes_total ?? 0} 类 /{' '}
+                    {summary?.schema.object_properties_total ?? 0} 关系）存为可复用资产；
+                    其他项目新建或在「选择骨架」里就能直接选用。
+                </div>
+                <Input value={saveSkelName} onChange={(e) => setSaveSkelName(e.target.value)}
+                       placeholder="骨架名称，如 科创e贷骨架" maxLength={60}
+                       onPressEnter={() => void saveProjectAsSkeleton()} />
+            </Modal>
 
         </div>
     );

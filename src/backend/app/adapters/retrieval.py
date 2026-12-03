@@ -48,6 +48,16 @@ class RetrievedSource(BaseModel):
     ref_type: str = "vector_chunk"  # vector_chunk | graph_edge | graph_node | keyword_chunk | inference | axiom
     score: float = 0.0
     source_document_id: int | None = None  # 前端跳文档预览用
+    # 展示层结构化字段（2026-12-02，参考 qOntology 答案卡）：把技术 ref_type 翻译成
+    # 业务分层「本体事实/业务规则/语义推理/文档证据」，并给证据卡提供 实体-关系 标题行；
+    # 全部可选，检索/排序逻辑不读取这些字段。
+    evidence_kind: str | None = None  # fact | rule | inference | document | tool
+    subject: str | None = None
+    predicate: str | None = None
+    object: str | None = None
+    object_count: int | None = None  # 聚合关系事实的对象总数
+    class_label: str | None = None
+    entities: list[str] = Field(default_factory=list)
 
 
 class QAResult(BaseModel):
@@ -277,6 +287,8 @@ def _prop_distribution_sources(db: Session, query: RetrievalQuery) -> list[Retri
                         cap=4000),
                     ref_type="graph_node",
                     score=0.93,
+                    evidence_kind="fact",
+                    class_label=label,
                 ))
         return out[:3]
     except Exception as e:  # noqa: BLE001
@@ -364,6 +376,8 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
                             f"{len(distinct)} 个不同{label}{multi_part}：{names}{more}"),
                         ref_type="graph_node",
                         score=0.96,
+                        evidence_kind="fact",
+                        class_label=label,
                     ))
             except Exception as e:  # noqa: BLE001 —— 族合并失败回落单类清单
                 logger.warning(f"[retrieval] 类 {label} 类族合并失败：{e}")
@@ -427,6 +441,8 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
             quote=_quote_clip(f"「{label}」类共 {len(insts)} 个实例{doc_part}：{body}"),
             ref_type="graph_node",
             score=0.95,
+            evidence_kind="fact",
+            class_label=label,
         ))
         # 属性分布聚合引用（349 修复，计数题防"数切片可见行"）：问题含计数词时，
         # 对该类实例的 props 做低基数属性扫描——"多少个系统接入"这类属性分布
@@ -470,6 +486,8 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
                                 cap=4000),
                             ref_type='graph_node',
                             score=0.93,
+                            evidence_kind="fact",
+                            class_label=label,
                         ))
             except Exception as e:  # noqa: BLE001 —— 分布聚合失败不影响清单本体
                 logger.warning(f"[retrieval] 类 {label} 属性分布聚合失败：{e}")
@@ -527,6 +545,7 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
                     quote=_quote_clip(f"全图实例总数 {all_total} 个、共 {n_cls} 个类。主要类分布：{overview}{tail}"),
                     ref_type="graph_node",
                     score=0.72,
+                    evidence_kind="fact",
                 ))
         except Exception as e:  # noqa: BLE001 —— 概览失败不影响锚定清单
             logger.warning(f"[retrieval] 类分布概览生成失败：{e}")
@@ -641,6 +660,9 @@ def _axiom_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
             quote=ax["quote"],
             ref_type="axiom",
             score=0.9,
+            evidence_kind="rule",
+            # chips 只收类名：谓词/关系名不是业务实体（"流转告警至" 进实体 chips 会误导）
+            entities=[x for x in ax["clses"] if x],
         )))
     hits.sort(key=lambda t: (t[0], t[1]))
     return [s for _, _, s in hits[:MAX_AXIOM_SOURCES]]
@@ -758,6 +780,7 @@ def _vector_sources(query: RetrievalQuery) -> list[RetrievedSource]:
             ref_type="vector_chunk",
             score=round(sim, 4),
             source_document_id=meta.get("source_document_id"),
+            evidence_kind="document",
         ))
     return out
 
@@ -837,6 +860,7 @@ def _keyword_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource
             ref_type="keyword_chunk",
             score=round(min(0.99, 0.3 + 0.6 * w / top_score), 4),
             source_document_id=chunk.document_id,
+            evidence_kind="document",
         ))
     return out
 
@@ -875,6 +899,11 @@ def _inference_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSour
             quote=f"{r.subject_label} —[{r.predicate_label}]→ {r.object_label}（{origin}推导，语义推理产物）",
             ref_type="inference",
             score=round(min(0.8, 0.3 + 0.12 * hits), 4),
+            evidence_kind="inference",
+            subject=r.subject_label,
+            predicate=r.predicate_label,
+            object=r.object_label,
+            entities=[x for x in (r.subject_label, r.object_label) if x],
         ))
     return out
 
@@ -985,6 +1014,11 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
                     ref_type="graph_edge",
                     score=round(f["score"], 4),
                     source_document_id=doc_id,
+                    evidence_kind="fact",
+                    subject=str(f["subject"]),
+                    predicate=str(f["predicate"]),
+                    object=str(f["object"]),
+                    entities=[str(f["subject"]), str(f["object"])],
                 )
 
             # 枚举聚合（计数题防零头）：同 (主体,谓词) ≥2 条 → 合并成一条对象清单
@@ -1008,9 +1042,13 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
                 if reverse:
                     desc = (f"{fs[0]['object']} ←[{fs[0]['predicate']}]— 共 {len(fs)} 个主体："
                             f"{names}{more}（证据样例：{ev}）")
+                    _agg_subject = str(fs[0]["object"])
+                    _agg_ents = [_agg_subject] + [str(f["subject"]) for f in fs[:3]]
                 else:
                     desc = (f"{fs[0]['subject']} —[{fs[0]['predicate']}]→ 共 {len(fs)} 个对象："
                             f"{names}{more}（证据样例：{ev}）")
+                    _agg_subject = str(fs[0]["subject"])
+                    _agg_ents = [_agg_subject] + [str(f["object"]) for f in fs[:3]]
                 edge_sources.append(RetrievedSource(
                     doc_file=doc_file,
                     quote=_quote_clip(desc, cap=4000),
@@ -1019,6 +1057,11 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
                     ref_type="graph_edge",
                     score=round(min(1.0, max(f["score"] for f in fs) + 0.01), 4),
                     source_document_id=doc_id,
+                    evidence_kind="fact",
+                    subject=_agg_subject,
+                    predicate=str(fs[0]["predicate"]),
+                    object_count=len(fs),
+                    entities=[x for x in _agg_ents if x],
                 ))
             for f in singles:
                 edge_sources.append(_single_fact(f))
@@ -1162,6 +1205,7 @@ def _tool_observations_to_sources(observations: list[dict]) -> list[RetrievedSou
             quote=quote,
             ref_type="tool_query",
             score=0.995,
+            evidence_kind="tool",
         ))
     return out
 
@@ -1285,6 +1329,14 @@ def retrieve_structured(query: RetrievalQuery, db: Session | None = None) -> dic
         "char_start": src.char_start,
         "char_end": src.char_end,
         "score": round(float(src.score or 0), 4),
+        # 展示层结构（2026-12-02）：MCP/REST 调用方可直接渲染业务分层与三元组标题
+        "evidence_kind": src.evidence_kind,
+        "subject": src.subject,
+        "predicate": src.predicate,
+        "object": src.object,
+        "object_count": src.object_count,
+        "class_label": src.class_label,
+        "entities": src.entities,
     } for i, src in enumerate(sources)]
     return {"results": results, "total": len(results),
             "mode": "retrieve",

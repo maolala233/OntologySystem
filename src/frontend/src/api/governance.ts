@@ -8,7 +8,8 @@ import apiClient, { sharedGet } from './client';
 export type ReviewItemType =
     | 'entity_merge' | 'new_class' | 'new_predicate' | 'low_confidence_entity' | 'low_confidence_relation'
     | 'conflict_value' | 'conflict_type' | 'conflict_relationship' | 'missing_evidence'
-    | 'conflict_axiom' | 'axiom_suggestion' | 'schema_match_suggestion' | 'cq_suggestion';
+    | 'conflict_axiom' | 'axiom_suggestion' | 'schema_match_suggestion' | 'cq_suggestion'
+    | 'mapping_issue' | 'schema_change';
 export type ReviewPriority = 'low' | 'medium' | 'high' | 'critical';
 export type ReviewStatus = 'pending' | 'claimed' | 'approved' | 'rejected' | 'edited';
 
@@ -199,6 +200,9 @@ export interface Scorecard {
     evidence_dangling: string[];
     evidence_missing_count: number;
     instance_coverage: number;
+    /** 数据落地覆盖率：可实例化类（表格主体类∪已有实例类）中有实例的占比 */
+    data_coverage?: number;
+    table_subject_count?: number;
     orphan_classes: string[];
     orphan_count: number;
     schema_checks: { passed: boolean; error_count: number; warning_count: number };
@@ -206,6 +210,40 @@ export interface Scorecard {
     pending_reviews: number;
     class_count: number;
     instance_count: number;
+    // R27（qOntology 对齐）：抽取期 issues / 列规则 / 目标覆盖
+    issues_total?: number;
+    issues_by_severity?: Record<string, number>;
+    issues_by_code?: Record<string, number>;
+    evidence_gap?: number;
+    unmapped_columns?: number;
+    orphan_relations?: number;
+    data_rules_total?: number;
+    data_rule_violations?: number;
+    cq_total?: number;
+    cq_covered?: number;
+    cq_coverage_rate?: number;
+    archived_count?: number;
+    /** qOntology 风格质量验证（2026-11-30） */
+    validation?: {
+        overall_score: number;
+        rating: string;
+        items_total: number;
+        items_passed: number;
+        pass_rate: number;
+        target_coverage_rate: number;
+        issues_severe: number;
+        issues_moderate: number;
+        issues_minor: number;
+        panels: Array<{
+            key: 'structure' | 'target' | 'constraint' | string;
+            label: string;
+            score: number;
+            checked: number;
+            problems: number;
+            failed_rules?: string[];
+            items?: Array<{ name: string; passed: boolean }>;
+        }>;
+    };
 }
 
 export const scorecardApi = {

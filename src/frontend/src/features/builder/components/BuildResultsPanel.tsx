@@ -17,7 +17,11 @@ import {
 import { BuildSummary } from '../../../api/pipeline';
 import { publishApi } from '../../../api/governance';
 import { publishWithDomain } from './publishFlow';
+import IssuesDrawer from './IssuesDrawer';
+import QualityPanel from './QualityPanel';
+import AxiomDrawer from './AxiomDrawer';
 import DecoConstellation from '../../../components/DecoConstellation';
+import { ReadOutlined } from '@ant-design/icons';
 
 interface Props {
   projectId: number;
@@ -33,6 +37,8 @@ interface Props {
 const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publishedVersionNo, hasDomain, onPublishedChange }) => {
   const navigate = useNavigate();
   const [publishing, setPublishing] = useState(false);
+  const [issuesOpen, setIssuesOpen] = useState(false);
+  const [axiomOpen, setAxiomOpen] = useState(false);
   // 发布状态以后端 is_published 为准；版本号仅取自 publication 快照供展示
   // （单看版本号会把"刚入库的 schema/full 快照"误判成已发布——2026-11-06 实测修复）
   const published = !!summary.is_published && publishedVersionNo != null;
@@ -79,6 +85,10 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publis
     { title: '公理', value: summary.axioms.total, c: '#B8790F', t: 'rgba(242,185,80,0.24)', icon: <SafetyCertificateOutlined /> },
   ];
   const checkOk = !checks || checks.error_count === 0;
+  // R27：映射模板命中 / 机器诊断（有数据才展示这一行）
+  const issuesTotal = Number(summary.issues_summary?.total || 0);
+  const issuesBySeverity = summary.issues_summary?.by_severity || {};
+  const showQualityStrip = !!(summary.mapping_template_hits || issuesTotal);
 
   return (
     <Card size="small"
@@ -96,6 +106,10 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publis
                   {publishedVersionNo != null ? `已发布 v${publishedVersionNo}` : '已发布'}
                 </Tag>
               )}
+              <Button size="small" type="primary" ghost icon={<ReadOutlined />}
+                      onClick={() => setAxiomOpen(true)}>
+                公理查看
+              </Button>
               <Button size="small" type="primary" ghost icon={<NodeIndexOutlined />}
                       onClick={() => navigate(`/projects/${projectId}/result?tab=graph`)}>
                 查看图谱
@@ -176,6 +190,52 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publis
           ))}
         </div>
       </div>
+      {/* R27：目标覆盖 / 列规则 / 模板命中 / 机器诊断（一行细指标，不抢主统计带） */}
+      {showQualityStrip && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#8A94AB]">
+          {summary.mapping_template_hits ? <span>映射模板命中 <b style={{ color: '#6D3FD8' }}>{summary.mapping_template_hits}</b>（零 LLM 复用）</span> : null}
+          {issuesTotal ? (
+            <Button type="link" size="small" className="!p-0 !h-auto !text-[12px]"
+                    onClick={() => setIssuesOpen(true)}>
+              机器诊断 {issuesTotal} 条
+              {issuesBySeverity.warning ? `（警告 ${issuesBySeverity.warning}）` : ''}
+            </Button>
+          ) : null}
+        </div>
+      )}
+      {/* R28：骨架演化摘要（新增自动、冲突/待移除进审核） */}
+      {(() => {
+        const evo = summary.evolution;
+        const added = evo?.added || {};
+        const nCls = (added.classes || []).length;
+        const nRel = (added.relations || []).length;
+        const nConf = (evo?.conflicts || []).length;
+        const nRem = (evo?.removal_candidates || []).length;
+        if (!nCls && !nRel && !nConf && !nRem && !summary.schema_locked) return null;
+        return (
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#8A94AB]">
+            {summary.schema_locked && <Tag color="gold" style={{ marginInlineEnd: 0 }}>骨架已锁定</Tag>}
+            {(nCls || nRel) ? (
+              <span>
+                骨架演化：新增 <b style={{ color: '#0E8A6D' }}>+{nCls}</b> 类 /
+                <b style={{ color: '#0E8A6D' }}> +{nRel}</b> 关系
+              </span>
+            ) : null}
+            {nConf ? (
+              /* R30：全 AI 代处理，构建结束不再积压"待确认"；这里只报告判断结果，
+                 明细在环形进度旁的「AI 处理记录」浮窗 */
+              <span>冲突 {nConf} 项（AI 已判断）</span>
+            ) : null}
+            {nRem ? (
+              <span>移除 {nRem} 项（依据文档已删）</span>
+            ) : null}
+          </div>
+        );
+      })()}
+      {/* R27：本体质量评估（构建后展示，指标口径与记分卡一致） */}
+      <QualityPanel projectId={projectId} axiomTotal={summary.axioms?.total}
+                    issuesTotal={issuesTotal}
+                    onOpenIssues={() => setIssuesOpen(true)} />
       {/* 质量自检行只保留"有问题"态（2026-11-26）：「机检通过」这类常态提示不再展示 */}
       {checks && !checkOk && (
         <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
@@ -186,6 +246,10 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, checks, publis
           </span>
         </div>
       )}
+      <IssuesDrawer projectId={projectId} open={issuesOpen}
+                    onClose={() => setIssuesOpen(false)} />
+      <AxiomDrawer projectId={projectId} open={axiomOpen}
+                   onClose={() => setAxiomOpen(false)} />
       <style>{`
         /* 取消发布：中性描边 + 灰字（压过页面的次要按钮配色），hover 才转冷调红（2026-11-17） */
         .br-unpublish.ant-btn:not(:disabled) { color: #8A94AB !important; }

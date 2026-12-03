@@ -21,6 +21,8 @@ export interface CreateProjectRequest {
     description?: string;
     domain_id?: number;
     domain_name?: string;
+    /** R29：新建时应用骨架资产（构建跳过骨架提炼，实例按骨架生成） */
+    skeleton_id?: number;
 }
 
 export interface UpdateProjectRequest {
@@ -105,6 +107,7 @@ export const projectsApi = {
             const response = await apiClient.post(`/api/projects?${queryString}`, {
                 name: data.name,
                 description: data.description,
+                ...(data.skeleton_id ? { skeleton_id: data.skeleton_id } : {}),
             });
             return response.data;
         }
@@ -216,6 +219,60 @@ export const projectsApi = {
     updateOntology: async (projectId: number, data: { nodes: any[], edges: any[] }): Promise<any> => {
         const response = await apiClient.post(`/api/projects/${projectId}/update-ontology`, data);
         return response.data;
+    },
+
+    /** R28：导入外部骨架 JSON（LLM/手工），支持预览与锁定 */
+    importSchemaJson: async (projectId: number, payload: {
+        content?: string;
+        schema?: any;
+        mode?: 'replace' | 'merge';
+        lock?: boolean;
+        force?: boolean;
+        dry_run?: boolean;
+        /** replace 时也保留业务规则/结构映射（在线编辑器用） */
+        keep_aux?: boolean;
+    }): Promise<any> => {
+        const response = await apiClient.post(
+            `/api/projects/${projectId}/schema/import-json`, payload, { timeout: 120_000 });
+        return response.data;
+    },
+
+    /** R28：锁定/解锁骨架 */
+    setSchemaLock: async (projectId: number, locked: boolean): Promise<{ locked: boolean }> => {
+        const response = await apiClient.patch(
+            `/api/projects/${projectId}/schema/lock`, { locked });
+        return response.data;
+    },
+
+    /** R28 Phase 2：导入骨架文件（JSON / Excel / CSV 模板） */
+    importSchemaFile: async (projectId: number, file: File, options?: {
+        mode?: 'replace' | 'merge';
+        lock?: boolean;
+        force?: boolean;
+        dry_run?: boolean;
+        keep_aux?: boolean;
+    }): Promise<any> => {
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('mode', options?.mode || 'replace');
+        formData.append('lock', String(options?.lock ?? true));
+        formData.append('force', String(options?.force ?? false));
+        formData.append('dry_run', String(options?.dry_run ?? false));
+        formData.append('keep_aux', String(options?.keep_aux ?? false));
+        const response = await apiClient.post(
+            `/api/projects/${projectId}/schema/import-file`, formData,
+            { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120_000 });
+        return response.data;
+    },
+
+    /** R28 Phase 2：下载骨架导入模板（xlsx/csv） */
+    downloadSchemaTemplate: async (projectId: number, format: 'xlsx' | 'csv' = 'xlsx'): Promise<void> => {
+        const response = await apiClient.get(
+            `/api/projects/${projectId}/schema/import-template`,
+            { params: { format }, responseType: 'blob', timeout: 120_000 });
+        const fallback = `骨架导入模板.${format}`;
+        const filename = resolveFilenameFromDisposition(response.headers['content-disposition'], fallback);
+        triggerBlobDownload(new Blob([response.data]), filename);
     },
 
     // 统一导出下载（semantica 适配层）：6 种 RDF 序列化 + 平台 JSON（可导回）

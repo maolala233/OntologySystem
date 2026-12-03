@@ -164,6 +164,8 @@ class ExtractedEntity(BaseModel):
     confidence: float = 0.0          # LLM 自报值（修复缺陷 #3：不再伪造）
     evidence: str = ""               # 实体所在原句（修复缺陷 #11）
     chunk_index: int = 0
+    # R27：行级定位（表格展开产物：{kind:'table_row',signature,row_index,row_text}）
+    locator: dict[str, Any] | None = None
 
 
 class ExtractedRelation(BaseModel):
@@ -174,6 +176,7 @@ class ExtractedRelation(BaseModel):
     confidence: float = 0.0
     evidence: str = ""
     chunk_index: int = 0
+    locator: dict[str, Any] | None = None
 
 
 class ExtractionResult(BaseModel):
@@ -195,6 +198,8 @@ class ExtractionResult(BaseModel):
     pattern_calibrated_count: int = 0                     # B11 pattern 校准降置信数
     # O3-B15：闸门违例明细（{kind,label,detail}，定向修复 pick_worst_chunks 消费）
     gate_violations: list[dict] = Field(default_factory=list)
+    # R27：确定性守卫 issues（{code,severity,target,detail,evidence}；不阻断，落 pipeline_issues）
+    issues: list[dict] = Field(default_factory=list)
 
 
 class SchemaExtractionResult(BaseModel):
@@ -219,6 +224,8 @@ class SchemaExtractionResult(BaseModel):
     structure_maps: list[dict] = Field(default_factory=list)
     # 结构映射（表格/条款 → 行主体类 + 列→关系/属性），实例阶段确定性展开用
     structure_map_calls: int = 0  # 实际发起 LLM 决策的签名数（缓存命中不计）
+    # R27：确定性守卫 issues（证据/覆盖/未映射列/模板冲突），落 pipeline_issues
+    issues: list[dict] = Field(default_factory=list)
 
 
 # ── 缺陷 #9：LLM 输出缓存（model, prompt_hash）→ Redis 8h ──
@@ -744,7 +751,8 @@ def extract_schema(chunks: list, base_uri: str,
                    phase_cb: Optional[Callable[[str, int, int], None]] = None,
                    cancel_cb: Optional[Callable] = None,
                    guidance: Optional[str] = None,
-                   strict_config: Optional[list[dict]] = None) -> SchemaExtractionResult:
+                   strict_config: Optional[list[dict]] = None,
+                   structure_maps_seed: Optional[list[dict]] = None) -> SchemaExtractionResult:
     """分块并行抽取 TBox → 归并去重（label_normalized）→ 跨切片关系缝合 → 悬空引用建占位类标记 pending。
 
     - 并行线程预算统一取 settings.LLM_MAX_CONCURRENCY（与全局模型并发闸同源）
@@ -791,6 +799,9 @@ def extract_schema(chunks: list, base_uri: str,
         if use_cache:
             cached = _cache_get(key)
             if cached is not None:
+                # R27：缓存命中也要过确定性守卫（否则热启动 issues 会凭空消失）
+                from app.adapters.candidate_guards import check_schema_chunk_payload
+                result.issues.extend(check_schema_chunk_payload(cached, text, idx))
                 return idx, cached, True, ""
         feedback = ""
         last_err = "未知错误"
@@ -813,6 +824,9 @@ def extract_schema(chunks: list, base_uri: str,
             if payload is not None:
                 if use_cache:
                     _cache_put(key, payload)
+                # R27：切片级确定性守卫（业务规则证据可定位性 / 空类名）
+                from app.adapters.candidate_guards import check_schema_chunk_payload
+                result.issues.extend(check_schema_chunk_payload(payload, text, idx))
                 return idx, payload, False, ""
             feedback = last_err
         return idx, None, False, last_err
@@ -879,6 +893,10 @@ def extract_schema(chunks: list, base_uri: str,
                         "domain": str(op.get("domain") or "").strip(),
                         "range": str(op.get("range") or "").strip(),
                         "confidence": _coerce_confidence(op.get("confidence")),
+                        # R27：关系证据锚点来源（证据闭合率按 doc+chunk 统计）
+                        "evidence": str(op.get("evidence") or "")[:1024],
+                        "_source_chunk_index": idx,
+                        "_source_doc": doc_by_idx.get(idx, ""),
                     })
             for dp in payload.get("datatype_properties") or []:
                 name = str(dp.get("name") or "").strip()
@@ -948,10 +966,27 @@ def extract_schema(chunks: list, base_uri: str,
         maps, map_calls = generate_structure_maps(
             prepared, [c["label"] for c in classes], obj_props, llm_call,
             model_name, use_cache=use_cache, cancel_cb=cancel_cb,
+            existing_maps=structure_maps_seed,
             progress_cb=((lambda d, t: _notify_phase("structure", d, t))
                          if phase_cb is not None else None))
         result.structure_maps = maps
         result.structure_map_calls = map_calls
+        # R27：结构映射关系锚定到首个出现该表头的切片（证据=表格列引用，闭合率可核）
+        from app.adapters.structure_expand import _norm_signature as _nsig
+        from app.adapters.structure_expand import parse_md_tables as _pmt
+
+        sig_first_idx: dict[str, int] = {}
+        for _m in maps:
+            _sig = _nsig(str(_m.get("signature") or ""))
+            if not _sig or _sig in sig_first_idx:
+                continue
+            for _idx, _text, _doc, _h in prepared:
+                if _nsig(_h) == _sig:
+                    sig_first_idx[_sig] = _idx
+                    break
+                if any(_nsig("|".join(_hd)) == _sig for _hd, _rows in _pmt(_text)):
+                    sig_first_idx[_sig] = _idx
+                    break
         # 映射新增的关系声明 → TBox（列即关系的正式入约）
         for m_ in maps:
             for col in m_.get("columns") or []:
@@ -963,9 +998,13 @@ def extract_schema(chunks: list, base_uri: str,
                 rk = f"{normalize_label(pred)}|{normalize_label(dom)}|{normalize_label(rng)}"
                 if rk not in obj_props and normalize_label(pred) not in {
                         normalize_label(str(o.get("label") or "")) for o in obj_props.values()}:
-                    obj_props[rk] = {"label": pred, "domain": dom, "range": rng,
-                                     "confidence": 0.9,
-                                     "evidence": "结构映射：列「" + col.get("column") + "」为引用列"}
+                    entry = {"label": pred, "domain": dom, "range": rng,
+                             "confidence": 0.9,
+                             "evidence": "结构映射：列「" + col.get("column") + "」为引用列"}
+                    _si = sig_first_idx.get(_nsig(str(m_.get("signature") or "")))
+                    if _si is not None:
+                        entry["_source_chunk_index"] = _si
+                    obj_props[rk] = entry
     except Exception as e:  # noqa: BLE001 —— 映射是增强，失败退回纯 LLM 形态
         result.warnings.append(f"结构映射跳过: {e}")
     _phases["structure_maps_seconds"] = round(time.perf_counter() - _t_structure, 6)
@@ -1052,14 +1091,30 @@ def extract_schema(chunks: list, base_uri: str,
                 if rk in existing_rk:
                     continue
                 existing_rk.add(rk)
+                ev = str(r.get("evidence") or "")[:1024]
+                # R27：缝合关系按证据原文回查所在切片（证据闭合率需要 doc+chunk 锚点）
+                src_idx = None
+                if ev:
+                    ev_key = "".join(ev.split())
+                    for _si, _stext, _sdoc, _sh in prepared:
+                        if ev in _stext or ev_key in "".join(_stext.split()):
+                            src_idx = _si
+                            break
                 obj_props[f"{normalize_label(label)}|{d}|{g}"] = {
                     "label": label, "domain": norm2label[d], "range": norm2label[g],
                     "confidence": _coerce_confidence(r.get("confidence")),
-                    "evidence": str(r.get("evidence") or "")[:1024]}
+                    "evidence": ev,
+                    **({"_source_chunk_index": src_idx} if src_idx is not None else {})}
                 stitched += 1
     result.stitched_relations = stitched
     result.stitch_segments = len(segs) if len(classes) >= 2 and len(prepared) >= 2 else 0
     _phases["stitch_seconds"] = round(time.perf_counter() - _t_stitch, 6)
+
+    # R27：TBox 覆盖守卫（必须在悬空引用补占位类之前，否则悬空问题会被"洗掉"）
+    from app.adapters.candidate_guards import check_tbox_coverage
+
+    result.issues.extend(check_tbox_coverage(list(merged.values()),
+                                             list(obj_props.values())))
 
     # 悬空引用 → 占位类标记 pending（04 §3.1 SchemaGate 归一）
     class_norms = set(merged.keys())
@@ -1253,6 +1308,7 @@ def _infer_table_edge_relations(prepared: list, obj_props: dict[str, dict]) -> i
 
     col_values: dict[str, set[str]] = {}   # 列名 → 取值集合（跨表块聚合）
     col_order: list[str] = []
+    col_chunk: dict[str, int] = {}         # R27：列首次出现的切片（证据锚点）
     subject_cols: set[str] = set()         # 每表首列 = 行主体列，不作关系候选
     for _idx, text, _doc, _hdr in prepared:
         header, rows = _cells(text)
@@ -1262,7 +1318,10 @@ def _infer_table_edge_relations(prepared: list, obj_props: dict[str, dict]) -> i
             subject_cols.add(str(header[0]).strip())
         for ci, name in enumerate(header):
             name = str(name).strip()
-            if not name or name in col_values:
+            if not name:
+                continue
+            col_chunk.setdefault(name, _idx)
+            if name in col_values:
                 continue
             col_order.append(name)
             col_values[name] = set()
@@ -1307,9 +1366,12 @@ def _infer_table_edge_relations(prepared: list, obj_props: dict[str, dict]) -> i
         key = f"{normalize_label(label)}||"
         if key not in obj_props and normalize_label(label) not in {
                 normalize_label(str(o.get("label") or "")) for o in obj_props.values()}:
-            obj_props[key] = {"label": label, "domain": None, "range": None,
-                              "confidence": 0.8,
-                              "evidence": f"表格列「{name}」取值与其他列互指（边清单型）"}
+            entry = {"label": label, "domain": None, "range": None,
+                     "confidence": 0.8,
+                     "evidence": f"表格列「{name}」取值与其他列互指（边清单型）"}
+            if name in col_chunk:
+                entry["_source_chunk_index"] = col_chunk[name]
+            obj_props[key] = entry
             added += 1
     return added
 
@@ -1931,6 +1993,37 @@ def _dedupe_entities(entities: list) -> list:
     return [best[k] for k in order]
 
 
+def _gate_violations_to_issues(violations: list) -> list[dict]:
+    """闸门违例 → 统一 issue 形状（R27：让低置信/缺证据/类型不匹配进入诊断流水）。"""
+    out: list[dict] = []
+    for v in violations or []:
+        kind = str(getattr(v, "kind", "") or "")
+        if kind not in ("missing_evidence", "low_confidence",
+                        "unknown_class", "unknown_predicate", "domain_range_mismatch"):
+            continue
+        detail = getattr(v, "detail", {}) or {}
+        out.append({
+            "code": kind,
+            "severity": "warning",
+            "source": "gate",  # 闸门违例另有 _materialize_gate_reviews 通道，issue_sink 不重复物化
+            "target": {"kind": "gate", "label": str(getattr(v, "label", "") or ""),
+                       **({k: detail[k] for k in ("chunk_index", "domain", "range")
+                           if k in detail})},
+            "detail": f"闸门违例：{kind}（{getattr(v, 'label', '')}）",
+            "evidence": {},
+        })
+    return out
+
+
+def _finalize_instance_issues(result: ExtractionResult) -> None:
+    """实例抽取收尾：孤儿关系 + 闸门违例 → result.issues（去重后由任务层落库）。"""
+    from app.adapters.candidate_guards import check_orphan_relations
+
+    result.issues.extend(check_orphan_relations(
+        result.relations, [e.label for e in result.entities]))
+    result.issues.extend(_gate_violations_to_issues(result.gate_violations))
+
+
 def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
                       strict_gate: bool = True,
                       promote_policy: Literal["review", "discard", "auto"] = "review",
@@ -1992,6 +2085,10 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
         if use_cache:
             cached = _cache_get(key)
             if cached is not None:
+                # R27：缓存命中同样过守卫，保证冷/热构建的 issues 口径一致
+                from app.adapters.candidate_guards import check_instance_chunk_payload
+                result.issues.extend(check_instance_chunk_payload(
+                    cached, text, idx, tbox_summary))
                 return idx, cached, True, ""
         feedback = ""
         last_err = "未知错误"
@@ -2014,6 +2111,10 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
             if payload is not None:
                 if use_cache:
                     _cache_put(key, payload)
+                # R27：切片级确定性守卫（证据可定位性 / 属性类型·枚举·必填）
+                from app.adapters.candidate_guards import check_instance_chunk_payload
+                result.issues.extend(check_instance_chunk_payload(
+                    payload, text, idx, tbox_summary))
                 return idx, payload, False, ""
             feedback = last_err
         return idx, None, False, last_err
@@ -2109,6 +2210,8 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
     _t_gate = time.perf_counter()
     tbox = {"classes": tbox_summary.get("classes") or {},
             "object_properties": tbox_summary.get("object_properties") or {},
+            # 2026-11-30：补传类层次，否则“子类实例 → 父类声明”的 domain/range 兼容失效
+            "class_parents": tbox_summary.get("class_parents") or {},
             "chunks": chunks_by_idx}
     gate = apply_gate(raw_entities + raw_relations, tbox,
                       PromotePolicy(promote_policy) if isinstance(promote_policy, str)
@@ -2120,6 +2223,8 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
         result.entities = _dedupe_entities([i for i in gate.passed
                                             if isinstance(i, ExtractedEntity)])
         result.relations = [i for i in gate.passed if isinstance(i, ExtractedRelation)]
+        result.gate_violations = [v.model_dump() for v in gate.violations[:500]]
+        _finalize_instance_issues(result)
         profile_metric_accumulate("instance_phases", _phases)
         return result
 
@@ -2147,6 +2252,7 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
                         if normalize_label(r.subject_label) not in dropped
                         and normalize_label(r.object_label) not in dropped]
     result.gate_violations = [v.model_dump() for v in gate.violations[:500]]
+    _finalize_instance_issues(result)
     result.cache_hits = cache_hits
     # 多轮调用（主抽取/修复/展开）时累加各阶段耗时；最终实体/关系数看 instances_stats
     profile_metric_accumulate("instance_phases", _phases)

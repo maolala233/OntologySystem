@@ -28,6 +28,8 @@ export const TYPE_LABEL: Record<string, string> = {
     missing_evidence: '缺证据',
     conflict_axiom: '公理违例',
     axiom_suggestion: '公理建议',
+    mapping_issue: '表格映射问题',
+    schema_change: '骨架演化',
 };
 
 /** 公理建议（O4-F11）：kind 中文名 / 来源徽标（统计推断、AI 生成、双通道佐证） */
@@ -83,6 +85,15 @@ export function humanSummary(item: ReviewItem): string {
             return `识别出关系「${p.subject_label || '?'} → ${p.predicate || '?'} → ${p.object_label || '?'}」，但把握不大${pct(p.confidence) ? `（可信度 ${pct(p.confidence)}）` : ''}，请判断该关系是否成立`;
         case 'missing_evidence':
             return `实体「${p.label || ''}」没能找到原文依据，只保留了所在段落的摘要，请人工核实`;
+        case 'mapping_issue':
+            return `表格「${String(p.signature || p.label || '').slice(0, 40)}」的列「${p.label || p.column || '?'}」未能映射到对象属性或关系${p.detail ? `：${p.detail}` : ''}，请确认是否补充映射`;
+        case 'schema_change': {
+            const kindLabel = p.kind === 'class' ? '类' : '关系';
+            if (p.change === 'remove') {
+                return `支撑${kindLabel}「${p.label || ''}」的文档已删除，确认后将从骨架中移除（软删可恢复）`;
+            }
+            return `新文档中${kindLabel}「${p.label || ''}」的${p.change === 'parent' ? '父级' : p.change === 'definition' ? '定义' : '关系端点'}与已确认骨架不一致，请确认是否更新（旧值保留）`;
+        }
         case 'conflict_type': {
             const sources = Array.isArray(p.sources) ? p.sources : [];
             const classes = [...new Set(sources.map((s: any) => s.class).filter(Boolean))];

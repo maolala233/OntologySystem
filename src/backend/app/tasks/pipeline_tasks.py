@@ -55,14 +55,14 @@ PIPELINE_STALE_SECONDS = int(os.environ.get("PIPELINE_STALE_SECONDS", "180"))
 PIPELINE_STALE_MESSAGE = "构建已中断：超过 3 分钟没有进度（服务重启或 worker 掉线）"
 
 STAGE_DEFS: list[tuple[str, str]] = [
-    ("parse", "读取文档"),
-    ("schema", "提炼概念"),
-    ("instances", "识别业务数据"),
-    ("resolution", "合并重复项"),
-    ("conflicts", "核对冲突"),
-    ("selfcheck", "检查结构"),
-    ("axioms", "补充规则"),
-    ("adjudicate", "检查结果"),
+    ("parse", "资料归集"),
+    ("schema", "语义提炼"),
+    ("instances", "角色识别"),
+    ("resolution", "同义收敛"),
+    ("conflicts", "分歧调和"),
+    ("selfcheck", "语义编排"),
+    ("axioms", "逻辑增补"),
+    ("adjudicate", "结果核检"),
 ]
 
 
@@ -104,32 +104,32 @@ def _stage(stages: list[dict], key: str) -> dict:
 # 显示偏一点，不影响阶段主状态。
 _SUB_STEP_RANGES: dict[str, list[tuple[str, str, int, int]]] = {
     "schema": [
-        ("read", "读取切片", 0, 5),
-        ("extract", "批次抽取", 5, 55),
-        ("assemble", "骨架装配", 55, 65),
-        ("structure", "结构映射", 65, 82),
-        ("stitch", "跨切片缝合", 82, 92),
-        ("write", "写入画布与行表", 92, 100),
+        ("read", "读资料", 0, 5),
+        ("extract", "识别对象与关系", 5, 55),
+        ("assemble", "整理框架", 55, 65),
+        ("structure", "整理数据表", 65, 82),
+        ("stitch", "补全跨资料信息", 82, 92),
+        ("write", "保存结果", 92, 100),
     ],
     "instances": [
-        ("read", "读取切片", 0, 5),
-        ("extract", "批次抽取", 5, 80),
-        ("enrich", "指代消解与结构展开", 80, 85),
-        ("write", "写入画布与行表", 85, 100),
+        ("read", "读资料", 0, 5),
+        ("extract", "识别具体数据", 5, 80),
+        ("enrich", "整理数据归属", 80, 85),
+        ("write", "保存数据", 85, 100),
     ],
     "resolution": [
-        ("load", "读取实体与属性键", 0, 20),
-        ("detect", "相似度聚类判定", 20, 70),
-        ("merge", "合并与待审登记", 70, 100),
+        ("load", "收集对象与属性", 0, 20),
+        ("detect", "判断是否同一对象", 20, 70),
+        ("merge", "合并重复对象", 70, 100),
     ],
     "conflicts": [
-        ("scan", "扫描结果与约束", 0, 55),
-        ("materialize", "检出冲突并登记待审", 55, 100),
+        ("scan", "检查资料间矛盾", 0, 55),
+        ("materialize", "AI 判断处理", 55, 100),
     ],
     "selfcheck": [
-        ("inspect", "机检扫描", 0, 30),
-        ("repair", "AI 定向修复", 30, 90),
-        ("verify", "复检验证", 90, 100),
+        ("inspect", "检查框架结构", 0, 30),
+        ("repair", "自动修正", 30, 90),
+        ("verify", "复核修正结果", 90, 100),
     ],
 }
 # 静默段（无子任务、由管线自己写子进度键）：业务规则挖掘 / 能力问题评测。
@@ -137,10 +137,10 @@ _SUB_STEP_RANGES: dict[str, list[tuple[str, str, int, int]]] = {
 # 阶段整体进度必须按区间折算——否则第一段跑到 50% 时阶段总进度也显示 50%，
 # 而第二段还一点没开始（2026-11-17 用户反馈）。
 _SILENT_STEPS: dict[str, list[tuple[str, str, int, int]]] = {
-    "axioms": [("scan", "公理扫描", 0, 35),
-               ("business_rules", "业务规则挖掘", 35, 100)],
-    "adjudicate": [("adjudicate", "AI 结果审查", 0, 40),
-                   ("cq_eval", "能力问题评测", 40, 100)],
+    "axioms": [("scan", "检查公理规则", 0, 35),
+               ("business_rules", "数据规则校验", 35, 100)],
+    "adjudicate": [("adjudicate", "复核结果", 0, 40),
+                   ("cq_eval", "检查能否回答业务问题", 40, 100)],
 }
 
 
@@ -222,12 +222,253 @@ def build_stage_subs(task_id: str, stages: Optional[list[dict]]) -> dict[str, di
         steps = build_sub_steps(key, sub)
         if not steps:
             continue
+        stage_status = str(st.get("status") or "")
+        # 阶段已终态但子进度键还停在 running（如能力问题评测收尾、解析复用）：
+        # 把 running 归一到终态，否则已完成阶段的小步一直转圈（2026-12-03 反馈）。
+        if stage_status in ("done", "skipped"):
+            for sp in steps:
+                if sp.get("state") == "running":
+                    sp["state"] = "done"
+                    sp["percent"] = 100
+        elif stage_status == "cancelled":
+            for sp in steps:
+                if sp.get("state") == "running":
+                    sp["state"] = "cancelled"
         out[key] = {
             "percent": display_sub_percent(key, sub),
-            "status": sub.get("status"),
+            "status": stage_status or sub.get("status"),
             "message": sub.get("message"),
             "steps": steps,
         }
+    return out
+
+
+def _sub_step_result(stage_key: str, step_key: str,
+                     stats: dict) -> Optional[str]:
+    """每个小步完成后的结果摘要（R30，2026-12-03）：全部来自任务 stats，确定性生成。"""
+    def _n(key: str):
+        v = stats.get(key)
+        return int(v) if isinstance(v, (int, float)) else None
+
+    if stage_key == "schema":
+        if step_key == "read":
+            n = _n("chunks_processed")
+            if n is None:
+                return None
+            return f"读完了 {n} 段资料" if n else "没有读到可用资料"
+        if step_key == "extract":
+            c, o = _n("classes"), _n("object_properties")
+            if c is None:
+                return None
+            return (f"认出 {c} 个业务对象 / {o} 种关系" if c
+                    else "没有认出业务对象")
+        if step_key == "assemble":
+            c = _n("classes")
+            if c is None:
+                return None
+            return f"整理了 {c} 个业务对象" if c else "没有需要整理的对象"
+        if step_key == "structure":
+            n = _n("structure_maps")
+            if n is None:
+                return None
+            return f"识别出 {n} 张数据表" if n else "没有识别到表格结构"
+        if step_key == "stitch":
+            n = _n("stitched_relations")
+            return (f"补全了 {n} 条跨资料关联" if n
+                    else "不需要补全跨资料信息")
+        if step_key == "write":
+            return "已保存语义框架"
+    if stage_key == "instances":
+        if step_key == "read":
+            n = _n("chunks_processed")
+            if n is None:
+                return None
+            return f"读完了 {n} 段资料" if n else "没有读到可用资料"
+        if step_key == "extract":
+            e, r = _n("instances"), _n("relations")
+            if e is None:
+                return None
+            final = _n("final_instances")
+            if e and final is not None and final != e:
+                if final < e:
+                    return (f"整理后保留 {final} 条具体数据 / {r} 条关联"
+                            f"（识别 {e} 条，合并 {e - final} 条重复）")
+                return (f"整理后共 {final} 条具体数据 / {r} 条关联"
+                        f"（识别 {e} 条，补充 {final - e} 条）")
+            return (f"找到 {e} 条具体数据 / {r} 条关联" if e
+                    else "没有找到可归位的具体数据")
+        if step_key == "enrich":
+            exp = stats.get("expansion") or {}
+            added = exp.get("entities_added") if isinstance(exp, dict) else None
+            return f"补充了 {added} 条数据" if added else "不需要补充数据"
+        if step_key == "write":
+            return "已保存业务数据"
+    if stage_key == "resolution":
+        if step_key == "load":
+            n = _n("entities_scanned")
+            if n is None:
+                return None
+            final = _n("final_entities")
+            if final is not None and final != n:
+                return f"检查了 {final} 个对象的叫法（合并前 {n} 个）"
+            return f"检查了 {n} 个对象的叫法" if n else "没有可检查的对象"
+        if step_key == "detect":
+            n = _n("clusters_total")
+            if n is None:
+                return None
+            review = _n("review_created") or 0
+            return (f"发现 {n} 组相似叫法（{review} 组需判断）" if n
+                    else "没有发现重复叫法")
+        if step_key == "merge":
+            auto = _n("auto_merged")
+            if auto is None:
+                return None
+            ai_merged = _n("ai_merged") or 0
+            kept = _n("ai_kept_separate") or 0
+            merged = auto + ai_merged
+            if merged and kept:
+                return f"合并了 {merged} 组重复叫法（另有 {kept} 组确认是不同对象）"
+            if merged:
+                return f"合并了 {merged} 组重复叫法"
+            if kept:
+                return f"检查了 {kept} 组相似叫法，确认都是不同对象"
+            return "没有需要合并的重复对象"
+    if stage_key == "conflicts":
+        if step_key == "scan":
+            n = _n("detected")
+            if n is None:
+                return None
+            return f"发现 {n} 处说法不一致" if n else "资料之间没有发现矛盾"
+        if step_key == "materialize":
+            n = _n("conflict_ai_processed")
+            if n is None:
+                return None
+            kept = _n("conflict_ai_kept") or 0
+            if n and kept:
+                return f"AI 判断处理了 {n} 处（{kept} 处留待结果核检）"
+            if n:
+                return f"AI 判断处理了 {n} 处"
+            return "没有需要 AI 判断的矛盾"
+    if stage_key == "axioms":
+        if step_key == "scan":
+            n = _n("candidates")
+            if n is None:
+                return None
+            return f"检查并处理了 {n} 条公理规则" if n else "公理规则没有变化"
+        if step_key == "business_rules":
+            _dr = _n("data_rules_total")
+            _or = _n("business_rules_total")
+            if _dr is not None or _or is not None:
+                total = (_dr or 0) + (_or or 0)
+                return (f"校验了 {total} 条数据规则（列级 {_dr or 0} / 业务 {_or or 0}）"
+                        if total else "数据规则没有需要调整的地方")
+            n = _n("rules_added")
+            if n is None:
+                return None
+            return f"AI 校验并补充了 {n} 条数据规则" if n else "数据规则没有需要调整的地方"
+    if stage_key == "selfcheck":
+        if step_key == "inspect":
+            n = _n("selfcheck_initial")
+            if n is None:
+                return "检查了框架结构"
+            return ("检查了框架结构，没有发现问题" if not n
+                    else f"检查了框架结构，发现 {n} 个问题")
+        if step_key == "repair":
+            fixed = _n("selfcheck_fixed")
+            if fixed is None:
+                return None
+            return "无需自动修正" if not fixed else f"AI 修正了 {fixed} 处问题"
+        if step_key == "verify":
+            rem = _n("selfcheck_remaining")
+            if rem is None:
+                return None
+            return ("复核通过，结构问题已清零" if not rem
+                    else f"复核完成，仍有 {rem} 处待人工确认")
+    if stage_key == "adjudicate":
+        if step_key == "adjudicate":
+            n = _n("adjudicate_high_reviewed")
+            if n is None:
+                n = _n("auto_approved")
+            if n is None:
+                return None
+            kept = _n("adjudicate_high_pending") or 0
+            if n and kept:
+                return f"重检了 {n} 项影响较大的结果（{kept} 项仍需人工确认）"
+            if n:
+                return f"重检了 {n} 项影响较大的结果，均已确认"
+            return "没有影响较大的结果需要重检"
+    return None
+
+
+# 只有这些业务小步会产出可查看的明细（读资料/保存数据这类中间无产物的步骤不挂"详情"）
+_DETAIL_STEPS: dict[str, set[str]] = {
+    "parse": {"inspect"},
+    "schema": {"extract", "structure", "stitch"},
+    "instances": {"extract", "enrich"},
+    "resolution": {"load", "detect", "merge"},
+    "conflicts": {"scan", "materialize"},
+    "selfcheck": {"inspect", "repair", "verify"},
+    "axioms": {"scan", "business_rules"},
+    "adjudicate": {"adjudicate", "cq_eval"},
+}
+
+
+def _attach_step_results(stage_key: str, steps: list[dict], stats: dict) -> list[dict]:
+    out: list[dict] = []
+    for st in steps:
+        item = dict(st)
+        if item.get("state") == "done":
+            text = _sub_step_result(stage_key, str(item.get("key") or ""), stats)
+            if text:
+                item["result"] = text
+        _key = str(item.get("key") or "")
+        _detail = item.get("state") == "done" and _key in _DETAIL_STEPS.get(stage_key, set())
+        # 有产物才挂详情：结构表/跨资料关联/展开数据为 0 时不挂
+        if _detail and stage_key == "schema" and _key == "extract":
+            _detail = bool(int(stats.get("classes") or 0)
+                           or int(stats.get("object_properties") or 0))
+        if _detail and stage_key == "schema" and _key == "structure":
+            _detail = bool(stats.get("structure_maps"))
+        if _detail and stage_key == "schema" and _key == "stitch":
+            _detail = bool(stats.get("stitched_relations"))
+        if _detail and stage_key == "selfcheck":
+            _n0 = int(stats.get("selfcheck_initial") or 0)
+            if _key == "inspect":
+                _detail = _n0 > 0
+            elif _key == "repair":
+                _detail = int(stats.get("selfcheck_fixed") or 0) > 0
+            elif _key == "verify":
+                _detail = _n0 > 0
+        if _detail and stage_key == "resolution":
+            if _key == "load":
+                _detail = int(stats.get("entities_scanned") or 0) > 0
+            elif _key == "detect":
+                _detail = int(stats.get("clusters_total") or 0) > 0
+            elif _key == "merge":
+                _detail = bool(int(stats.get("auto_merged") or 0)
+                               or int(stats.get("ai_merge_reviewed") or 0))
+        if _detail and stage_key == "conflicts":
+            if _key == "scan":
+                _detail = int(stats.get("detected") or 0) > 0
+            elif _key == "materialize":
+                _detail = int(stats.get("conflict_ai_processed") or 0) > 0
+        if _detail and stage_key == "axioms":
+            if _key == "scan":
+                _detail = int(stats.get("candidates") or 0) > 0
+            elif _key == "business_rules":
+                _detail = bool(int(stats.get("data_rules_total") or 0)
+                               + int(stats.get("business_rules_total") or 0)
+                               or int(stats.get("rules_added") or 0) > 0)
+        if _detail and stage_key == "adjudicate" and _key == "adjudicate":
+            _detail = int(stats.get("adjudicate_high_reviewed") or 0) > 0
+        if _detail and stage_key == "instances" and _key == "extract":
+            _detail = bool(stats.get("instances"))
+        if _detail and stage_key == "instances" and _key == "enrich":
+            _exp = stats.get("expansion") or {}
+            _detail = bool(isinstance(_exp, dict) and _exp.get("entities_added"))
+        if _detail:
+            item["detail_available"] = True
+        out.append(item)
     return out
 
 
@@ -241,7 +482,7 @@ def build_sub_steps(stage_key: str, sub: Optional[dict]) -> list[dict]:
     stats = sub.get("stats") if isinstance(sub.get("stats"), dict) else {}
     explicit = stats.get("steps") if isinstance(stats, dict) else None
     if isinstance(explicit, list) and explicit:
-        return explicit
+        return _attach_step_results(stage_key, explicit, stats)
     try:
         pct = int(sub.get("percent"))
     except (TypeError, ValueError):
@@ -256,8 +497,10 @@ def build_sub_steps(stage_key: str, sub: Optional[dict]) -> list[dict]:
             # 进入后段时管线会写显式 steps，这里的合成结果随即被覆盖。
             state = {"completed": "done", "failed": "failed",
                      "cancelled": "cancelled"}.get(status, "running")
-            return _phase_steps(stage_key, silent[0][0], state,
-                                100 if state == "done" else pct)
+            return _attach_step_results(
+                stage_key,
+                _phase_steps(stage_key, silent[0][0], state,
+                             100 if state == "done" else pct), stats)
         label = _stage_label(stage_key)
         state = {"completed": "done", "failed": "failed",
                  "cancelled": "cancelled"}.get(status, "running")
@@ -281,7 +524,7 @@ def build_sub_steps(stage_key: str, sub: Optional[dict]) -> list[dict]:
             if s["state"] == "pending":
                 s["state"] = status
                 break
-    return steps
+    return _attach_step_results(stage_key, steps, stats)
 
 
 def _sync_stage_times(stages: list[dict], current: Optional[str] = None) -> None:
@@ -341,9 +584,191 @@ def _sub_stage_progress(task_id: str, stage_key: str, percent: int,
     目前前端尚未消费，仅随进度键下发（2026-11-16 按原型预留）。
     """
     try:
-        set_task_progress(f"{task_id}:{stage_key}", stage_key, percent, message,
-                          {"steps": steps} if steps else {}, queue="extract")
+        sub_id = f"{task_id}:{stage_key}"
+        prev = get_task_progress(sub_id) or {}
+        stats = dict(prev.get("stats") or {}) if isinstance(prev.get("stats"), dict) else {}
+        if steps:
+            stats["steps"] = steps
+        set_task_progress(sub_id, stage_key, percent, message, stats, queue="extract")
     except Exception:  # noqa: BLE001 —— 进度写入失败不影响管线
+        pass
+
+
+def _patch_sub_stats(task_id: str, stage_key: str, extra: dict) -> None:
+    """把阶段收尾才确定的统计补进已有子进度键（如合并后的实例数）。"""
+    try:
+        sub_id = f"{task_id}:{stage_key}"
+        sub = get_task_progress(sub_id) or {}
+        stats = dict(sub.get("stats") or {}) if isinstance(sub.get("stats"), dict) else {}
+        stats.update(extra)
+        set_task_progress(sub_id, stage_key, int(sub.get("percent") or 100),
+                          str(sub.get("message") or ""), stats,
+                          queue="extract")
+    except Exception:  # noqa: BLE001 —— 补写失败不影响主流程
+        pass
+
+
+def _sync_instance_props_to_classes(db, project_id: int) -> int:
+    """让实例属性成为其框架类属性的子集（用户口径 2026-12-03）。
+
+    框架类的 properties 是权威属性清单：
+    - 类已声明属性时，实例里多出来的属性从 graph_data（blob 为准）剔除；
+    - 类一个属性都没声明时，用实例属性反推该类的属性清单（按值推断类型），
+      避免整个类的实例属性被清空。
+    返回处理数（剔除 + 空类补齐）。
+    """
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        from app.infrastructure.database import Project
+
+        proj = db.query(Project).filter(Project.id == project_id).first()
+        if proj is None:
+            return 0
+        gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+        schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+        by_label = {str(c.get("label") or ""): c
+                    for c in (schema.get("classes") or []) if isinstance(c, dict)}
+        if not by_label:
+            return 0
+
+        def _type_of(v) -> str:
+            if isinstance(v, bool):
+                return "boolean"
+            if isinstance(v, (int, float)):
+                return "number"
+            if isinstance(v, (list, tuple)):
+                return "array"
+            sv = str(v or "").strip()
+            if sv.replace(".", "", 1).replace("-", "", 1).isdigit():
+                return "number"
+            return "string"
+
+        # 先按类聚合实例属性：空类用实例属性补齐声明
+        inst_props: dict[str, dict[str, list]] = {}
+        for node in (gd.get("nodes") or []):
+            data = node.get("data") if isinstance(node.get("data"), dict) else {}
+            ntype = str(data.get("type") or "")
+            if ntype in ("owl:Class", "Class") or not data.get("class_label"):
+                continue
+            cls_label = str(data.get("class_label") or "")
+            if cls_label not in by_label:
+                continue
+            props = data.get("properties") if isinstance(data.get("properties"), dict) else {}
+            bucket = inst_props.setdefault(cls_label, {})
+            for k, v in props.items():
+                bucket.setdefault(str(k), []).append(v)
+
+        changed = False
+        for cls_label, cls in by_label.items():
+            declared = [p for p in (cls.get("properties") or []) if isinstance(p, dict)]
+            if not declared and inst_props.get(cls_label):
+                cls["properties"] = [{
+                    "name": name[:80],
+                    "data_type": _type_of(values[0]),
+                    "description": "来自实例抽取的数据属性",
+                } for name, values in sorted(inst_props[cls_label].items())[:40]]
+                changed = True
+
+        removed = 0
+        for node in (gd.get("nodes") or []):
+            data = node.get("data") if isinstance(node.get("data"), dict) else {}
+            ntype = str(data.get("type") or "")
+            if ntype in ("owl:Class", "Class") or not data.get("class_label"):
+                continue
+            cls = by_label.get(str(data.get("class_label") or ""))
+            if cls is None:
+                continue
+            allowed = {str(p.get("name")) for p in (cls.get("properties") or [])
+                       if isinstance(p, dict) and p.get("name")}
+            props = data.get("properties") if isinstance(data.get("properties"), dict) else {}
+            drop = [k for k in props if str(k) not in allowed]
+            if not drop:
+                continue
+            data["properties"] = {k: v for k, v in props.items() if k not in drop}
+            node["data"] = data
+            removed += len(drop)
+        if removed or changed:
+            proj.graph_data = gd
+            flag_modified(proj, "graph_data")
+            db.commit()  # 触发 after_flush 监听器：行表按新 blob 重建
+        return removed
+    except Exception as exc:  # noqa: BLE001 —— 剔除失败不阻断构建
+        from app.core.logging import logger as _l
+
+        _l.warning(f"[pipeline] 实例属性对齐框架失败 project={project_id}: {exc}")
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return 0
+
+
+def _record_merge_outcome(task_id: str, adj: dict,
+                          stages: Optional[list[dict]] = None) -> None:
+    """把 AI 对相似叫法的判断（合并/保持分开）补进「同义收敛」子进度与阶段结论。
+
+    消解阶段只能报告确定性自动合并数；AI 裁决在最后一阶段才发生。这里把
+    裁决结果回填，保证「合并重复对象」小步的数字/明细与 AI 处理记录一致。
+    """
+    mo = (adj or {}).get("merge_outcome") or {}
+    if not mo:
+        return
+    try:
+        sub_id = f"{task_id}:resolution"
+        sub = get_task_progress(sub_id) or {}
+        stats = dict(sub.get("stats") or {}) if isinstance(sub.get("stats"), dict) else {}
+        auto_groups = list(stats.get("merged_groups") or [])
+        reviews: list[dict] = []
+        seen: set[tuple] = set()
+        for g in auto_groups:
+            key = (g.get("canonical"), tuple(sorted(g.get("duplicates") or [])))
+            if key in seen:
+                continue
+            seen.add(key)
+            reviews.append({**g, "labels": list(g.get("duplicates") or []) + [g.get("canonical")],
+                            "decision": "merged", "source": "auto"})
+        for g in (mo.get("groups") or []):
+            key = (g.get("canonical"), tuple(sorted(g.get("duplicates") or [])))
+            if key in seen:
+                continue
+            seen.add(key)
+            reviews.append({**g, "source": "ai"})
+        merged_ai = [{"canonical": g.get("canonical"), "class": g.get("class"),
+                      "duplicates": g.get("duplicates") or []}
+                     for g in (mo.get("groups") or [])
+                     if g.get("decision") == "merged"]
+        auto_n = int(stats.get("auto_merged") or 0)
+        ai_n = int(mo.get("merged") or 0)
+        kept = int(mo.get("kept_separate") or 0)
+        merged = auto_n + ai_n
+        stage_detail = (
+            f"同义收敛完成：合并 {merged} 组重复叫法（另有 {kept} 组确认是不同对象）"
+            if merged and kept else
+            f"同义收敛完成：合并 {merged} 组重复叫法" if merged else
+            f"同义收敛完成：{kept} 组相似叫法确认是不同对象" if kept else
+            "同义收敛完成")
+        stats.update({
+            "ai_merge_reviewed": int(mo.get("reviewed") or 0),
+            "ai_merged": ai_n,
+            "ai_kept_separate": kept,
+            "merge_reviews": reviews,
+            "merged_groups": auto_groups + merged_ai,
+        })
+        set_task_progress(sub_id, "resolution", int(sub.get("percent") or 100),
+                          str(sub.get("message") or ""), stats, queue="extract")
+        # 阶段时间线也更新为最终口径（消解任务完成消息里只有确定性合并数）
+        if stages:
+            for st in stages:
+                if st.get("key") == "resolution":
+                    st["detail"] = stage_detail
+            cur = get_task_progress(task_id) or {}
+            cur_stats = dict(cur.get("stats") or {}) if isinstance(cur.get("stats"), dict) else {}
+            cur_stats["stages"] = stages
+            set_task_progress(task_id, cur.get("stage"), cur.get("percent"),
+                              cur.get("message"), cur_stats, queue=cur.get("queue"),
+                              status=str(cur.get("status") or "running"))
+    except Exception:  # noqa: BLE001 —— 回填失败不影响构建
         pass
 
 
@@ -519,7 +944,7 @@ def _mine_business_rules(db, project_id: int) -> dict:
     THEN 侧是推导性新关系——规则只在推理引擎里派生新边，不写回事实，错误可停用。
     与既有采纳门禁（POST /reasoning/rules）差异：管线内自动采纳（全 AI 裁决模式）。
     """
-    from app.infrastructure.database import OntologyRule, Project
+    from app.infrastructure.database import Entity, OntologyRule, Project
     from app.services.reasoning_service import llm_rule_suggestions
 
     proj = db.query(Project).filter(Project.id == project_id).first()
@@ -875,21 +1300,38 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             todo: list = []      # 需要重新解析
             resync: list = []    # 切片可复用，只需重嵌入向量
             reused = 0           # 直接复用
+            parse_decisions: list[dict] = []
+            _reason_map = {
+                "reuse": "文档内容和解析结果都没有变化，直接复用已有切片",
+                "resync_vectors": "文档内容未变，但向量模型或集合有变化，只需补写向量",
+                "reparse": "文件内容有更新或解析结果缺失，需要重新解析",
+            }
             from app.core.logging import logger as _plog
             for d in docs:
+                action = "reparse"
                 if d.parse_status in ("uploaded", "failed"):
-                    todo.append(d)
+                    action = "reparse"
                 elif d.parse_status == "parsed":
                     action = decide_parse_action(
                         d, db, backend="auto", vector_fp=vector_fp,
                         vm_getter=_vec_manager)
-                    _plog.info(f"[pipeline] 解析复用判定 doc={d.id}({d.filename}): {action}")
-                    if action == "reparse":
-                        todo.append(d)
-                    elif action == "resync_vectors":
-                        resync.append(d)
-                    else:
-                        reused += 1
+                _plog.info(f"[pipeline] 解析复用判定 doc={d.id}({d.filename}): {action}")
+                if action == "reparse":
+                    todo.append(d)
+                elif action == "resync_vectors":
+                    resync.append(d)
+                else:
+                    reused += 1
+                reason = _reason_map.get(action)
+                if reason is None:
+                    reason = ("上次解析失败，本次重新解析" if d.parse_status == "failed"
+                              else "新上传文档，尚未解析")
+                parse_decisions.append({
+                    "document_id": d.id, "filename": d.filename,
+                    "action": action, "reason": reason,
+                    "sha256": (d.sha256 or "")[:12],
+                })
+            _patch_sub_stats(task_id, "parse", {"parse_decisions": parse_decisions})
 
             _parse_judge_msg = (f"判定完成：待解析 {len(todo)} 个、"
                                 f"补写向量 {len(resync)} 个、复用 {reused} 个")
@@ -908,10 +1350,13 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     st["status"] = "done"
                     st["detail"] = (f"{reused} 个已解析文档直接复用（未重复解析）"
                                     if reused else f"{len(docs)} 个文档已就绪")
+                    _p_steps = _parse_steps(inspect_state="done", resync_state="skipped",
+                                            parse_state="skipped")
+                    for _sp in _p_steps:
+                        if _sp.get("key") == "inspect" and _sp.get("state") == "done":
+                            _sp["result"] = (f"{reused} 份资料可直接复用" if reused else "没有可直接复用的资料")
                     _sub_stage_progress(
-                        task_id, "parse", 100, st["detail"],
-                        steps=_parse_steps(inspect_state="done", resync_state="skipped",
-                                           parse_state="skipped"))
+                        task_id, "parse", 100, st["detail"], steps=_p_steps)
                     _prog("parse", st["detail"])
                 else:
                     st["status"] = "skipped"
@@ -1063,13 +1508,45 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 if parse_failed:
                     st["detail"] += f"（{len(parse_failed)} 个解析失败）"
                 summary["parse"] = {"total": len(todo), "failed": parse_failed,
-                                    "reused": reused, "vector_resync": len(resync)}
+                                    "reused": reused, "vector_resync": len(resync),
+                                    "decisions": parse_decisions}
+                # 解析完成后补最终处置（失败原因 / 实际新增切片数），供明细逐份展示
+                _doc_ok = {int(x["document_id"]): x for x in parse_doc_times}
+                _resync_ok = {int(x["document_id"]): x for x in resync_times}
+                for _dec in parse_decisions:
+                    _d_id = int(_dec.get("document_id") or 0)
+                    if _dec.get("action") == "reparse":
+                        _r = _doc_ok.get(_d_id) or {}
+                        _dec["status"] = "parsed" if _r.get("ok") else "failed"
+                        _dec["chunks"] = _r.get("chunks")
+                        if _r.get("error"):
+                            _dec["error"] = str(_r["error"])[:160]
+                    elif _dec.get("action") == "resync_vectors":
+                        _r = _resync_ok.get(_d_id) or {}
+                        _dec["status"] = "resynced" if _r.get("ok") else "failed"
+                        _dec["vectors"] = _r.get("vectors")
+                        if _r.get("error"):
+                            _dec["error"] = str(_r["error"])[:160]
+                    else:
+                        _dec["status"] = "reused"
+                _patch_sub_stats(task_id, "parse", {"parse_decisions": parse_decisions})
+                _p_steps = _parse_steps(
+                    inspect_state="done",
+                    resync_state="done" if resync else "skipped", resync_pct=100,
+                    parse_state="done" if todo else "skipped", parse_pct=100)
+                for _sp in _p_steps:
+                    if _sp.get("state") != "done":
+                        continue
+                    if _sp.get("key") == "inspect":
+                        _sp["result"] = (f"{reused} 份资料可直接复用" if reused else "没有可直接复用的资料")
+                    elif _sp.get("key") == "resync":
+                        _sp["result"] = f"为 {len(resync)} 份资料补写向量"
+                    elif _sp.get("key") == "parse":
+                        _sp["result"] = (f"解析了 {len(todo)} 份资料"
+                                         + (f"（失败 {len(parse_failed)}）" if parse_failed else ""))
                 _sub_stage_progress(
                     task_id, "parse", 100, f"解析完成（{st['detail']}）",
-                    steps=_parse_steps(
-                        inspect_state="done",
-                        resync_state="done" if resync else "skipped", resync_pct=100,
-                        parse_state="done" if todo else "skipped", parse_pct=100))
+                    steps=_p_steps)
                 _prog("parse", f"解析完成（{st['detail']}）")
             profile_stage_end("parse", status=st["status"], detail=st["detail"])
 
@@ -1129,14 +1606,106 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             proj = db.query(Project).filter(Project.id == project_id).first()
             gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
             schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
-            if schema.get("classes") and not restart:
+            # R28 三态：锁定 / 增量演化 / 全量抽取
+            from datetime import datetime as _dt
+
+            from app.infrastructure.database import UploadedDocument as _Doc
+
+            locked = bool(getattr(proj, "schema_locked", False) or schema.get("locked"))
+            active_docs = (db.query(_Doc.id, _Doc.updated_at)
+                           .filter(_Doc.project_id == project_id,
+                                   _Doc.deleted_at.is_(None)).all())
+            active_doc_ids = {int(i) for i, _u in active_docs}
+            extracted_at = int(schema.get("extracted_at") or 0)
+            changed_doc_ids = [int(i) for i, _u in active_docs
+                               if extracted_at and _u
+                               and _u > _dt.utcfromtimestamp(extracted_at)]
+            prev_sources = {int(x) for x in (schema.get("source_document_ids") or [])}
+            deleted_doc_ids = sorted(prev_sources - active_doc_ids) if prev_sources else []
+            has_schema = bool(schema.get("classes"))
+
+            if locked:
+                _sk_name = (schema.get("skeleton") or {}).get("name") if isinstance(schema, dict) else None
                 st["status"] = "skipped"
-                st["detail"] = f"已有骨架（{len(schema['classes'])} 类），跳过重抽"
+                st["detail"] = (
+                    f"使用自定义骨架「{_sk_name}」，跳过语义提炼；实例严格按该骨架生成" if _sk_name
+                    else ("已使用自定义语义框架，跳过提炼；具体数据仍按该框架识别"
+                          "（如需调整请先解锁）"))
+                summary["schema_locked"] = True
+                if isinstance(schema, dict) and schema.get("skeleton"):
+                    summary["skeleton"] = schema.get("skeleton")
+                _prog("schema", st["detail"])
+                profile_stage_end("schema", status="skipped", detail=st["detail"])
+            elif has_schema and not restart and changed_doc_ids:
+                # ── 增量演化：只抽变更文档，旧骨架保留，冲突/删除进审核 ──
+                st["status"] = "running"
+                _init_stage_sub(task_id, "schema", "增量提炼骨架中…")
+                _prog("schema", f"增量提炼 {len(changed_doc_ids)} 份变更文档…", 0.0)
+                try:
+                    from app.services.cq_service import guidance_from_cqs
+
+                    guidance = guidance_from_cqs(db, project_id, _default_guidance(proj))
+                except Exception:  # noqa: BLE001
+                    guidance = _default_guidance(proj)
+                _schema_res = _run_stage_task(
+                    tasks["schema"], "schema", stages, task_id,
+                    project_id=project_id, document_ids=changed_doc_ids,
+                    request_interval=_extract_request_interval(db, project_id, model_config_id),
+                    guidance=guidance,
+                    model_config_id=model_config_id, strict_config=None,
+                    merge_base=schema, evolution_changed_docs=changed_doc_ids)
+                _check_stage_result(_schema_res, "schema")
+                _evolution = (_schema_res or {}).get("evolution") or {}
+                _added = (_evolution.get("added") or {})
+                _n_cls = len(_added.get("classes") or [])
+                _n_rel = len(_added.get("relations") or [])
+                _n_conf = len(_evolution.get("conflicts") or [])
+                _n_rem = len(_evolution.get("removal_candidates") or [])
+                st["detail"] = (f"语义提炼完成：新增 {_n_cls} 个对象 / {_n_rel} 种关系；"
+                                f"{_n_conf} 处与已有框架不一致、{_n_rem} 个待清理（AI 已判断）")
+                summary["schema_evolution"] = _evolution
+                st["status"] = "done"
+                _prog("schema", st["detail"])
+                profile_stage_end("schema", status="done", detail=st["detail"])
+            elif has_schema and not restart and deleted_doc_ids:
+                # ── 仅删档：不重抽，只产出"待确认移除"审核项 ──
+                from app.services.schema_evolution import (
+                    merge_schema as _merge_schema,
+                    persist_evolution_reviews as _persist_evo,
+                )
+
+                _merged, _diff = _merge_schema(schema, {}, active_doc_ids=active_doc_ids)
+                _gd = dict(gd)
+                _gd["schema"] = _merged
+                proj.graph_data = _gd
+                from sqlalchemy.orm.attributes import flag_modified as _flag
+
+                _flag(proj, "graph_data")
+                db.commit()
+                try:
+                    _persist_evo(db, project_id, _diff)
+                    db.commit()
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                st["status"] = "skipped"
+                st["detail"] = (f"语义框架保持稳定（没有新增文档）；检测到 {len(deleted_doc_ids)} 份文档"
+                                f"已删除，{len(_diff.get('removal_candidates') or [])} 个元素待清理（AI 已处理）")
+                summary["schema_evolution"] = _diff
+                _prog("schema", st["detail"])
+                profile_stage_end("schema", status="skipped", detail=st["detail"])
+            elif has_schema and not restart:
+                st["status"] = "skipped"
+                _n_cls = len(schema["classes"])
+                _n_docs = len(active_doc_ids)
+                st["detail"] = (
+                    f"项目已有 {_n_cls} 个对象的语义框架，且 {_n_docs} 份资料的内容"
+                    "没有新增、修改或删除，本次不需要重复提炼；为避免覆盖已有框架，"
+                    "直接沿用上次结果。如需按当前资料全量重抽，请点「重新构建」。")
                 _prog("schema", st["detail"])
                 profile_stage_end("schema", status="skipped", detail=st["detail"])
             else:
                 st["status"] = "running"
-                _prog("schema", "AI 抽取骨架中…", 0.0)
+                _prog("schema", "正在从资料里识别业务对象和关系…", 0.0)
                 # 骨架抽取前还有 CQ 设计（数秒到数十秒），先把分步清单写出去
                 _init_stage_sub(task_id, "schema", "准备抽取骨架…")
                 # CQ 前置（外部方法论「能力问题法」）：解析完成后、建模前先圈定
@@ -1179,7 +1748,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     guidance=guidance,
                     model_config_id=model_config_id, strict_config=None), "schema")
                 st["status"] = "done"
-                _prog("schema", "骨架抽取完成")
+                _prog("schema", "语义提炼完成")
                 profile_stage_end("schema", status="done",
                                   detail=st.get("detail") or "完成")
 
@@ -1188,7 +1757,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             st = _stage(stages, "instances")
             profile_stage_begin("instances", "识别业务数据")
             st["status"] = "running"
-            _prog("instances", "AI 抽取实例中…", 0.0)
+            _prog("instances", "正在把具体数据归到对象上…", 0.0)
             _init_stage_sub(task_id, "instances", "准备抽取实例…")
             _check_stage_result(_run_stage_task(
                 tasks["instances"], "instances", stages, task_id,
@@ -1196,8 +1765,13 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 strict_gate=True, promote_policy="review",
                 request_interval=_extract_request_interval(db, project_id, model_config_id),
                 model_config_id=model_config_id), "instances")
+            # 实例属性 → 框架类属性补全（保证实例属性是其类属性的子集）
+            _fresh_read()
+            _props_added = _sync_instance_props_to_classes(db, project_id)
+            if _props_added:
+                summary["schema_props_added"] = _props_added
             st["status"] = "done"
-            _prog("instances", "实例抽取完成")
+            _prog("instances", "角色识别完成")
             profile_stage_end("instances", status="done",
                               detail=st.get("detail") or "完成")
 
@@ -1206,13 +1780,13 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             st = _stage(stages, "resolution")
             profile_stage_begin("resolution", "合并重复项")
             st["status"] = "running"
-            _prog("resolution", "实体消解中…", 0.0)
+            _prog("resolution", "正在合并重复叫法…", 0.0)
             _init_stage_sub(task_id, "resolution", "准备消解实体…")
             _check_stage_result(_run_stage_task(
                 tasks["resolution"], "resolution", stages, task_id,
                 project_id=project_id), "resolution")
             st["status"] = "done"
-            _prog("resolution", "实体消解完成")
+            _prog("resolution", "同义收敛完成")
             # 索引表对账：LLM/结构展开可能漏行（3820 实测 152 行只建 151 个
             # 前端接口）。消解后按索引表补建/补多类成员，幂等；失败不阻断构建。
             try:
@@ -1228,29 +1802,82 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 from app.core.logging import logger as _logger
 
                 _logger.warning(f"[pipeline] 索引表对账失败 project={project_id}: {_rec_err}")
+            # 索引对账可能补建实例：再同步一次实例属性 → 类属性，保证子集关系
+            _props_added2 = _sync_instance_props_to_classes(db, project_id)
+            if _props_added2:
+                summary["schema_props_added"] = int(summary.get("schema_props_added") or 0) + _props_added2
             profile_stage_end("resolution", status="done",
                               detail=st.get("detail") or "完成")
+            # 合并后实例数会变少：补写进 instances 子进度，前端小步结果能用
+            # 「找到 104 条（合并后保留 92 条）」对齐明细数量。
+            try:
+                from app.infrastructure.database import Entity as _E
+
+                _final_n = (db.query(_E)
+                            .filter(_E.project_id == project_id,
+                                    _E.is_class_node.is_(False),
+                                    _E.status != "rejected").count())
+                _patch_sub_stats(task_id, "instances", {"final_instances": int(_final_n)})
+            except Exception:  # noqa: BLE001
+                pass
 
             # ── 阶段 5：冲突检测 ──
             _cancel_check()
             st = _stage(stages, "conflicts")
             profile_stage_begin("conflicts", "核对冲突")
             st["status"] = "running"
-            _prog("conflicts", "冲突检测中…", 0.0)
+            _prog("conflicts", "正在核对资料之间的矛盾…", 0.0)
             _init_stage_sub(task_id, "conflicts", "准备检测冲突…")
+            from sqlalchemy import func as _conf_func
+
+            from app.infrastructure.database import ReviewItem as _CRI0
+
+            _conf_max_id = int(db.query(_conf_func.coalesce(_conf_func.max(_CRI0.id), 0))
+                               .filter(_CRI0.project_id == project_id).scalar() or 0)
             _check_stage_result(_run_stage_task(
                 tasks["conflicts"], "conflicts", stages, task_id,
                 project_id=project_id), "conflicts")
+            # 冲突在「分歧调和」内先由 AI 判断处理（值/类型/关系/公理），
+            # 不全部堆到结果核检；高优先级留待核检做二次复核。
+            _conf_adj: dict = {}
+            try:
+                _fresh_read()
+                from app.services.auto_adjudication import run_auto_adjudication
+
+                _conf_adj = run_auto_adjudication(
+                    project_id, db=db, level="fast",
+                    item_types=["conflict_value", "conflict_type",
+                                "conflict_relationship", "conflict_axiom"],
+                    skip_priority=("critical", "high"))
+            except Exception as _ce:  # noqa: BLE001 —— 单项失败留给结果核检
+                from app.core.logging import logger as _clog
+
+                _clog.warning(f"[pipeline] 分歧调和 AI 判断失败（留待核检）: {_ce}")
+            from app.infrastructure.database import ReviewItem as _CRI
+
+            _conf_new = (db.query(_CRI)
+                         .filter(_CRI.project_id == project_id,
+                                 _CRI.item_type.like("conflict%"),
+                                 _CRI.id > _conf_max_id).all())
+            _conf_total = len(_conf_new)
+            _conf_pending = sum(1 for r in _conf_new if r.status == "pending")
+            _conf_processed = _conf_total - _conf_pending
+            _patch_sub_stats(task_id, "conflicts", {
+                "conflict_ai_processed": _conf_processed,
+                "conflict_ai_kept": _conf_pending,
+            })
             st["status"] = "done"
-            _prog("conflicts", "冲突检测完成")
-            profile_stage_end("conflicts", status="done",
-                              detail=st.get("detail") or "完成")
+            st["detail"] = (
+                f"发现 {_conf_total} 处说法不一致，AI 已判断处理 {_conf_processed} 处"
+                + (f"，{_conf_pending} 处留待结果核检" if _conf_pending else ""))
+            _prog("conflicts", st["detail"])
+            profile_stage_end("conflicts", status="done", detail=st["detail"])
 
             # ── 阶段 6：自检修复环（准出标准：机检无硬伤；LLM 定向修复，最小动作）──
             st = _stage(stages, "selfcheck")
             profile_stage_begin("selfcheck", "检查结构")
             st["status"] = "running"
-            _prog("selfcheck", "本体质量自检中…", 0.0)
+            _prog("selfcheck", "正在检查框架结构…", 0.0)
             _init_stage_sub(task_id, "selfcheck", "准备质量自检…")
             _cancel_check()
             _fresh_read()
@@ -1273,9 +1900,22 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                           cancel_fn=lambda: is_cancelled(task_id))
                 summary["selfcheck"] = sc
                 st["status"] = "done"
-                # 摘要行只说完成（2026-11-08 用户反馈）：修了几处、术语统计都不要——
-                # 需人工的数量由完成消息统一交代
-                st["detail"] = "完成修复"
+                _sc_n0 = len(sc.get("initial_errors") or [])
+                _sc_fixed = int(sc.get("fixed") or 0)
+                _sc_rem = int(sc.get("remaining") or 0)
+                if _sc_n0 == 0:
+                    st["detail"] = "检查了框架结构，没有发现问题，无需修正"
+                else:
+                    st["detail"] = (f"检查发现 {_sc_n0} 个结构问题，AI 修正 {_sc_fixed} 处"
+                                    + (f"，仍有 {_sc_rem} 处待人工确认" if _sc_rem else "，复核通过"))
+                _patch_sub_stats(task_id, "selfcheck", {
+                    "selfcheck_initial": _sc_n0,
+                    "selfcheck_fixed": _sc_fixed,
+                    "selfcheck_remaining": _sc_rem,
+                    "selfcheck_actions": (sc.get("fixed_actions") or [])[:50],
+                    "selfcheck_issues": (sc.get("initial_errors") or [])[:50],
+                    "selfcheck_remaining_issues": (sc.get("remaining_errors") or [])[:20],
+                })
                 _prog("selfcheck", st["detail"])
                 _sub_stage_progress(
                     task_id, "selfcheck", 100, st["detail"],
@@ -1305,7 +1945,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 profile_stage_end("axioms", status="skipped", detail=st["detail"])
             else:
                 st["status"] = "running"
-                _prog("axioms", "AI 公理扫描中…", 0.0)
+                _prog("axioms", "正在检查并补充公理规则…", 0.0)
                 _init_stage_sub(task_id, "axioms", "准备公理扫描…")
                 # 公理扫描子任务只写段内 percent（0-100），把它按 35% 权重
                 # 折算到阶段主进度，总进度条才会跟着动（2026-11-17）
@@ -1318,35 +1958,52 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                             sp = int(p.get("percent") or 0)
                         except (TypeError, ValueError):
                             sp = 0
-                        _prog("axioms", "AI 公理扫描中…",
+                        _prog("axioms", "正在检查并补充公理规则…",
                               _silent_overall("axioms", "scan", sp) / 100)
 
                 _ax_thread = _threading.Thread(
                     target=_ax_ticker, name=f"ax-tick-{task_id}", daemon=True)
                 _ax_thread.start()
+                n_axioms = 0
                 try:
                     axiom_res = _run_stage_task(tasks["axioms"], "axioms", stages, task_id,
-                                                project_id=project_id, channel="llm")
+                                                project_id=project_id, channel="all")
                     _check_stage_result(axiom_res, "axioms")
                     if (axiom_res.get("llm") or {}).get("skipped") or axiom_res.get("skipped"):
                         st["status"] = "skipped"
                         st["detail"] = "模型不可用，已跳过公理扫描"
                     else:
-                        # 状态保持 running 到业务规则挖掘结束（2026-11-16 用户反馈：
+                        # 状态保持 running 到数据规则校验结束（2026-11-16 用户反馈：
                         # 先置 done 再挖规则，页面会在「AI 公理扫描」已完成的格子上
                         # 挂着「业务规则挖掘中…」近 1 分钟，状态与进度自相矛盾）
                         llm_ch = axiom_res.get("llm") or {}
                         n_axioms = int(axiom_res.get("review_created") or 0)
-                        if n_axioms > 0:
+                        if axiom_res.get("cached"):
+                            # 骨架/数据未变化：沿用上次扫描与已申报公理，不重复调用模型
+                            n_axioms = 0
+                            _patch_sub_stats(task_id, "axioms", {"candidates": 0})
+                            st["detail"] = "公理规则沿用上次检查结果（骨架与数据未变化）"
+                        elif n_axioms > 0:
                             # 汇总行保留条数（此前只写「完成扫描」，子进度里的
                             # 「新增公理建议 11 条」在规则挖掘结束后就丢了）
-                            st["detail"] = f"完成扫描，新增公理建议 {n_axioms} 条"
+                            st["detail"] = f"检查公理规则：本轮新增或调整 {n_axioms} 条"
                         elif llm_ch.get("skipped"):
                             st["detail"] = f"未产出公理（{str(llm_ch['skipped'])[:50]}）"
                         else:
                             # "完成扫描"掩盖空手而归（2026-11-08 项目 265 实测：
                             # 方舟限流时段空响应，parsed=0 用户以为扫描没用）
                             st["detail"] = "完成扫描，未产出公理（模型响应为空，稍后重新构建可重试）"
+                    # 列级数据规则在 schema 阶段已确定性产出，这里一并披露条数
+                    try:
+                        from app.infrastructure.database import Project as _P
+
+                        _dr_n = int((((db.query(_P).filter(_P.id == project_id).first()
+                                       .graph_data or {}).get("schema") or {})
+                                     .get("data_rules")) or 0)
+                        if _dr_n:
+                            st["detail"] += f"；数据规则校验：列级 {_dr_n} 条（明细见「映射与规则」）"
+                    except Exception:  # noqa: BLE001 —— 仅展示增强
+                        pass
                     _prog("axioms", st["detail"],
                           _silent_overall("axioms", "scan", 100) / 100)
                 except _PipelineCancelled:
@@ -1369,9 +2026,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 #    的一部分，不能先给阶段打勾再继续干活（2026-11-16 用户反馈）。
                 _br_start = _silent_overall("axioms", "business_rules", 5)
                 _sub_stage_progress(
-                    task_id, "axioms", _br_start, "业务规则挖掘中…",
+                    task_id, "axioms", _br_start, "正在校验并补充数据规则…",
                     steps=_phase_steps("axioms", "business_rules", "running", 5))
-                _prog("axioms", "业务规则挖掘中…", _br_start / 100)
+                _prog("axioms", "正在校验并补充数据规则…", _br_start / 100)
                 # 单次 LLM 调用要 1 分钟上下，期间没有可报的百分比；
                 # 每 10s 把「已用时」和软进度写进子进度，避免看起来卡死（2026-11-16）
                 _br_t0 = time.perf_counter()
@@ -1384,10 +2041,10 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         overall = _silent_overall("axioms", "business_rules", pct)
                         _sub_stage_progress(
                             task_id, "axioms", overall,
-                            f"业务规则挖掘中… 已 {elapsed} 秒",
+                            f"数据规则校验中… 已 {elapsed} 秒",
                             steps=_phase_steps(
                                 "axioms", "business_rules", "running", pct))
-                        _prog("axioms", f"业务规则挖掘中… 已 {elapsed} 秒",
+                        _prog("axioms", f"数据规则校验中… 已 {elapsed} 秒",
                               overall / 100)
 
                 _br_thread = _threading.Thread(
@@ -1395,33 +2052,58 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _br_thread.start()
                 _br_msg = ""
                 _br_step_state = "done"
+                n_rules = 0
                 try:
                     _fresh_read()
                     if not profile.get("include_axioms"):
                         rules_res = {"rules_added": 0, "mined": 0,
-                                     "skipped": "快速档跳过业务规则挖掘"}
+                                     "skipped": "快速档跳过数据规则校验"}
                     else:
                         rules_res = _mine_business_rules(db, project_id)
                     profile_metric("business_rules_seconds",
                                    round(time.perf_counter() - _br_t0, 6))
                     summary["business_rules"] = rules_res
                     n_rules = int(rules_res.get("rules_added") or 0)
+                    # 数据规则校验口径 = 列级数据规则 + IF-THEN 业务规则（全量，不是仅新增）
+                    try:
+                        from app.infrastructure.database import DataRule as _DR
+                        from app.infrastructure.database import OntologyRule as _OR
+
+                        _dr_total = (db.query(_DR)
+                                     .filter(_DR.project_id == project_id).count())
+                        _or_total = (db.query(_OR)
+                                     .filter(_OR.project_id == project_id).count())
+                        _patch_sub_stats(task_id, "axioms", {
+                            "data_rules_total": _dr_total,
+                            "business_rules_total": _or_total,
+                        })
+                    except Exception:  # noqa: BLE001
+                        _dr_total = _or_total = 0
                     if rules_res.get("skipped") and not n_rules:
-                        _br_msg = f"业务规则挖掘结束（{str(rules_res['skipped'])[:40]}）"
+                        _br_msg = f"数据规则校验结束（{str(rules_res['skipped'])[:40]}）"
                         _br_step_state = "skipped"
                     else:
-                        st["detail"] += f"，业务规则 {n_rules} 条"
-                        _br_msg = f"业务规则挖掘完成：新增规则 {n_rules} 条"
+                        st["detail"] += f"、业务规则 {_or_total} 条"
+                        _br_msg = f"数据规则校验完成：新增或调整规则 {n_rules} 条"
                 except Exception as e:  # noqa: BLE001
                     summary["business_rules"] = {"rules_added": 0, "skipped": str(e)[:120]}
-                    _br_msg = "业务规则挖掘失败（不影响公理结果）"
+                    _br_msg = "数据规则校验失败（不影响公理规则结果）"
                     _br_step_state = "failed"
                 finally:
                     _br_stop.set()
                     _br_thread.join(timeout=1)
+                _ax_steps = _phase_steps("axioms", "business_rules", _br_step_state, 100)
+                for _sp in _ax_steps:
+                    if _sp.get("state") != "done":
+                        continue
+                    if _sp.get("key") == "scan":
+                        _sp["result"] = (f"检查并处理了 {n_axioms} 条公理规则" if n_axioms
+                                         else "公理规则没有变化")
+                    elif _sp.get("key") == "business_rules":
+                        _sp["result"] = (f"AI 校验并补充了 {n_rules} 条数据规则" if n_rules
+                                         else "数据规则没有需要调整的地方")
                 _sub_stage_progress(
-                    task_id, "axioms", 100, _br_msg,
-                    steps=_phase_steps("axioms", "business_rules", _br_step_state, 100))
+                    task_id, "axioms", 100, _br_msg, steps=_ax_steps)
                 # 扫描成功才收尾为 done；扫描本身失败/跳过时保持原状态，只补规则结果
                 if st["status"] == "running":
                     st["status"] = "done"
@@ -1434,13 +2116,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             st = _stage(stages, "adjudicate")
             profile_stage_begin("adjudicate", "检查结果")
             st["status"] = "running"
+            _adj_wall0 = datetime.utcnow()
             # 阶段一开始就把子步骤写出来（结果确认 running / 能力问题评测 pending）：
             # 裁决本身没有子任务进度键，等 CQ 开始才写会导致整个裁决期间子区空白
             _adj_start = _silent_overall("adjudicate", "adjudicate", 5)
             _sub_stage_progress(
-                task_id, "adjudicate", _adj_start, "结果确认中…",
+                task_id, "adjudicate", _adj_start, "正在复核结果…",
                 steps=_phase_steps("adjudicate", "adjudicate", "running", 5))
-            _prog("adjudicate", "结果确认中…", _adj_start / 100)
+            _prog("adjudicate", "正在复核结果…", _adj_start / 100)
             from app.services.auto_adjudication import run_auto_adjudication
 
             # 裁决里可能带 LLM 复核遗留项，耗时不定：每 5s 报已用时
@@ -1456,9 +2139,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     overall = _silent_overall("adjudicate", "adjudicate", pct)
                     _sub_stage_progress(
                         task_id, "adjudicate", overall,
-                        f"结果确认中… 已 {elapsed} 秒",
+                        f"正在复核结果… 已 {elapsed} 秒",
                         steps=_phase_steps("adjudicate", "adjudicate", "running", pct))
-                    _prog("adjudicate", f"结果确认中… 已 {elapsed} 秒",
+                    _prog("adjudicate", f"正在复核结果… 已 {elapsed} 秒",
                           overall / 100)
 
             _adj_thread = _threading.Thread(
@@ -1473,25 +2156,52 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _adj_stop.set()
                 _adj_thread.join(timeout=1)
             summary["adjudication"] = adj
+            _record_merge_outcome(task_id, adj, stages)
+            # AI 裁决可能又合并了若干实体：重算最终实例数，保证小步数字与明细一致
+            try:
+                from app.infrastructure.database import Entity as _E2
+
+                _final_n2 = (db.query(_E2)
+                             .filter(_E2.project_id == project_id,
+                                     _E2.is_class_node.is_(False),
+                                     _E2.status != "rejected").count())
+                _patch_sub_stats(task_id, "instances", {"final_instances": int(_final_n2)})
+                _patch_sub_stats(task_id, "resolution", {"final_entities": int(_final_n2)})
+            except Exception:  # noqa: BLE001
+                pass
             # 不在这里置 done：能力问题评测还在同一张阶段卡里跑（2026-11-16
             # 用户反馈——8 个阶段全打勾了，页面还挂着「能力问题评测中…」）
-            _adj_parts = [f"自动处理 {adj['auto_approved']} 项"]
+            # 影响较大的结果重检口径：只看 critical/high（其余低风险项已在前面
+            # 由规则/AI 直接处理），数量上限 20——超过时也只展示最重要的 20 条。
+            from sqlalchemy import func as sa_func
+
+            from app.infrastructure.database import ReviewItem
+
+            _hi_reviewed = (db.query(ReviewItem)
+                            .filter(ReviewItem.project_id == project_id,
+                                    ReviewItem.priority.in_(("critical", "high")),
+                                    ReviewItem.status.in_(("approved", "edited", "rejected")),
+                                    ReviewItem.decided_at >= _adj_wall0).count())
+            _hi_pending = (db.query(ReviewItem)
+                           .filter(ReviewItem.project_id == project_id,
+                                   ReviewItem.priority.in_(("critical", "high")),
+                                   ReviewItem.status == "pending").count())
+            _patch_sub_stats(task_id, "adjudicate", {
+                "adjudicate_high_reviewed": _hi_reviewed,
+                "adjudicate_high_pending": _hi_pending,
+            })
+            _adj_parts = [f"重检影响较大的结果 {_hi_reviewed} 项"]
+            if _hi_pending:
+                _adj_parts.append(f"{_hi_pending} 项仍需人工确认")
+            elif _hi_reviewed:
+                _adj_parts.append("均已确认")
             if adj.get("rolled_back"):
                 _adj_parts.append(f"撤回 {adj['rolled_back']} 条引发矛盾的公理")
-            _llm_left = int((adj.get("llm_leftover") or {}).get("llm_adjudicated") or 0)
-            if _llm_left:
-                _adj_parts.append(f"模型复核遗留 {_llm_left} 项")
-            if adj.get("fallback_closed"):
-                _adj_parts.append(f"兜底关闭 {adj['fallback_closed']} 项")
             st["detail"] = "，".join(_adj_parts)
             profile_stage_end("adjudicate", status="done", detail=st["detail"])
 
             # 收尾统计：剩余需人裁决的数量
             profile_stage_begin("finalize_stats", "收尾统计", tracked=False)
-            from sqlalchemy import func as sa_func
-
-            from app.infrastructure.database import ReviewItem
-
             pending_rows = (db.query(ReviewItem.priority, sa_func.count())
                             .filter(ReviewItem.project_id == project_id,
                                     ReviewItem.status == "pending")
@@ -1509,9 +2219,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             # 进度写进「AI 结果审查」的阶段子进度区（与业务规则挖掘同一展示位）
             _cq_start = _silent_overall("adjudicate", "cq_eval", 5)
             _sub_stage_progress(
-                task_id, "adjudicate", _cq_start, "能力问题评测中…",
+                task_id, "adjudicate", _cq_start, "正在检查能否回答业务问题…",
                 steps=_phase_steps("adjudicate", "cq_eval", "running", 5))
-            _prog("adjudicate", "能力问题评测中…", _cq_start / 100)
+            _prog("adjudicate", "正在检查能否回答业务问题…", _cq_start / 100)
             # CQ 实测约 28s，其中 attach_sparql 占 27s 且没有百分比可报；
             # 每 5s 写已用时，阶段保持 running 直到评测结束
             cq_note = ""
@@ -1552,8 +2262,10 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     summary["cq_graph_state"] = "cached"
                     ok = ev.answerable_count == ev.total_cq
                     mode_note = "（复用上次评测）"
-                    cq_note = (f"，能力问题验证通过 {ev.answerable_count}/{ev.total_cq}{mode_note}")
-                    _cq_msg = f"能力问题评测完成：通过 {ev.answerable_count}/{ev.total_cq}（缓存）"
+                    cq_note = (f"，能力问题答对答全 {ev.answerable_count}/{ev.total_cq}{mode_note}")
+                    _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题能答对答全（缓存）"
+                               if ev.answerable_count < ev.total_cq else
+                               f"{ev.total_cq} 个能力问题全部能答对答全（缓存）")
                 elif list_cqs(db, project_id, enabled_only=True):
                     _cq_steps: dict = {}
                     _t = time.perf_counter()
@@ -1581,13 +2293,15 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         store_cq_evaluation_cache(db, project_id, _cq_fp, ev)
                         ok = ev.answerable_count == ev.total_cq
                         mode_note = "（SPARQL 实查）" if ev.mode == "sparql+retrieval" else ""
-                        cq_note = (f"，能力问题验证通过 {ev.answerable_count}/{ev.total_cq}{mode_note}"
+                        cq_note = (f"，能力问题答对答全 {ev.answerable_count}/{ev.total_cq}{mode_note}"
                                    + ("" if ok else "（部分问题暂无证据，可补充文档后重新构建）"))
-                        _cq_msg = f"能力问题评测完成：通过 {ev.answerable_count}/{ev.total_cq}"
+                        _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题能答对答全"
+                                   if ev.answerable_count < ev.total_cq else
+                                   f"{ev.total_cq} 个能力问题全部能答对答全")
                     else:
-                        _cq_msg = "能力问题评测结束：无评测结果"
+                        _cq_msg = "能力问题验证结束：暂无评测结果"
                 else:
-                    _cq_msg = "能力问题评测结束：无能力问题清单"
+                    _cq_msg = "能力问题验证结束：没有配置能力问题"
                     _cq_step_state = "skipped"
             except Exception as e:  # noqa: BLE001
                 from app.core.logging import logger
@@ -1598,19 +2312,76 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             finally:
                 _cq_stop.set()
                 _cq_thread.join(timeout=1)
+            _adj_steps = _phase_steps("adjudicate", "cq_eval", _cq_step_state, 100)
+            _auto_n = int((adj or {}).get("auto_approved") or 0)
+            for _sp in _adj_steps:
+                if _sp.get("state") == "skipped":
+                    continue
+                if _sp.get("key") == "adjudicate":
+                    _sp["result"] = f"处理 {_auto_n} 项"
+                elif _sp.get("key") == "cq_eval":
+                    _sp["result"] = _cq_msg or "已检查"
             _sub_stage_progress(
-                task_id, "adjudicate", 100, _cq_msg,
-                steps=_phase_steps("adjudicate", "cq_eval", _cq_step_state, 100))
+                task_id, "adjudicate", 100, _cq_msg, steps=_adj_steps)
             if cq_note:
                 st["detail"] += cq_note
-            st["status"] = "done"
-            _prog("adjudicate", f"能力问题评测完成{cq_note}" if cq_note else "能力问题评测结束")
-            profile_stage_end("cq_eval", status="done", detail=cq_note or "完成")
+            # 2026-11-30 用户反馈：核验先置 done、收尾再跑 → 「核验 100% 但总进度 99%」。
+            # 收尾（覆盖/治理/索引/报告）并入本阶段，完成前保持 running 并明确文案。
+            # 2026-12-03：收尾期间小步保持 done（否则「检查能否回答业务问题」一直转圈）。
+            _final_steps = [{**sp,
+                             "state": ("done" if sp.get("state") == "running" else sp.get("state")),
+                             "percent": 100 if sp.get("state") != "skipped" else 0}
+                            for sp in _adj_steps]
+            _sub_stage_progress(
+                task_id, "adjudicate", 100,
+                "结果核验完成，构建收尾中（治理/索引/报告）…",
+                steps=_final_steps)
+            _prog("adjudicate", "结果核验完成，构建收尾中…")
+
+            # ── R27：目标覆盖（CQ → 类/关系 元素级链接 + 覆盖率；确定性词法匹配）──
+            profile_stage_begin("cq_coverage", "目标覆盖", tracked=False)
+            try:
+                from app.core.logging import logger as _cov_logger
+                from app.infrastructure.database import Project as _Project
+                from app.services import cq_coverage as _coverage
+                from app.services.cq_service import list_cqs as _list_cqs
+
+                _fresh_read()
+                _cov_proj = db.query(_Project).filter(_Project.id == project_id).first()
+                _cov_schema = (((_cov_proj.graph_data or {}).get("schema"))
+                               if _cov_proj and isinstance(_cov_proj.graph_data, dict) else {}) or {}
+                _cov_cqs = _list_cqs(db, project_id, enabled_only=True)
+                _coverage.attach_cq_links(db, project_id, _cov_cqs, _cov_schema)
+                # SessionLocal 是 autoflush=False：先 flush 再统计，否则报告读到 0
+                db.flush()
+                _cov_report = _coverage.coverage_report(db, project_id, _cov_schema)
+                db.commit()
+                summary["cq_coverage"] = {
+                    "covered_cq": _cov_report["covered_cq"],
+                    "total_cq": _cov_report["total_cq"],
+                    "coverage_rate": _cov_report["coverage_rate"],
+                    "class_linked": _cov_report["class_linked"],
+                    "class_total": _cov_report["class_total"],
+                    "uncovered_cq": len(_cov_report["uncovered_cq"]),
+                }
+                if _cov_report["total_cq"]:
+                    st["detail"] += (f"，目标覆盖 {_cov_report['covered_cq']}/"
+                                     f"{_cov_report['total_cq']}")
+            except Exception as _cov_err:  # noqa: BLE001 —— 覆盖统计失败不阻塞构建
+                from app.core.logging import logger as _cov_logger2
+
+                _cov_logger2.warning(
+                    f"[pipeline] CQ 元素覆盖失败 project={project_id}: {_cov_err}")
+            profile_stage_end("cq_coverage", status="done", detail="完成")
 
             # ── 过度抽取治理（CQ 评测之后：避免归档类影响覆盖，只收尾图谱）──
+            profile_stage_begin("schema_governance", "过度抽取治理", tracked=False)
             try:
                 from app.services.schema_governance import govern_schema
 
+                _sub_stage_progress(task_id, "adjudicate", 100,
+                                    "构建收尾：过度抽取治理中…",
+                                    steps=_final_steps)
                 _gov = govern_schema(project_id, db, apply=True)
                 summary["schema_governance"] = {
                     k: _gov.get(k) for k in
@@ -1620,12 +2391,17 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 from app.core.logging import logger as _logger
 
                 _logger.warning(f"[pipeline] 过度抽取治理失败 project={project_id}: {_gov_err}")
+            profile_stage_end("schema_governance", status="done", detail="完成")
 
             # 收尾再对账一次：治理/自检可能重写 graph_data，最后确认索引行和多类成员
             # 都在终态里（重复执行幂等，失败不阻断）。
+            profile_stage_begin("index_reconcile", "索引对账", tracked=False)
             try:
                 from app.services.index_reconcile import reconcile_frontend_index
 
+                _sub_stage_progress(task_id, "adjudicate", 100,
+                                    "构建收尾：索引对账中…",
+                                    steps=_final_steps)
                 _final_rec = reconcile_frontend_index(db, project_id, apply=True)
                 if _final_rec.get("created") or _final_rec.get("linked"):
                     summary["index_reconcile_final"] = {
@@ -1635,9 +2411,13 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 from app.core.logging import logger as _logger
 
                 _logger.warning(f"[pipeline] 收尾索引对账失败 project={project_id}: {_final_err}")
+            profile_stage_end("index_reconcile", status="done", detail="完成")
 
             # ── 构建报告（外部方法论交付物对照：人话版，零 LLM）──
             profile_stage_begin("build_report", "构建报告", tracked=False)
+            _sub_stage_progress(task_id, "adjudicate", 100,
+                                "构建收尾：生成构建报告…",
+                                steps=_final_steps)
             try:
                 from app.services.build_report import generate_build_report
 
@@ -1662,17 +2442,29 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                       if (summary.get("build_report") or {}).get("skipped")
                                       else "完成"))
 
+            # 收尾全部完成：核验阶段此时才置 done（总进度由 finish_task_progress 置 100）
+            st["status"] = "done"
+            _prog("adjudicate", f"结果核检完成{cq_note}" if cq_note else "结果核检完成")
+            profile_stage_end("cq_eval", status="done", detail=cq_note or "完成")
+
             profile_stage_begin("finalize", "落终态", tracked=False)
             sc = summary.get("selfcheck") or {}
             remaining = int(sc.get("remaining") or 0)
             sc_note = ("结构自检通过" if remaining == 0
-                       else f"结构自检后剩 {remaining} 处需人工确认") if sc else ""
+                       else f"结构自检发现 {remaining} 处提示（已记录）") if sc else ""
+            auto_done = int((adj or {}).get("auto_approved") or 0)
+            done_note = (f"AI 自动处理 {auto_done} 项" if auto_done
+                         else "本次没有需要额外处理的内容")
+            if "_hi_reviewed" in locals() and _hi_reviewed:
+                done_note += f"（影响较大重检 {_hi_reviewed} 项）"
+            if need_human:
+                done_note += f"，{need_human} 项需要你确认"
             if _prof is not None:
                 _prof.status = "completed"
             finish_task_progress(
                 task_id, "completed",
                 f"一键构建完成（{profile['label']}档{'，' + sc_note if sc_note else ''}）："
-                f"还剩 {need_human} 个高优先级结果等你确认{cq_note}",
+                f"{done_note}{cq_note}",
                 stats={"project_id": project_id, "pipeline": True, "stages": stages,
                        "depth": depth, "pending_by_priority": by_priority,
                        "need_human": need_human, **_prof_extra(), **summary})
@@ -2181,6 +2973,16 @@ def reconcile_pipeline_locks(stale_seconds: int = PIPELINE_STALE_SECONDS) -> dic
             if tid and str(tid) in live:
                 kept.append(pid)
                 continue
+            # 启动竞态保护（2026-12-02 实测）：刚派发的任务可能还没被 worker 取走
+            # （active/reserved 都看不到），按"死锁"清理会把新任务误杀（页面显示
+            # "服务重启后任务未恢复"）。最近 60s 内仍有进度的先放过，交给 3 分钟
+            # 看门狗；进度键缺失也先不杀（锁 6h 会自然过期）。
+            if prog is None:
+                unknown.append(pid)
+                continue
+            if now - int(prog.get("updated_at") or 0) <= 60:
+                unknown.append(pid)
+                continue
             if workers == 0:
                 idle = now - int((prog or {}).get("updated_at") or 0)
                 if idle <= stale_seconds:
@@ -2244,9 +3046,21 @@ def force_finish_cancel_timeout(project_id: int, task_id: str,
     started = _cancel_requested_at(task_id)
     if started and time.time() - started <= PIPELINE_CANCEL_TIMEOUT_SECONDS:
         return False
+    stats = dict(p.get("stats") or {})
+    # 2026-12-03：强制收尾时 worker 不会再回来改阶段快照；不把 running 改成
+    # cancelled，前端会一直显示「角色识别 进行中」的转圈（用户实测）。
+    _stages = stats.get("stages") or []
+    for _st in _stages:
+        if isinstance(_st, dict) and _st.get("status") == "running":
+            _st["status"] = "cancelled"
+    try:
+        _sync_stage_times(_stages)
+    except Exception:  # noqa: BLE001 —— 时间戳补写失败不影响终态
+        pass
+    stats["stages"] = _stages
     finish_task_progress(task_id, "cancelled",
                          "已停止（强制收尾：任务未在超时内退出）",
-                         stats=dict(p.get("stats") or {}))
+                         stats=stats)
     release_pipeline_lock(project_id)
     try:
         _redis().delete(_CANCEL_KEY.format(task_id=task_id))
@@ -2270,12 +3084,17 @@ def _progress_alive(prog: Optional[dict],
 
 
 def pipeline_build_active(project_id: int,
-                          stale_seconds: int = PIPELINE_STALE_SECONDS) -> bool:
+                          stale_seconds: int = PIPELINE_STALE_SECONDS,
+                          *, allow_stopping: bool = False) -> bool:
     """项目是否正在构建（文档上传/删除的互斥判定）。
 
     运行锁 + 进度新鲜度双重判定：只看锁会在 worker 崩溃后把项目误锁 6 小时，
     文档接口被无辜拒绝；进度 3 分钟不更新与状态端点的看门狗同口径，视为死任务。
     进度键缺失（24h 后过期）时保守按构建中处理——锁最长 6h，状态页/锁过期会清理。
+
+    allow_stopping：状态为「停止中(cancelling)」时按"不再活跃"处理。用户点过停止后
+    老任务只剩收尾，新增文档写入不会与被取消的产物竞争；上传接口据此放行，
+    删除/清空仍走默认（保守拒绝）。
     """
     tid = pipeline_running_task_id(project_id)
     if not tid:
@@ -2287,6 +3106,8 @@ def pipeline_build_active(project_id: int,
     if prog and prog.get("status") == "cancelling":
         started = _cancel_requested_at(tid)
         if started and time.time() - started > PIPELINE_CANCEL_TIMEOUT_SECONDS:
+            return False
+        if allow_stopping:
             return False
     return _progress_alive(prog, stale_seconds)
 

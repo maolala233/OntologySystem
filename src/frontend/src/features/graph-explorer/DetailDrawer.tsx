@@ -104,7 +104,8 @@ const ChunkContextModal: React.FC<{
 type ProvRow = { id: number; document_id: number | null; document_name: string | null;
                 chunk_index: number | null; evidence: string | null;
                 method?: string | null; checksum?: string | null;
-                char_start?: number | null; char_end?: number | null };
+                char_start?: number | null; char_end?: number | null;
+                locator?: { kind?: string; signature?: string; row_index?: number; row_text?: string } | null };
 
 function EvidenceCards({ rows, projectId }: { projectId: number; rows: ProvRow[] }) {
     const [ctxProv, setCtxProv] = useState<ProvRow | null>(null);
@@ -117,6 +118,13 @@ function EvidenceCards({ rows, projectId }: { projectId: number; rows: ProvRow[]
                         <Text strong className="text-gray-700">{p.document_name || '未知文档'}</Text>
                         {p.chunk_index != null &&
                             <Tooltip title={TERM_HELP['chunk']}><Tag>chunk #{p.chunk_index}</Tag></Tooltip>}
+                        {p.locator?.kind === 'table_row' && (
+                            <Tooltip title={`表头：${(p.locator.signature || '').slice(0, 120)}`}>
+                                <Tag color="purple">
+                                    表格行 #{typeof p.locator.row_index === 'number' ? p.locator.row_index + 1 : '?'}
+                                </Tag>
+                            </Tooltip>
+                        )}
                         {p.method && (
                             <Tooltip title={p.method === 'llm_ner'
                                 ? '该证据由大模型命名实体识别（LLM NER）从原文抽取'

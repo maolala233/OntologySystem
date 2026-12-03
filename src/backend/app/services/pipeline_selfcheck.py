@@ -295,11 +295,14 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
 
         report = run_schema_checks(_schema())
         errors = [i.model_dump() for i in report.issues if i.severity == "error"]
+        initial_errors = list(errors)
         if not errors:
-            return {"rounds": 0, "fixed": 0, "remaining": 0}
+            return {"rounds": 0, "fixed": 0, "remaining": 0,
+                    "initial_errors": [], "fixed_actions": []}
         llm = _build_llm(db, project_id, model_config_id)
 
         fixed_total = 0
+        fixed_actions: list[str] = []
         used_rounds = 0
         for r in range(rounds):
             if _cancelled():
@@ -331,6 +334,7 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
                 desc = _apply_action(schema, act)
                 if desc:
                     applied += 1
+                    fixed_actions.append(desc)
             if applied:
                 fixed_total += applied
                 gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
@@ -347,7 +351,9 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
             _materialize_remaining_errors(db, project_id, errors)
             db.commit()
         return {"rounds": used_rounds, "fixed": fixed_total, "remaining": len(errors),
-                "errors": errors[:10]}
+                "initial_errors": initial_errors[:50],
+                "fixed_actions": fixed_actions[:50],
+                "remaining_errors": errors[:20]}
     finally:
         if own:
             db.close()

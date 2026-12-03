@@ -413,6 +413,12 @@ def create_project(
 ):
     # 处理知识域关联
     resolved_domain_id = domain_id
+    # R29：骨架资产先校验归属，避免建完项目才发现骨架不可用
+    skeleton_tpl = None
+    if project_data.skeleton_id:
+        from app.services.skeleton_service import owned_template
+
+        skeleton_tpl = owned_template(db, int(project_data.skeleton_id), current_user.id)
 
     # 如果提供了 domain_name，查找或创建知识域
     if domain_name:
@@ -445,6 +451,14 @@ def create_project(
                          role="owner", created_by=current_user.id))
     db.commit()
     db.refresh(new_project)
+    # R29：应用骨架资产（复制 TBox、锁定、记快照）——构建时 schema 阶段会跳过
+    if skeleton_tpl is not None:
+        from app.services.skeleton_service import apply_template_to_project
+
+        apply_template_to_project(db, new_project, skeleton_tpl,
+                                  user_id=current_user.id,
+                                  rebuild_instances=True, lock=True)
+        db.refresh(new_project)
     return new_project
 
 # 更新项目（保存草稿）
@@ -634,8 +648,10 @@ def import_schema_from_project(
                 "imported_classes": len(imported_nodes), "imported_relations": len(class_edges),
                 "graph": {"nodes": tgd["nodes"], "edges": tgd["edges"], "schema": schema}}
 
+    _ensure_schema_unlocked(target, force=bool(body.get("force")))
     target.graph_data = tgd
     flag_modified(target, "graph_data")
+    _set_schema_lock(target, bool(body.get("lock", True)), current_user.id, "import_from")
     db.commit()  # 触发 graph-rows 监听器 → entities/relations 双写
 
     # 留痕：自动打一版框架快照（失败不影响导入结果）
@@ -797,6 +813,8 @@ def delete_project(
 async def parse_ttl_schema(
     project_id: int,
     files: list[UploadFile] = File(..., description="TTL 或 JSON 文件列表"),
+    lock: bool = Query(True, description="导入后锁定骨架（默认 true）"),
+    force: bool = Query(False, description="骨架已锁定时强制覆盖"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -871,6 +889,7 @@ async def parse_ttl_schema(
         else:
             schema_dict = _build_schema_from_json_data(unique_nodes, unique_edges)
 
+        _ensure_schema_unlocked(db_project, force=force)
         graph_data = {
             "nodes": unique_nodes,
             "edges": unique_edges,
@@ -882,6 +901,7 @@ async def parse_ttl_schema(
         }
         if combined_ttl_content:
             db_project.ttl_content = combined_ttl_content
+        _set_schema_lock(db_project, lock, current_user.id, "import_ttl")
         db.commit()
 
         class_count = len([n for n in unique_nodes if is_owl_class_type(n['data'].get('type'))])
@@ -906,6 +926,8 @@ async def parse_ttl_schema(
 async def upload_ttl_file(
     project_id: int,
     file: UploadFile = File(...),
+    lock: bool = Query(True, description="导入后锁定骨架（默认 true）"),
+    force: bool = Query(False, description="骨架已锁定时强制覆盖"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -948,6 +970,8 @@ async def upload_ttl_file(
                 logger.warning(f"JSON导入后生成TTL失败: {ttl_err}")
                 db_project.ttl_content = ""
 
+            _ensure_schema_unlocked(db_project, force=force)
+            _set_schema_lock(db_project, lock, current_user.id, "import_ttl")
             db.commit()
 
             return {
@@ -967,11 +991,13 @@ async def upload_ttl_file(
 
             # 同时保存 graph_data，确保前端能展示实例框架
             schema_dict = build_schema_from_graph_data(nodes, edges)
+            _ensure_schema_unlocked(db_project, force=force)
             db_project.graph_data = {
                 "schema": schema_dict,
                 "nodes": nodes,
                 "edges": edges,
             }
+            _set_schema_lock(db_project, lock, current_user.id, "import_ttl")
 
             db.commit()
 
@@ -1018,6 +1044,25 @@ async def update_ontology(
         nodes = request.nodes
         edges = request.edges
 
+        # 锁定骨架：只允许实例/实例关系变化，类与类间关系必须保持不变
+        if _schema_is_locked(db_project):
+            from app.services.graph_rows import CLASS_TYPES
+
+            def _cls_sig(ns: list[dict], es: list[dict]):
+                cls = {str(n.get("id")) for n in ns
+                       if (n.get("data") or {}).get("type") in CLASS_TYPES}
+                pairs = {(str(e.get("source")), str(e.get("target")), str(e.get("label")))
+                         for e in es
+                         if str(e.get("source")) in cls and str(e.get("target")) in cls}
+                return cls, pairs
+
+            old_gd = db_project.graph_data or {}
+            if _cls_sig(old_gd.get("nodes") or [], old_gd.get("edges") or []) != \
+                    _cls_sig(nodes, edges):
+                raise HTTPException(
+                    status_code=409,
+                    detail="骨架已锁定：不允许通过保存画布修改类/类间关系；请先解锁骨架")
+
         # 更新图数据
         existing_schema = (db_project.graph_data or {}).get("schema", {})
         db_project.graph_data = {
@@ -1041,6 +1086,8 @@ async def update_ontology(
             "neo4j_synced": True,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Update ontology error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"更新本体失败: {str(e)}")
@@ -1049,6 +1096,460 @@ async def update_ontology(
 # ─────────────────────────────────────────────
 #  下载 TTL
 # ─────────────────────────────────────────────
+
+def _schema_is_locked(proj: Project) -> bool:
+    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+    schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    return bool(getattr(proj, "schema_locked", False) or schema.get("locked"))
+
+
+def _ensure_schema_unlocked(proj: Project, force: bool = False) -> None:
+    if _schema_is_locked(proj) and not force:
+        raise HTTPException(
+            status_code=409,
+            detail="骨架已锁定（用户自定义/导入）。如需修改请先解锁骨架，或携带 force=true 覆盖导入。")
+
+
+def _set_schema_lock(proj: Project, locked: bool, user_id: int | None,
+                     source: str | None = None) -> None:
+    from sqlalchemy.orm.attributes import flag_modified
+
+    proj.schema_locked = bool(locked)
+    proj.schema_locked_at = datetime.utcnow() if locked else None
+    proj.schema_locked_by = int(user_id) if (locked and user_id) else None
+    proj.schema_lock_source = (str(source)[:32] if (locked and source) else None)
+    gd = dict(proj.graph_data) if isinstance(proj.graph_data, dict) else {}
+    schema = dict(gd.get("schema") or {})
+    schema["locked"] = bool(locked)
+    gd["schema"] = schema
+    proj.graph_data = gd
+    flag_modified(proj, "graph_data")
+
+
+def _normalize_import_schema(raw: Any) -> tuple[list[dict], list[dict], list[dict]]:
+    """校验并规范化外部骨架 JSON（LLM 契约）：classes/object_properties/datatype_properties。"""
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="骨架必须是一个 JSON 对象")
+    classes_raw = raw.get("classes")
+    if not isinstance(classes_raw, list) or not classes_raw:
+        raise HTTPException(status_code=400, detail="缺少非空 classes 数组")
+    classes: list[dict] = []
+    seen: set[str] = set()
+    for c in classes_raw:
+        if not isinstance(c, dict):
+            continue
+        label = str(c.get("label") or "").strip()
+        if not label:
+            raise HTTPException(status_code=400, detail="classes 中存在空 label")
+        if label in seen:
+            continue
+        seen.add(label)
+        parents = c.get("parent_classes")
+        if parents is None:
+            parents = [c.get("parent")] if c.get("parent") else []
+        if isinstance(parents, str):
+            parents = [parents]
+        props = []
+        for p in c.get("properties") or []:
+            if isinstance(p, dict) and str(p.get("name") or "").strip():
+                props.append({**p, "name": str(p["name"]).strip(),
+                              "data_type": str(p.get("data_type") or "string")})
+        classes.append({
+            "label": label,
+            "definition": str(c.get("definition") or c.get("description") or ""),
+            "parent_classes": [str(x) for x in parents if x],
+            "aliases": [str(x) for x in (c.get("aliases") or []) if str(x).strip()],
+            "properties": props,
+        })
+    labels = {c["label"] for c in classes}
+    for c in classes:
+        for p in c["parent_classes"]:
+            if p not in labels:
+                raise HTTPException(status_code=400,
+                                    detail=f"类「{c['label']}」的父类「{p}」不在骨架中")
+            if p == c["label"]:
+                raise HTTPException(status_code=400,
+                                    detail=f"类「{c['label']}」不能以自身为父类")
+    ops: list[dict] = []
+    for o in raw.get("object_properties") or []:
+        if not isinstance(o, dict):
+            continue
+        label = str(o.get("label") or "").strip()
+        domain = str(o.get("domain") or "").strip()
+        range_ = str(o.get("range") or "").strip()
+        if not label:
+            continue
+        if domain not in labels or range_ not in labels:
+            raise HTTPException(status_code=400,
+                                detail=f"关系「{label}」的 domain/range 不在 classes 中")
+        ops.append({"label": label, "domain": domain, "range": range_,
+                    "confidence": o.get("confidence")})
+    dts: list[dict] = []
+    for d in raw.get("datatype_properties") or []:
+        if isinstance(d, dict) and str(d.get("name") or "").strip():
+            dts.append({"name": str(d["name"]).strip(),
+                        "data_type": str(d.get("data_type") or "string")})
+    return classes, ops, dts
+
+
+def _apply_imported_schema(proj: Project, classes: list[dict], ops: list[dict],
+                           dts: list[dict], *, mode: str, lock: bool, force: bool,
+                           dry_run: bool, user_id: int, db: Session,
+                           source: str, keep_aux: bool = False) -> dict:
+    """导入骨架落库内核（JSON 粘贴 / 文件 / 表格编辑器共用）。
+
+    替换 TBox 但保留 ABox 实例节点与边；merge 模式只做稳定合并（旧元素保留，
+    冲突不覆盖）。锁定时同步写 project.schema_locked 与 schema.locked。
+    keep_aux：replace 时也保留 business_rules/structure_maps（在线编辑器改类名时
+    不应顺带清掉结构化抽取的映射与规则）。
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from app.adapters.schema_checks import run_schema_checks
+    from app.services.audit_service import log_action
+    from app.services.schema_evolution import merge_schema
+    from app.tasks.extract_tasks import _auto_version, _build_edges, _build_nodes
+
+    existing = (proj.graph_data or {}).get("schema") if isinstance(proj.graph_data, dict) else {}
+    existing = existing if isinstance(existing, dict) else {}
+    diff = None
+    if mode == "merge" and existing.get("classes"):
+        merged, diff = merge_schema(existing, {
+            "classes": classes, "object_properties": ops,
+            "datatype_properties": dts, "business_rules": [], "structure_maps": []})
+        classes = merged.get("classes") or []
+        ops = merged.get("object_properties") or []
+        dts = merged.get("datatype_properties") or []
+
+    nodes, id_by_class = _build_nodes(classes, [], None)
+    edges = _build_edges(ops, id_by_class, classes)
+    checks = run_schema_checks({"classes": classes,
+                                "object_properties": ops}).summary()
+    if dry_run:
+        return {"dry_run": True, "classes": len(classes), "relations": len(ops),
+                "datatype_properties": len(dts), "checks": checks,
+                "nodes": nodes, "edges": edges}
+
+    # 替换 TBox、保留 ABox 实例节点/边
+    gd = dict(proj.graph_data) if isinstance(proj.graph_data, dict) else {}
+    class_ids = {str(n.get("id")) for n in nodes}
+    old_nodes = list(gd.get("nodes") or [])
+    old_edges = list(gd.get("edges") or [])
+    inst_nodes = [n for n in old_nodes
+                  if str((n.get("data") or {}).get("type")) not in ("owl:Class", "Class")]
+    inst_edges = [e for e in old_edges
+                  if str(e.get("source")) not in class_ids and str(e.get("target")) not in class_ids]
+    gd["nodes"] = nodes + inst_nodes
+    gd["edges"] = edges + inst_edges
+    now = int(datetime.utcnow().timestamp())
+    _keep = mode == "merge" or keep_aux
+    gd["schema"] = {
+        "classes": classes,
+        "object_properties": ops,
+        "datatype_properties": dts,
+        "business_rules": (existing.get("business_rules") or []) if _keep else [],
+        "structure_maps": (existing.get("structure_maps") or []) if _keep else [],
+        "imported": True,
+        "imported_at": now,
+        "imported_by": user_id,
+        "source_document_ids": existing.get("source_document_ids") or [],
+        "evolution": diff,
+        "task_id": None,
+        "extracted_at": now,
+    }
+    proj.graph_data = gd
+    flag_modified(proj, "graph_data")
+    try:
+        proj.ttl_content = generate_ttl_from_graph_data(gd["nodes"], gd["edges"])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[schema.{source}] TTL 生成失败：{exc}")
+    _set_schema_lock(proj, lock, user_id, source)
+    db.commit()
+    try:
+        _auto_version(db, project_id=proj.id, kind="schema", label="外部骨架导入")
+    except Exception:  # noqa: BLE001
+        pass
+    log_action(db, user_id, f"schema.{source}", "project", str(proj.id),
+               {"classes": len(classes), "relations": len(ops), "locked": lock,
+                "mode": mode})
+    db.commit()
+    return {"classes": len(classes), "relations": len(ops),
+            "datatype_properties": len(dts), "locked": lock, "mode": mode,
+            "checks": checks}
+
+
+@router.patch("/{project_id}/schema/lock", dependencies=[Depends(require_module("schema_build"))])
+def set_schema_lock_endpoint(project_id: int, body: dict | None = None,
+                             current_user: User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    """锁定/解锁骨架（锁定后构建不重抽/不合并，实例严格按骨架生成）。"""
+    from app.core.deps import require_project_role
+    from app.services.audit_service import log_action
+
+    proj = db.query(Project).filter(Project.id == project_id).first()
+    if proj is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    require_project_role(project_id, "editor", current_user, db)
+    body = body or {}
+    locked = bool(body.get("locked"))
+    _set_schema_lock(proj, locked, current_user.id, str(body.get("source") or "manual"))
+    db.commit()
+    log_action(db, current_user.id, "schema.lock" if locked else "schema.unlock",
+               "project", str(project_id), {"locked": locked})
+    db.commit()
+    return {"locked": locked}
+
+
+@router.post("/{project_id}/schema/import-json", dependencies=[Depends(require_module("schema_build"))])
+def import_schema_json_endpoint(project_id: int, body: dict | None = None,
+                                current_user: User = Depends(get_current_user),
+                                db: Session = Depends(get_db)):
+    """导入外部（LLM/手工）骨架 JSON，默认锁定。
+
+    body: {schema?: object, content?: string, mode?: "replace"|"merge",
+           lock?: bool (默认 true), force?: bool, dry_run?: bool}
+    """
+    from app.core.deps import require_project_role
+
+    proj = db.query(Project).filter(Project.id == project_id).first()
+    if proj is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    require_project_role(project_id, "editor", current_user, db)
+    body = body or {}
+    raw = body.get("schema")
+    if raw is None and isinstance(body.get("content"), str):
+        try:
+            raw = json.loads(body["content"])
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}")
+    classes, ops, dts = _normalize_import_schema(raw)
+
+    mode = str(body.get("mode") or "replace")
+    if mode not in ("replace", "merge"):
+        raise HTTPException(status_code=400, detail="mode 取值限 replace|merge")
+    if mode == "replace" and not body.get("dry_run"):
+        _ensure_schema_unlocked(proj, force=bool(body.get("force")))
+    return _apply_imported_schema(
+        proj, classes, ops, dts, mode=mode, lock=bool(body.get("lock", True)),
+        force=bool(body.get("force")), dry_run=bool(body.get("dry_run")),
+        user_id=current_user.id, db=db, source="import_json",
+        keep_aux=bool(body.get("keep_aux")))
+
+
+_TABLE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "kind": ("元素类型", "类型", "kind", "type"),
+    "name": ("名称", "类名", "关系名", "属性名", "name", "label"),
+    "parent": ("父类", "父类/所属类", "父类名", "所属类", "parent", "parent_classes"),
+    "target": ("目标类", "range", "终点类", "宾语类"),
+    "domain": ("domain", "起点类", "主体类", "定义域"),
+    "definition": ("定义", "描述", "definition", "description"),
+    "aliases": ("别名", "aliases"),
+    "data_type": ("数据类型", "datatype", "data_type"),
+    "enum": ("枚举值", "枚举", "enum", "enum_values"),
+    "required": ("必填", "required"),
+}
+
+
+def _norm_table_header(value: Any) -> str:
+    return str(value or "").strip().lower().replace(" ", "").replace("_", "")
+
+
+def _split_multi(value: Any) -> list[str]:
+    s = str(value or "").strip()
+    if not s:
+        return []
+    for ch in ("、", ",", "，", ";", "；", "/", "|", "\n"):
+        s = s.replace(ch, "\n")
+    return [x.strip() for x in s.split("\n") if x.strip()]
+
+
+def _schema_from_table_rows(rows: list[dict], source_name: str = "表格") -> dict:
+    """单表模板 → 导入骨架契约（类/关系/属性三类行，列名中英文别名都认）。"""
+    kind_alias: dict[str, str] = {}
+    for field, names in _TABLE_HEADER_ALIASES.items():
+        for n in names:
+            kind_alias[_norm_table_header(n)] = field
+    classes: dict[str, dict] = {}
+    props_by_class: dict[str, list[dict]] = {}
+    relations: list[dict] = []
+    bad_rows: list[str] = []
+    for idx, raw in enumerate(rows, start=2):  # 第 1 行是表头
+        row = {kind_alias.get(_norm_table_header(k), _norm_table_header(k)): v
+               for k, v in raw.items()}
+        kind = _norm_table_header(row.get("kind"))
+        name = str(row.get("name") or "").strip()
+        if not kind and not name:
+            continue  # 空行
+        if kind in ("类", "class", "classes", "概念", "实体类"):
+            if not name:
+                bad_rows.append(f"第{idx}行：类缺少名称")
+                continue
+            classes.setdefault(name, {
+                "label": name,
+                "definition": str(row.get("definition") or "").strip(),
+                "parent_classes": _split_multi(row.get("parent")),
+                "aliases": _split_multi(row.get("aliases")),
+                "properties": [],
+            })
+        elif kind in ("关系", "relation", "relations", "object_property", "对象属性"):
+            domain = str(row.get("domain") or row.get("parent") or "").strip()
+            target = str(row.get("target") or "").strip()
+            if not (name and domain and target):
+                bad_rows.append(f"第{idx}行：关系需要 名称+起点类(domain)+目标类(range)")
+                continue
+            relations.append({"label": name, "domain": domain, "range": target})
+        elif kind in ("属性", "property", "properties", "datatype_property", "数据类型属性"):
+            owner = str(row.get("parent") or row.get("domain") or "").strip()
+            if not (name and owner):
+                bad_rows.append(f"第{idx}行：属性需要 名称+所属类")
+                continue
+            required_raw = _norm_table_header(row.get("required"))
+            props_by_class.setdefault(owner, []).append({
+                "name": name,
+                "data_type": str(row.get("data_type") or "string").strip() or "string",
+                "enum_values": _split_multi(row.get("enum")) or None,
+                "required": required_raw in ("是", "true", "1", "y", "yes", "必填"),
+            })
+        else:
+            bad_rows.append(f"第{idx}行：元素类型「{row.get('kind') or ''}」无法识别"
+                            f"（可用：类/关系/属性）")
+    if bad_rows:
+        raise HTTPException(status_code=400,
+                            detail=f"{source_name}有 {len(bad_rows)} 处无法解析：" + "；".join(bad_rows[:5]))
+    for owner, props in props_by_class.items():
+        if owner not in classes:
+            raise HTTPException(status_code=400,
+                                detail=f"属性所属类「{owner}」不在类清单中（请先补充类行）")
+        classes[owner]["properties"] = props
+    if not classes:
+        raise HTTPException(status_code=400, detail=f"{source_name}未解析到任何类，请检查模板列与内容")
+    return {"classes": list(classes.values()),
+            "object_properties": relations,
+            "datatype_properties": []}
+
+
+def _read_table_records(data: bytes, ext: str) -> list[dict]:
+    import io as _io
+
+    if ext in (".csv", ".tsv"):
+        text = None
+        for enc in ("utf-8-sig", "gb18030"):
+            try:
+                text = data.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise HTTPException(status_code=400, detail="CSV 编码无法识别（请存为 UTF-8）")
+        df = pd.read_csv(_io.StringIO(text), sep="\t" if ext == ".tsv" else ",", dtype=str)
+    elif ext in (".xlsx", ".xlsm"):
+        df = pd.read_excel(_io.BytesIO(data), sheet_name=0, dtype=str)
+    elif ext == ".xls":
+        raise HTTPException(status_code=400,
+                            detail="暂不支持旧版 .xls，请另存为 .xlsx 或 CSV 后再导入")
+    else:
+        raise HTTPException(status_code=400, detail=f"不支持的表格格式：{ext}")
+    return df.fillna("").to_dict(orient="records")
+
+
+@router.post("/{project_id}/schema/import-file",
+             dependencies=[Depends(require_module("schema_build"))])
+async def import_schema_file_endpoint(project_id: int,
+                                      file: UploadFile = File(...),
+                                      mode: str = Form("replace"),
+                                      lock: bool = Form(True),
+                                      force: bool = Form(False),
+                                      dry_run: bool = Form(False),
+                                      keep_aux: bool = Form(False),
+                                      current_user: User = Depends(get_current_user),
+                                      db: Session = Depends(get_db)):
+    """导入骨架文件：JSON（LLM 契约）或 Excel/CSV 模板（类/关系/属性三行式）。
+
+    TTL/OWL 请走 upload-ttl；这里只处理 JSON 与表格。默认锁定。
+    """
+    from app.core.deps import require_project_role
+
+    proj = db.query(Project).filter(Project.id == project_id).first()
+    if proj is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    require_project_role(project_id, "editor", current_user, db)
+    if mode not in ("replace", "merge"):
+        raise HTTPException(status_code=400, detail="mode 取值限 replace|merge")
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    data = await file.read()
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="骨架文件超过 8MB，请精简后重试")
+    if ext in (".json",):
+        try:
+            raw = json.loads(data.decode("utf-8-sig"))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}")
+    elif ext in (".csv", ".tsv", ".xlsx", ".xlsm", ".xls"):
+        rows = _read_table_records(data, ext)
+        raw = _schema_from_table_rows(rows, source_name=os.path.basename(file.filename or "表格"))
+    elif ext in (".ttl", ".owl", ".rdf", ".n3", ".nt", ".jsonld"):
+        raise HTTPException(status_code=400,
+                            detail="TTL/OWL 骨架请使用「上传 TTL/OWL」入口（按三元组解析）")
+    else:
+        raise HTTPException(status_code=400,
+                            detail=f"不支持的文件类型 {ext or '（无扩展名）'}："
+                                   "可用 .json / .csv / .xlsx")
+    classes, ops, dts = _normalize_import_schema(raw)
+    if mode == "replace" and not dry_run:
+        _ensure_schema_unlocked(proj, force=force)
+    return _apply_imported_schema(
+        proj, classes, ops, dts, mode=mode, lock=lock, force=force,
+        dry_run=dry_run, user_id=current_user.id, db=db, source="import_file",
+        keep_aux=keep_aux)
+
+
+@router.get("/{project_id}/schema/import-template")
+def schema_import_template(project_id: int, format: str = Query("xlsx"),
+                           current_user: User = Depends(get_current_user),
+                           db: Session = Depends(get_db)):
+    """下载骨架导入模板（Excel/CSV 单表：元素类型/名称/父类/目标类/定义/…）。"""
+    from app.core.deps import require_project_role
+
+    proj = db.query(Project).filter(Project.id == project_id).first()
+    if proj is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    require_project_role(project_id, "viewer", current_user, db)
+    columns = ["元素类型", "名称", "父类/所属类", "目标类", "定义", "别名",
+               "数据类型", "枚举值", "必填"]
+    sample = [
+        ["类", "合同", "", "", "法律合同", "协议", "", "", ""],
+        ["类", "客户", "", "", "签约客户", "客户方", "", "", ""],
+        ["关系", "签订", "客户", "合同", "", "", "", "", ""],
+        ["属性", "合同金额", "合同", "", "合同总金额", "", "float", "", "是"],
+        ["属性", "合同状态", "合同", "", "生效/终止状态", "", "enum", "生效、终止", "否"],
+    ]
+    df = pd.DataFrame(sample, columns=columns)
+    fmt = str(format or "xlsx").lower()
+    if fmt == "csv":
+        content = df.to_csv(index=False).encode("utf-8-sig")
+        media, filename = "text/csv; charset=utf-8", "骨架导入模板.csv"
+    else:
+        import io as _io
+
+        buf = _io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="骨架")
+            pd.DataFrame([
+                ["填写说明", ""],
+                ["元素类型", "类 / 关系 / 属性 三选一，每行一条"],
+                ["类", "填 名称；父类可留空，多个父类用顿号分隔"],
+                ["关系", "填 名称 + 父类/所属类(=起点 domain) + 目标类(=range)"],
+                ["属性", "填 名称 + 父类/所属类(=所属类)；数据类型 string/integer/float/boolean/date/enum"],
+                ["别名/枚举值", "多个值用顿号分隔"],
+                ["必填", "填 是/否（仅属性行）"],
+                ["注意", "类名、domain、range 必须能在「类」行中找到，否则导入会报错"],
+            ], columns=["项目", "说明"]).to_excel(writer, index=False, sheet_name="填写说明")
+        content = buf.getvalue()
+        media, filename = ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           "骨架导入模板.xlsx")
+    return Response(content=content, media_type=media, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"})
+
 
 @router.get("/{project_id}/download-ttl")
 def download_ttl(

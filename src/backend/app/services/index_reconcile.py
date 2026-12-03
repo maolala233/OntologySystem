@@ -80,6 +80,9 @@ def reconcile_frontend_index(db: Session, project_id: int, apply: bool = True) -
     missing = [r for r in rows if r["code"] not in existing]
     created: list[str] = []
     linked: list[str] = []
+    # 2026-11-30 性能：graph_data 成员边改为"循环内收集、循环后单次写回"。
+    # 原实现每条补建都 expire_all + 整份 graph_data 读写（379 实测 374s 尾巴）。
+    membership_pairs: list[tuple[Entity, Entity]] = []
     if apply and cls is not None:
         for r in missing:
             code = r["code"]
@@ -102,7 +105,7 @@ def reconcile_frontend_index(db: Session, project_id: int, apply: bool = True) -
                 any_ent.props = props
                 if add_membership(db, project_id, any_ent.id, DEFAULT_CLASS):
                     linked.append(code)
-                    _add_graph_data_membership(db, project_id, any_ent, cls)
+                    membership_pairs.append((any_ent, cls))
                 continue
             seed = f"{project_id}|{code}|{DEFAULT_CLASS}|{r['document_id']}"
             uri = (f"urn:onto:{project_id}:entity/inst_"
@@ -119,7 +122,7 @@ def reconcile_frontend_index(db: Session, project_id: int, apply: bool = True) -
             db.add(Relation(project_id=project_id, subject_id=ent.id,
                             predicate="instance_of", object_id=cls.id,
                             confidence=1.0, status="auto", is_class_edge=False))
-            _add_graph_data_membership(db, project_id, ent, cls)
+            membership_pairs.append((ent, cls))
             evidence = f"{code} | {r['description']} | {r['detail']} | {r['owner']}"
             cs = r["char_start"] if (r["char_start"] or -1) >= 0 else 0
             db.add(ProvenanceRecord(
@@ -131,11 +134,72 @@ def reconcile_frontend_index(db: Session, project_id: int, apply: bool = True) -
                 checksum=sha256_hex(f"{r['document_id']}|{cs}|{evidence}"),
             ))
             created.append(code)
+        _apply_graph_data_memberships(db, project_id, membership_pairs)
         db.commit()
     return {"rows": len(rows), "existing": len(existing),
             "missing": [r["code"] for r in missing], "created": created,
             "linked": linked,
             "class_node": cls.id if cls else None, "applied": bool(apply and cls)}
+
+
+def _apply_graph_data_memberships(db: Session, project_id: int,
+                                  pairs: list[tuple[Entity, Entity]]) -> None:
+    """批量把多类 instance_of 边写进 graph_data（一次读 + 一次写）。
+
+    2026-11-30：原逐条实现每条都 expire_all + 整份 graph_data 读写，
+    治理砍类后缺失变多时退化为 O(n×JSON大小)（379 实测 374s）。
+    """
+    if not pairs:
+        return
+    db.expire_all()
+    proj = db.query(Project).filter(Project.id == project_id).first()
+    if proj is None or not isinstance(proj.graph_data, dict):
+        return
+    gd = dict(proj.graph_data)
+    nodes = list(gd.get("nodes") or [])
+    edges = list(gd.get("edges") or [])
+    node_by_id = {str(n.get("id")): n for n in nodes if isinstance(n, dict)}
+    edge_pairs = {(str(e.get("source")), str(e.get("target")))
+                  for e in edges
+                  if str(e.get("label")) in ("rdf:type", "instance_of")}
+    for ent, cls in pairs:
+        src = str(ent.uri or "").rsplit("/", 1)[-1]
+        dst = str(cls.uri or "").rsplit("/", 1)[-1]
+        if not src or not dst:
+            continue
+        node = node_by_id.get(src)
+        if node is None:
+            node = {
+                "id": src,
+                "data": {
+                    "type": "owl:NamedIndividual",
+                    "label": ent.label,
+                    "confidence": float(ent.confidence or 0.95),
+                    "properties": ent.props or {},
+                    "class_label": ent.class_label,
+                },
+                "type": "default",
+                "style": {"border": "2px solid #10b981", "padding": "10px",
+                          "background": "#f8fafc", "borderRadius": "8px"},
+                "position": {"x": 80, "y": 80},
+            }
+            nodes.append(node)
+            node_by_id[src] = node
+        else:
+            nd = node.setdefault("data", {})
+            nd["label"] = ent.label
+            nd["class_label"] = ent.class_label
+            nd["properties"] = {**(nd.get("properties") or {}), **(ent.props or {})}
+        if (src, dst) not in edge_pairs:
+            edges.append({
+                "id": f"etype_multi_{ent.id}_{cls.id}",
+                "data": {"type": "Type", "label": "rdf:type", "relation": "instance_of"},
+                "type": "smoothstep", "label": "rdf:type", "source": src, "target": dst,
+            })
+            edge_pairs.add((src, dst))
+    gd["nodes"] = nodes
+    gd["edges"] = edges
+    db.execute(update(Project).where(Project.id == project_id).values(graph_data=gd))
 
 
 def _add_graph_data_membership(db: Session, project_id: int,

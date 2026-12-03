@@ -119,6 +119,21 @@ def evaluate_cqs(project_id: int, db: Session = Depends(get_db),
     return cq_service.serialize_evaluation(ev)
 
 
+@router.get("/{project_id}/cqs/coverage")
+def cq_coverage(project_id: int, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """目标覆盖报告（R27）：每个 CQ 被哪些类/关系支撑、未覆盖 CQ、未挂目标的元素。
+
+    链接由管线 adjudicate 阶段 attach（词法匹配）；本接口只读聚合。
+    """
+    require_project_role(project_id, "viewer", user, db)
+    proj = _proj_or_404(db, project_id)
+    from app.services import cq_coverage as coverage_service
+
+    schema = ((proj.graph_data or {}).get("schema") if isinstance(proj.graph_data, dict) else {}) or {}
+    return coverage_service.coverage_report(db, project_id, schema)
+
+
 @router.get("/{project_id}/cqs/evaluations")
 def list_evaluations(project_id: int, limit: int = 20,
                      db: Session = Depends(get_db),

@@ -76,6 +76,10 @@ def start_schema_extraction(
     proj = db.query(Project).filter(Project.id == project_id).first()
     if proj is None:
         raise NotFoundError(f"项目不存在: {project_id}")
+    # R28：骨架锁定后禁止手动重抽（先解锁）
+    from app.api.ontology import _ensure_schema_unlocked
+
+    _ensure_schema_unlocked(proj)
 
     body = body or {}
     document_ids = body.get("document_ids") or None

@@ -15,7 +15,8 @@ router = APIRouter(prefix="/api", tags=["reviews"])
 ITEM_TYPES = ("entity_merge", "new_class", "new_predicate", "low_confidence_entity",
               "low_confidence_relation", "conflict_value", "conflict_type",
               "conflict_relationship", "missing_evidence", "conflict_axiom",
-              "axiom_suggestion", "schema_match_suggestion", "cq_suggestion")
+              "axiom_suggestion", "schema_match_suggestion", "cq_suggestion",
+              "mapping_issue", "schema_change")
 
 
 def _project_name_map(db: Session) -> dict[int, str | None]:

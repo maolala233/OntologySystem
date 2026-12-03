@@ -622,6 +622,57 @@ def build_summary_endpoint(
         "is_published": bool(proj.is_published),
         "published_version_no": published_version_no,
     }
+    # R27：抽取期 issues / 映射模板 / 列规则 / 目标覆盖（构建结果页消费）
+    # issues 统一按全项目（schema+instances）统计，与质量评估卡口径一致
+    try:
+        from app.infrastructure.database import PipelineIssue
+        from sqlalchemy import func as _sa_func
+
+        _rows = (db.query(PipelineIssue.severity, PipelineIssue.code,
+                          _sa_func.count(PipelineIssue.id))
+                 .filter(PipelineIssue.project_id == project_id)
+                 .group_by(PipelineIssue.severity, PipelineIssue.code).all())
+        _by_sev: dict[str, int] = {}
+        _by_code: dict[str, int] = {}
+        for _sev, _code, _cnt in _rows:
+            _by_sev[str(_sev)] = _by_sev.get(str(_sev), 0) + int(_cnt)
+            _by_code[str(_code)] = _by_code.get(str(_code), 0) + int(_cnt)
+        summary_out["issues_summary"] = {
+            "total": sum(_by_sev.values()),
+            "by_severity": _by_sev,
+            "by_code": _by_code,
+        } if _by_sev else (schema.get("issues_summary") or {})
+    except Exception:  # noqa: BLE001
+        summary_out["issues_summary"] = schema.get("issues_summary") or {}
+    # R28：骨架锁定状态 + 最近一次增量演化报告
+    summary_out["schema_locked"] = bool(getattr(proj, "schema_locked", False)
+                                        or schema.get("locked"))
+    summary_out["evolution"] = schema.get("evolution") or {}
+    # R29：当前项目引用的骨架资产快照（名称/计数/是否已过期），非专家模式项目页展示
+    try:
+        from app.services.skeleton_service import project_skeleton_meta
+
+        summary_out["skeleton"] = project_skeleton_meta(db, proj)
+    except Exception:  # noqa: BLE001
+        summary_out["skeleton"] = schema.get("skeleton") or None
+    summary_out["mapping_template_hits"] = int(schema.get("mapping_template_hits") or 0)
+    summary_out["mapping_templates"] = schema.get("mapping_templates") or {}
+    summary_out["structure_map_calls"] = int(schema.get("structure_map_calls") or 0)
+    summary_out["data_rules"] = int(schema.get("data_rules") or 0)
+    try:
+        from app.services import cq_coverage as _cq_coverage
+
+        _cov = _cq_coverage.coverage_report(db, project_id, schema)
+        summary_out["cq_coverage"] = {
+            "total_cq": _cov.get("total_cq", 0),
+            "covered_cq": _cov.get("covered_cq", 0),
+            "coverage_rate": _cov.get("coverage_rate", 0.0),
+            "class_linked": _cov.get("class_linked", 0),
+            "class_total": _cov.get("class_total", 0),
+            "uncovered_cq": len(_cov.get("uncovered_cq") or []),
+        }
+    except Exception:  # noqa: BLE001 —— 覆盖统计失败不影响汇总
+        summary_out["cq_coverage"] = {}
     if lean:
         # 轻量汇总（2026-11-19）：详情页只消费四项计数、机检结论与发布状态；
         # 类清单 / 实例清单 / 关系明细 / 公理清单是构建结果页的数据源，

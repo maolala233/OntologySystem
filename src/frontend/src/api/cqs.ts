@@ -23,6 +23,12 @@ export interface CqResultRow {
     answerable: boolean;
     source_count: number;
     coverage: number;
+    /** 答对答全复核：AI 给出的答案 / 还缺什么 / 是否已复核 */
+    answer?: string;
+    missing?: string;
+    criteria?: string;
+    judged?: boolean;
+    mode?: string;
 }
 
 export interface CqEvaluationRow {
@@ -77,7 +83,37 @@ export const cqApi = {
         const response = await apiClient.get(`/api/projects/${projectId}/cqs/evaluations`, { params: { limit } });
         return response.data;
     },
+
+    /** R27：目标覆盖报告（CQ → 类/关系 元素级支撑） */
+    coverage: async (projectId: number): Promise<CqCoverageReport> => {
+        const response = await apiClient.get(`/api/projects/${projectId}/cqs/coverage`);
+        return response.data;
+    },
 };
+
+// ── R27：目标覆盖（CQ → 类/关系） ──
+
+export interface CqCoverageItem {
+    cq_id: number;
+    question: string;
+    classes: string[];
+    relations: string[];
+    support_count: number;
+}
+
+export interface CqCoverageReport {
+    total_cq: number;
+    covered_cq: number;
+    coverage_rate: number;
+    per_cq: CqCoverageItem[];
+    uncovered_cq: { cq_id: number; question: string }[];
+    class_total: number;
+    class_linked: number;
+    relation_total: number;
+    relation_linked: number;
+    unlinked_classes: string[];
+    unlinked_relations: string[];
+}
 
 // ── 发布门控（B14/F9） ──
 

@@ -89,18 +89,22 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
             setPendingFiles([]);
             load();
             onChanged?.();
+            const _rep = r.replaced?.length
+                ? `；同名文件已更新 ${r.replaced.length} 个，旧版本已停用并重新解析`
+                : '';
             if (autoParse) {
                 // 上传完自动进一键管线（解析已在跑，管线幂等接管后续阶段）；
                 // 管线启动失败（模块未开通等）不影响解析本身，静默即可
                 try {
-                    await pipelineApi.run(projectId);
+                    await pipelineApi.runWhenIdle(projectId, undefined,
+                        () => message.info('上次构建正在停止，停止后会自动开始新构建…'));
                     message.success(
-                        `已上传 ${r.saved?.length ?? 0} 个文档；一键构建已启动，完成后确认高优先级结果即可`);
+                        `已上传 ${r.saved?.length ?? 0} 个文档${_rep}；一键构建已启动，完成后确认高优先级结果即可`);
                 } catch {
-                    message.success(`已上传 ${r.saved?.length ?? 0} 个文档，解析任务已派发`);
+                    message.success(`已上传 ${r.saved?.length ?? 0} 个文档${_rep}，解析任务已派发`);
                 }
             } else {
-                message.success(`已上传 ${r.saved?.length ?? 0} 个文档（待解析，可在列表点「解析」开始）`);
+                message.success(`已上传 ${r.saved?.length ?? 0} 个文档${_rep}（待解析，可在列表点「解析」开始）`);
             }
         } catch (e: any) {
             const code = e.response?.data?.error?.code;
@@ -123,8 +127,11 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
     /** 已解析但尚未构建/需重新构建 → 一键管线（骨架已有则自动跳过重抽） */
     const startPipeline = async () => {
         try {
-            await pipelineApi.run(projectId);
-            message.success('一键构建已启动，进度见上方「快速开始」面板');
+            const r = await pipelineApi.runWhenIdle(projectId, undefined,
+                () => message.info('上次构建正在停止，停止后会自动开始新构建…'));
+            message.success((r as any).queued_after_stop
+                ? '上次构建已停止，新的构建已开始'
+                : '一键构建已启动，进度见上方「快速开始」面板');
             onChanged?.();
         } catch (e: any) {
             notifyError(e, '启动失败');

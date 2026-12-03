@@ -59,6 +59,47 @@ interface QaTurn {
     sourcesOpen?: boolean;
 }
 
+/** 答案卡「涉及实体」：从图谱引用里确定性地收业务实体（不让模型编），
+ *  只取关系事实两端的短标签，去重后最多 8 个；点击定位到对应证据卡。 */
+function collectEntityChips(sources: QaSource[]): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of sources) {
+        // 只从事实/推演类引用收实体：规则里的类名、文档切片没有实体清单，
+        // 混进来会让 chips 变成"约束涉及的概念"而不是答案实际提到的实体
+        if (s.evidence_kind === 'rule' || s.evidence_kind === 'document' || s.evidence_kind === 'tool') continue;
+        for (const raw of s.entities || []) {
+            const label = String(raw || '').trim();
+            if (!label || label.length > 24 || seen.has(label)) continue;
+            seen.add(label);
+            out.push(label);
+            if (out.length >= 8) return out;
+        }
+    }
+    return out;
+}
+
+/** 溯源区构成条（参考 qOntology「已引用 N 条本体来源」）：本体/规则/文档分开数 */
+function sourceBreakdown(sources: QaSource[]): { label: string; count: number }[] {
+    const buckets: Record<string, number> = { fact: 0, rule: 0, inference: 0, document: 0, tool: 0 };
+    for (const s of sources) {
+        const kind = s.evidence_kind
+            || (s.ref_type === 'axiom' ? 'rule'
+                : s.ref_type === 'inference' ? 'inference'
+                    : s.ref_type === 'tool_query' ? 'tool'
+                        : s.ref_type === 'graph_edge' || s.ref_type === 'graph_node' ? 'fact'
+                            : 'document');
+        if (kind in buckets) buckets[kind] += 1;
+    }
+    return [
+        { label: '本体', count: buckets.fact },
+        { label: '规则', count: buckets.rule },
+        { label: '推理', count: buckets.inference },
+        { label: '文档', count: buckets.document },
+        { label: '工具', count: buckets.tool },
+    ].filter((x) => x.count > 0);
+}
+
 /** 会话列表时间：今天/昨天显示时刻，更早只显示日期，避免每行都挤一长串时间戳 */
 function formatConvTime(s?: string | null): string {
     if (!s) return '';
@@ -284,6 +325,17 @@ export default function QaPage() {
         if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = setTimeout(() => setHighlightSource(null), 2500);
     }, []);
+
+    /** 实体 chip → 展开引用并定位到第一条包含该实体的证据（复用 [n] 的定位/高亮） */
+    const handleEntityChip = useCallback((turnIdx: number, label: string) => {
+        const turn = turns[turnIdx];
+        if (!turn) return;
+        const idx = turn.sources.findIndex((s) =>
+            (s.entities || []).some((e) => e === label)
+            || s.subject === label || s.object === label || s.class_label === label);
+        if (idx < 0) return;
+        handleCite(turnIdx, idx + 1);
+    }, [turns, handleCite]);
 
     const newConversation = useCallback(() => {
         abortRef.current?.abort();
@@ -951,6 +1003,8 @@ export default function QaPage() {
                         <div className="max-w-3xl mx-auto">
                             {turns.map((turn, i) => {
                                 const meta = turn.done;
+                                const entityChips = collectEntityChips(turn.sources);
+                                const breakdown = sourceBreakdown(turn.sources);
                                 return (
                                 <div key={i} className="pt-4">
                                     {/* 提问气泡：品牌淡蓝底 + 深墨字。原来是品牌渐变 + 发光投影——
@@ -1002,6 +1056,23 @@ export default function QaPage() {
                                                             <div className="text-sm text-[#8A94AB]">（模型未返回内容）</div>
                                                         )}
                                                     </div>
+                                                    {/* 涉及实体（参考 qOntology 答案卡）：来自图谱引用的确定性实体清单，
+                                                        点击展开引用并定位到第一条相关证据；不新增跳转入口 */}
+                                                    {!turn.streaming && entityChips.length > 0 && (
+                                                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                                            <span className="mr-0.5 text-[11.5px] text-[#8A94AB]">涉及实体</span>
+                                                            {entityChips.map((label) => (
+                                                                <button
+                                                                    key={label}
+                                                                    type="button"
+                                                                    onClick={() => handleEntityChip(i, label)}
+                                                                    className="rounded-full border border-[rgba(91,141,239,0.22)] bg-[rgba(255,255,255,0.72)] px-2 py-[2px] text-[11.5px] leading-[1.6] text-[#3B4A63] transition-colors hover:border-[rgba(91,141,239,0.5)] hover:bg-[rgba(91,141,239,0.08)] hover:text-[#2F62D8]"
+                                                                >
+                                                                    {label}
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                    )}
                                                 </div>
                                                 {/* 生成状态单独一行、放在正文容器之外（2026-11-19 用户反馈）：
                                                     正文再怎么一坨坨往外冒，也只会把它往下顶，不会和它叠在一起。
@@ -1050,6 +1121,13 @@ export default function QaPage() {
                                                     <span className="tk-mark" aria-hidden />
                                                     <span className="font-medium text-[#3B4A63]">溯源引用</span>
                                                     <span className="tk-mono text-[10.5px] text-[#8A94AB]">{turn.sources.length} 条证据</span>
+                                                    {breakdown.length > 0 && (
+                                                        /* 构成条（参考 qOntology「已引用 N 条本体来源」）：
+                                                           让用户先看到证据的组成，再决定要不要展开 */
+                                                        <span className="hidden text-[10.5px] text-[#8A94AB] sm:inline">
+                                                            · {breakdown.map((b) => `${b.label} ${b.count}`).join(' / ')}
+                                                        </span>
+                                                    )}
                                                     {/* 引用区只有两态：整块折叠 / 整块展开（展开即全部卡片全文）；
                                                         点正文 [n] 会展开引用区并滚到对应证据 */}
                                                     <span className="ml-auto -mr-1 flex items-center gap-1 rounded-[7px] px-1.5 py-0.5 text-[11px] text-[#2A57C6] transition-colors group-hover:bg-[rgba(91,141,239,0.12)] group-hover:text-[#1F47A8]">

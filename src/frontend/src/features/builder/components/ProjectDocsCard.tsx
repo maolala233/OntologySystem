@@ -36,12 +36,24 @@ interface Props {
     /** 构建进行中（running/queued）：后端拒绝改文档集合（409 PIPELINE_RUNNING），
      *  这里同步把上传/删除置灰并给出原因（2026-11-16，配合后端 c9b9388） */
     locked?: boolean;
+    /** 项目已有骨架（classes>0）：上传后的自动构建会跳过语义提炼，提示用户重抽入口 */
+    hasSchema?: boolean;
+    /** 骨架已锁定：上传后的构建沿用锁定骨架（仅实例抽取），提示文案区分 */
+    schemaLocked?: boolean;
+    /** 上次构建正在停止（cancelling）：后端已放行"新增文档"，上传入口不禁用；
+     *  删除仍按 locked 置灰（老任务可能还在读切片） */
+    allowUploadWhileStopping?: boolean;
 }
 
-const ProjectDocsCard: React.FC<Props> = ({ projectId, onChanged, pipelineStage, locked = false }) => {
+const ProjectDocsCard: React.FC<Props> = ({
+    projectId, onChanged, pipelineStage, locked = false, hasSchema = false,
+    schemaLocked = false, allowUploadWhileStopping = false,
+}) => {
     const [docs, setDocs] = useState<DocumentRow[]>([]);
     const [loading, setLoading] = useState(true);
     const [uploading, setUploading] = useState(false);
+    // 停止中允许继续上传（R30）：老任务只剩收尾，新增文档不会与产物竞争
+    const uploadLocked = locked && !allowUploadWhileStopping;
     // 请求代际：轮询/删除/上传并发时，只有最新一次列表响应可写状态——
     // 否则删除后，删除前在途的旧响应返回会把已删文档"复活"回界面（实测踩坑）
     const fetchGenRef = useRef(0);
@@ -124,13 +136,18 @@ const ProjectDocsCard: React.FC<Props> = ({ projectId, onChanged, pipelineStage,
             await documentsApi.upload(projectId, files, true);
             // 上传即接管整条链（2026-11-23）：解析 → 抽取 → 自动审查，用户不需要再点
             // 「一键构建」。后端幂等：已有进行中的管线会返回同一条 task_id，不会重复起跑；
-            // 模块未开通/只读项目等启动失败只影响构建，解析本身照常进行。
-            try {
-                await pipelineApi.run(projectId);
-                message.success(`已上传 ${files.length} 个文档：自动解析并开始构建本体…`);
-            } catch {
-                message.success(`已上传 ${files.length} 个文档，解析中…`);
-            }
+            // R30（2026-12-02）：如果撞到的是「停止中」的旧任务，等它退出后再自动发起，
+            // 避免"停止 → 重传 → 提示已开始构建，其实什么都没跑"。
+            // 不阻塞上传态：旧任务最多要 60s 收尾，等它期间卡片不该一直转圈。
+            const okMsg = schemaLocked
+                ? `已上传 ${files.length} 个文档并开始构建：沿用锁定骨架，实例按骨架抽取`
+                : hasSchema
+                    ? `已上传 ${files.length} 个文档并开始构建：新文档概念会增量并入现有骨架（冲突进审核）`
+                    : `已上传 ${files.length} 个文档：自动解析并开始构建本体…`;
+            pipelineApi.runWhenIdle(projectId, undefined,
+                () => message.info('上次构建正在停止，停止后会自动开始新构建…'))
+                .then(() => message.success(okMsg))
+                .catch(() => message.success(`已上传 ${files.length} 个文档，解析中…`));
             await load();
             onChanged?.();
         } catch (e: any) {
@@ -224,7 +241,7 @@ const ProjectDocsCard: React.FC<Props> = ({ projectId, onChanged, pipelineStage,
               // 「当前阶段：实体消解 · 用时」，这里再来一个「构建中 · 实体消解」是同一句话的第二遍
               title={<span>文档{loading ? '' : `（${docs.length}）`}</span>}
               extra={(
-                  <Upload {...uploadProps} disabled={uploading || locked}>
+                  <Upload {...uploadProps} disabled={uploading || uploadLocked}>
                       {/* 按钮文案跟状态走（2026-11-16）：已有文档时再说"上传文档"像是第一次操作，
                           改为"继续上传"——语义是往这个列表里再加一份，不是重新上传整个项目。
                           构建进行中禁用（后端会 409）：Tooltip 套一层 span 才接得到事件 */}
@@ -233,7 +250,7 @@ const ProjectDocsCard: React.FC<Props> = ({ projectId, onChanged, pipelineStage,
                               {/* 上传是这个段的次要主操作（2026-11-17）：白底灰边压在冷蓝纸面上太素，
                                   改成和「查看图谱」同一枚淡蓝软底按钮——整页只留「发布」是实心蓝 */}
                               <Button size="small" type="primary" ghost icon={<UploadOutlined />}
-                                      loading={uploading} disabled={locked}>
+                                      loading={uploading} disabled={uploadLocked}>
                                   {docs.length > 0 ? '继续上传' : '上传文档'}
                               </Button>
                           </span>

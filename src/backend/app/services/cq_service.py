@@ -14,13 +14,138 @@ from sqlalchemy.orm import Session
 
 from app.adapters.retrieval import RetrievalQuery, retrieve as default_retrieve
 from app.infrastructure.database import (
-    CompetencyQuestion, CqEvaluation, Entity, Project, Relation,
+    CompetencyQuestion, CqEvaluation, DocumentChunk, Entity, Project, Relation,
+    UploadedDocument,
 )
 
 logger = logging.getLogger(__name__)
 
 # 单条 CQ 判定"可回答"所需的最低引用数（检索式口径，无 LLM）
 ANSWERABLE_MIN_SOURCES = 1
+# 「答对答全」复核：并发数 + 每条证据预算（用户要求大模型调用考虑并发）
+CQ_JUDGE_CONCURRENCY = 6
+CQ_JUDGE_EVIDENCE_CHARS = 40000
+
+_CQ_JUDGE_SYSTEM = (
+    "你是本体知识库的能力评测员。给定业务问题、答案要点和检索到的证据，判断"
+    "知识库能否**正确且完整**地回答**问题本身**。"
+    "答案要点只作参考：其中「如/例如」后面的内容是举例，不作为必须项；"
+    "也不要因为问题没问的属性缺失而判失败（例如问题只问“有哪些节点”，就不要要求节点 CPU/端口）。"
+    "只有核心问题答错、或核心要素明显缺失才 answerable=false。"
+    "输出 JSON：{\"answerable\": true/false, \"coverage\": 0~1, "
+    "\"answer\": \"依据证据能给出的答案\", \"missing\": \"还缺什么\"}。"
+    "【原文 …】片段是完整资料原文，优先于检索摘要；原文里有完整表格/步骤时以原文为准。"
+    "不要编造证据之外的结论。"
+)
+
+
+def _build_cq_llm(db: Session, project_id: int):
+    try:
+        from app.adapters.provider import build_legacy_llm_config
+        from app.infrastructure.llm_client import LLMClient
+
+        cfg = build_legacy_llm_config(db, project_id)
+        return LLMClient(api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
+                         model=cfg.get("model"),
+                         think_mode="disabled" if cfg.get("disable_think") else None,
+                         streaming_enabled=cfg.get("streaming_enabled"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _keyword_chunk_evidence(db: Session, project_id: int, question: str,
+                            max_chunks: int = 3, per_chunk_chars: int = 6000) -> str:
+    """按问题关键词回捞原文切片（确定性补充检索，不依赖向量排序）。
+
+    中文没有空格，不能用整句正则切词；这里用**骨架里的类/属性/关系名**回配
+    问题文本（在问题里出现的才作为关键词），再拿这些词去原文切片找命中最多的
+    2-3 段，保证「答对答全」判定能看到完整表格/预案原文。
+    """
+    q = str(question or "")
+    terms: list[str] = []
+    try:
+        proj = db.query(Project).filter(Project.id == project_id).first()
+        schema = ((proj.graph_data or {}).get("schema") or {}) if proj else {}
+        for c in (schema.get("classes") or []):
+            if not isinstance(c, dict):
+                continue
+            for lbl in [c.get("label")] + list(c.get("aliases") or []):
+                lbl = str(lbl or "").strip()
+                if len(lbl) >= 2 and lbl in q and lbl not in terms:
+                    terms.append(lbl)
+            for p in (c.get("properties") or []):
+                if not isinstance(p, dict):
+                    continue
+                lbl = str(p.get("name") or "").strip()
+                if len(lbl) >= 2 and lbl in q and lbl not in terms:
+                    terms.append(lbl)
+        for op in (schema.get("object_properties") or []):
+            lbl = str((op or {}).get("label") or "").strip()
+            if len(lbl) >= 2 and lbl in q and lbl not in terms:
+                terms.append(lbl)
+    except Exception:  # noqa: BLE001
+        terms = []
+    import re as _re
+
+    for tok in _re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,}", q):
+        if tok not in terms and len(terms) < 16:
+            terms.append(tok)
+    if not terms:
+        return ""
+    try:
+        rows = (db.query(DocumentChunk.text, DocumentChunk.chunk_index,
+                         UploadedDocument.filename)
+                .join(UploadedDocument, DocumentChunk.document_id == UploadedDocument.id)
+                .filter(UploadedDocument.project_id == project_id,
+                        UploadedDocument.deleted_at.is_(None)).all())
+    except Exception:  # noqa: BLE001
+        return ""
+    scored: list[tuple[int, int, str]] = []
+    for text, idx, fname in rows:
+        t = str(text or "")
+        hits = sum(1 for term in terms if term in t)
+        if hits:
+            scored.append((hits, idx or 0, f"【原文 {fname} 第{(idx or 0) + 1}段】\n{t[:per_chunk_chars]}"))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return "\n---\n".join(x[2] for x in scored[:max_chunks])
+
+
+def _judge_cq_answers(llm, cqs: list, evidence: dict[int, str]) -> dict[int, dict]:
+    """并发做「答对答全」判定；任一条失败该条回落确定性口径。"""
+    if llm is None or not cqs:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from app.adapters.axiom_llm import _coerce_json
+
+    def _one(cq) -> tuple[int, dict | None]:
+        ev = (evidence.get(int(cq.id)) or "")[:CQ_JUDGE_EVIDENCE_CHARS]
+        prompt = (f"【问题】{cq.question}\n"
+                  f"【答案要点】{cq.answer_criteria or '（未提供，按问题本身的完整答案判断）'}\n"
+                  f"【检索证据】\n{ev or '（没有检索到证据）'}")
+        try:
+            resp = llm.call_llm(system_prompt=_CQ_JUDGE_SYSTEM, user_prompt=prompt,
+                                max_retries=1, timeout=120)
+            data = resp if isinstance(resp, dict) else _coerce_json(resp)
+            if not isinstance(data, dict) or "answerable" not in data:
+                raw = llm.call_llm_text(system_prompt=_CQ_JUDGE_SYSTEM,
+                                        user_prompt=prompt, max_retries=1, timeout=120)
+                content = raw.get("content") if isinstance(raw, dict) else raw
+                data = _coerce_json(content)
+            if not isinstance(data, dict) or "answerable" not in data:
+                return int(cq.id), None
+            return int(cq.id), data
+        except Exception:  # noqa: BLE001 —— 单条失败不断链
+            return int(cq.id), None
+
+    out: dict[int, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(CQ_JUDGE_CONCURRENCY, len(cqs))) as ex:
+        futs = [ex.submit(_one, cq) for cq in cqs]
+        for f in as_completed(futs):
+            cid, data = f.result()
+            if data is not None:
+                out[cid] = data
+    return out
 
 
 def list_cqs(db: Session, project_id: int, enabled_only: bool = False) -> list[CompetencyQuestion]:
@@ -166,11 +291,23 @@ def _relax_cq_sparql(sparql: str) -> str:
     return "\n".join(out)
 
 
+def _mark_store_busy(state: dict | None, exc: Exception) -> None:
+    """识别 Oxigraph 独占锁冲突（worker-rdf 正在重建命名图）。"""
+    if not isinstance(state, dict):
+        return
+    msg = str(exc).lower()
+    if ("lock" in msg or "busy" in msg
+            or "resource temporarily unavailable" in msg):
+        state["busy"] = True
+
+
 def _run_cq_sparql(sparql: str, project_id: int,
-                   execute_fn=None) -> dict | None:
+                   execute_fn=None, state: dict | None = None) -> dict | None:
     """执行单条 CQ 的 SPARQL（失败返回 None → 调用方回落检索式）。
 
     0 行且模板含参数占位 → 放宽重试一次（验证数据路径）。
+    state.busy：记录"存储锁被 worker-rdf 持有"，调用方据此跳过后续 SPARQL，
+    避免 12 条 CQ 逐条撞锁重试（2026-11-30 实测：停在 99% 的主因之一）。
     """
     import app.services.cq_service as _self
 
@@ -178,6 +315,7 @@ def _run_cq_sparql(sparql: str, project_id: int,
     try:
         payload = _exec(sparql, project_id)
     except Exception as exc:  # noqa: BLE001 —— 单条执行失败不阻断评测
+        _mark_store_busy(state, exc)
         logger.warning(f"[cq-eval] SPARQL 执行失败 project={project_id}: {exc}")
         return None
     relaxed = _relax_cq_sparql(sparql)
@@ -187,6 +325,7 @@ def _run_cq_sparql(sparql: str, project_id: int,
             if (payload or {}).get("row_count", 0) > 0:
                 payload["relaxed"] = True
         except Exception as exc:  # noqa: BLE001
+            _mark_store_busy(state, exc)
             logger.warning(f"[cq-eval] 放宽执行失败 project={project_id}: {exc}")
     return payload
 
@@ -212,6 +351,8 @@ def cq_eval_fingerprint(db: Session, project_id: int) -> str:
         "classes": len(schema.get("classes") or []),
         "cqs": [[str(c.question or ""), str(getattr(c, "sparql", "") or "")]
                 for c in cqs],
+        # 判定口径版本：加入「答对答全」复核后，旧缓存（无 answer/missing）必须失效
+        "judge": "llm_answer_v7",
     }
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True)
                           .encode("utf-8")).hexdigest()
@@ -243,14 +384,12 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
                  retrieve_fn=None, created_by: int | None = None,
                  baseline_version_id: int | None = None,
                  candidate_version_id: int | None = None,
-                 sparql_exec_fn=None) -> CqEvaluation | None:
-    """CQ 评测（O3-B12②；2026-11-08 升级双口径）。
+                 sparql_exec_fn=None, llm_judge: bool = True) -> CqEvaluation | None:
+    """CQ 评测（O3-B12②；2026-11-08 升级双口径，2026-12-03 加答对答全复核）。
 
-    有 SPARQL 模板的 CQ → 真执行（mode='sparql'，answerable=SELECT 有行 / ASK 真，
-    source_count=行数，coverage=1.0）；执行失败或无模板 → 回落检索式
-    （mode='retrieval'，answerable = 检索返回 ≥ANSWERABLE_MIN_SOURCES 条引用，
-    coverage = 真实证据占比）。整体 rate = 各 CQ coverage 均值。
-    retrieve_fn / sparql_exec_fn 可注入（测试/离线评估）。
+    有 SPARQL 模板的 CQ → 真执行（mode='sparql'）；失败或无模板 → 回落检索式。
+    llm_judge=True 时对每条 CQ 并发做「答对答全」判定：只有证据能正确且完整
+    覆盖答案要点才 answerable=true，并记录 answer/missing（模型不可用回落确定性口径）。
     """
     cqs = list_cqs(db, project_id, enabled_only=True)
     if not cqs:
@@ -258,11 +397,13 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
     _retrieve = retrieve_fn or default_retrieve
     results: list[dict] = []
     n_sparql = 0
+    sparql_state: dict = {"busy": False}
     for cq in cqs:
         tpl = (getattr(cq, "sparql", None) or "").strip()
         executed = False
-        if tpl:
-            payload = _run_cq_sparql(tpl, project_id, execute_fn=sparql_exec_fn)
+        if tpl and not sparql_state["busy"]:
+            payload = _run_cq_sparql(tpl, project_id, execute_fn=sparql_exec_fn,
+                                     state=sparql_state)
             if payload is not None:
                 executed = True
                 n_sparql += 1
@@ -273,11 +414,13 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
                     rows = int(payload.get("row_count") or 0)
                     ok = rows > 0
                 if ok:
+                    _rows = payload.get("rows") or payload.get("data") or []
                     results.append({
                         "cq_id": cq.id, "question": cq.question,
                         "mode": "sparql", "answerable": True,
                         "source_count": rows, "coverage": 1.0,
                         "relaxed": bool(payload.get("relaxed")),
+                        "_evidence": json.dumps(_rows[:20], ensure_ascii=False)[:CQ_JUDGE_EVIDENCE_CHARS],
                     })
                     continue
                 # SPARQL 0 行 ≠ 一定无据（模板写错/属性值不在图都会 0 行）：
@@ -288,23 +431,56 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
         try:
             sources = _retrieve(RetrievalQuery(
                 project_id=project_id, question=cq.question,
-                top_k=8, use_graph=True, use_inferred=False), db=db) or []
+                top_k=30, use_graph=True, use_inferred=False), db=db) or []
         except Exception as exc:  # noqa: BLE001 —— 单条失败不影响整份报告
             logger.warning(f"[cq-eval] project={project_id} cq={cq.id} 检索失败：{exc}")
             sources = []
         n = len(sources)
         evidence = 0
+        _ev_parts: list[str] = []
         for s in sources:
             doc = getattr(s, "source_document_id", None)
             quote = getattr(s, "quote", None)
             if doc or (quote and str(quote).strip()):
                 evidence += 1
+            txt = str(getattr(s, "text", "") or quote or "").strip().replace("\n", " ")
+            if txt:
+                _ev_parts.append(txt[:2500])
         coverage = round(evidence / n, 3) if n else 0.0
         results.append({
             "cq_id": cq.id, "question": cq.question,
             "mode": "retrieval", "answerable": n >= ANSWERABLE_MIN_SOURCES,
             "source_count": n, "coverage": coverage,
+            "_evidence": "\n---\n".join(_ev_parts[:16])[:CQ_JUDGE_EVIDENCE_CHARS],
         })
+    # ── 「答对答全」复核（并发 LLM；失败回落确定性口径）──
+    if llm_judge and results:
+        # 检索证据可能漏掉长表格：按问题关键词回捞原文切片，确定性补充
+        for r in results:
+            _kw = _keyword_chunk_evidence(db, project_id, str(r.get("question") or ""))
+            if _kw:
+                r["_evidence"] = (_kw + "\n---\n" + str(r.get("_evidence") or ""))[:CQ_JUDGE_EVIDENCE_CHARS]
+        _llm = _build_cq_llm(db, project_id)
+        _verdicts = _judge_cq_answers(
+            _llm, [c for c in cqs if int(c.id) in {int(r["cq_id"]) for r in results}],
+            {int(r["cq_id"]): str(r.get("_evidence") or "") for r in results})
+        _by_id = {int(c.id): c for c in cqs}
+        for r in results:
+            v = _verdicts.get(int(r["cq_id"]))
+            if not v:
+                r["judged"] = False
+                continue
+            r["answerable"] = bool(v.get("answerable"))
+            cov = v.get("coverage")
+            if isinstance(cov, (int, float)):
+                r["coverage"] = round(max(0.0, min(1.0, float(cov))), 3)
+            r["answer"] = str(v.get("answer") or "")[:1200]
+            r["missing"] = str(v.get("missing") or "")[:400]
+            r["criteria"] = str(getattr(_by_id.get(int(r["cq_id"])), "answer_criteria", "") or "")[:600]
+            r["judged"] = True
+            r["mode"] = f"{r.get('mode') or 'retrieval'}+llm"
+    for r in results:
+        r.pop("_evidence", None)
     answerable = sum(1 for r in results if r["answerable"])
     rate = round(sum(r["coverage"] for r in results) / len(results), 3) if results else 0.0
     row = CqEvaluation(
@@ -381,7 +557,12 @@ _CQ_GEN_SYSTEM_PROMPT = (
     "2. 覆盖面：对象查询（某类有哪些 X）、关系追溯（X 关联到哪些 Y）、"
     "属性查询（某 X 的某属性）、规则判断（满足什么条件会怎样）四类都要有；\n"
     "3. 问题具体可判（能想清楚答案长什么样），不要空泛（如「这个领域有什么」）；\n"
-    f"4. 最多 {MAX_GENERATED_CQS} 条，按业务重要性排序；每条给 answer_criteria（一句话判定标准）。\n"
+    "4. 系统名/实体名必须来自素材正文实际出现的内容，禁止从文件名、项目名或知识域推断；"
+    "每个问题都必须能仅凭这份素材回答，素材中没有的信息不要写成问题或判定标准；"
+    "若素材只说明在哪里查看某信息（如【拒绝原因】按钮），不要问信息内容本身，"
+    "改为问查询路径/入口；\n"
+    f"5. 最多 {MAX_GENERATED_CQS} 条，按业务重要性排序；每条给 answer_criteria（一句话判定标准，"
+    "只写素材能支撑的核心要点，不要追加「如…」这类素材里没有的示例要求）。\n"
     "只输出一个 JSON 对象：{\"questions\": [{\"question\": \"...\", \"answer_criteria\": \"...\"}]}。"
 )
 

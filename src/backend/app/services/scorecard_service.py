@@ -65,7 +65,10 @@ def _dangling_domain_range(schema: dict) -> list[str]:
 def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
     """聚合记分卡指标（实时计算，不落库）。"""
     from app.adapters.schema_checks import run_schema_checks
-    from app.infrastructure.database import Entity, Relation, ReviewItem
+    from app.infrastructure.database import (
+        CompetencyQuestion, CqElementLink, DataRule, Entity, PipelineIssue,
+        Relation, ReviewItem,
+    )
     from app.services.evidence_closure import tbox_evidence_closure
 
     gd = gd if isinstance(gd, dict) else {}
@@ -75,9 +78,17 @@ def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
     ops = [o for o in (schema.get("object_properties") or [])
            if isinstance(o, dict) and o.get("label")]
     class_labels = {str(c["label"]) for c in classes}
+    # 治理归档类不参与覆盖率/孤立类分母（它们已被判为过度抽取，保留定义供审计）
+    archived_labels = {str(c.get("label")) for c in (schema.get("archived_classes") or [])
+                       if isinstance(c, dict) and c.get("label")}
+    active_labels = class_labels - archived_labels
+    class_labels = active_labels
 
-    # ── 内在质量 ──
-    checks = run_schema_checks(schema).summary()
+    # ── 内在质量（结构检查只看活跃类：归档/已收敛类不参与打分）──
+    active_schema = dict(schema)
+    active_schema["classes"] = [c for c in classes
+                                if str(c.get("label")) not in archived_labels]
+    checks = run_schema_checks(active_schema).summary()
     cycle_count = sum(1 for i in checks.get("issues", [])
                       if i.get("rule") == "class_hierarchy_cycle")
     dangling_parent = sum(1 for i in checks.get("issues", [])
@@ -131,7 +142,25 @@ def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
             if o_cls:
                 rel_touched.add(str(o_cls))
 
-    covered = [c for c in class_labels if (inst_counts.get(c) or 0) > 0]
+    # 实例覆盖率按继承折算（2026-11-30）：子类有实例 → 父类也算被覆盖；
+    # 向下不收窄（父类实例不等于子类实例）。
+    parent_map: dict[str, list[str]] = {}
+    for c in classes:
+        label = str(c.get("label") or "")
+        ps = c.get("parent_classes") or ([c.get("parent")] if c.get("parent") else [])
+        parent_map[label] = [str(p) for p in ps if p]
+    covered_set = {c for c, n in inst_counts.items() if (n or 0) > 0}
+    changed = True
+    while changed:
+        changed = False
+        for child, ps in parent_map.items():
+            if child not in covered_set:
+                continue
+            for p in ps:
+                if p in class_labels and p not in covered_set:
+                    covered_set.add(p)
+                    changed = True
+    covered = [c for c in class_labels if c in covered_set]
     instance_coverage = round(len(covered) / len(class_labels), 3) \
         if class_labels else 1.0
     orphan = sorted(
@@ -165,6 +194,105 @@ def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
                              ReviewItem.status.in_(("pending", "claimed")))
                      .scalar() or 0)
 
+    # ── R27：抽取期 issues / 列规则 / 目标覆盖（qOntology 对齐口径）──
+    issue_rows = (db.query(PipelineIssue.severity, PipelineIssue.code,
+                           func.count(PipelineIssue.id))
+                  .filter(PipelineIssue.project_id == project_id)
+                  .group_by(PipelineIssue.severity, PipelineIssue.code).all())
+    issues_by_sev: dict[str, int] = {}
+    issues_by_code: dict[str, int] = {}
+    code_severity: dict[str, str] = {}
+    _sev_rank = {"info": 0, "warning": 1, "error": 2}
+    for sev, code, cnt in issue_rows:
+        sev_s = str(sev)
+        code_s = str(code)
+        issues_by_sev[sev_s] = issues_by_sev.get(sev_s, 0) + int(cnt)
+        issues_by_code[code_s] = issues_by_code.get(code_s, 0) + int(cnt)
+        if _sev_rank.get(sev_s, 0) > _sev_rank.get(code_severity.get(code_s, ""), -1):
+            code_severity[code_s] = sev_s
+    issues_total = sum(issues_by_sev.values())
+    evidence_gap = (issues_by_code.get("missing_evidence", 0)
+                    + issues_by_code.get("evidence_unlocatable", 0))
+    rule_rows = (db.query(DataRule.status, func.count(DataRule.id))
+                 .filter(DataRule.project_id == project_id)
+                 .group_by(DataRule.status).all())
+    data_rules_total = sum(int(c) for _s, c in rule_rows)
+    data_rule_violations = int(
+        db.query(func.coalesce(func.sum(DataRule.violation_count), 0))
+        .filter(DataRule.project_id == project_id,
+                DataRule.status != "disabled").scalar() or 0)
+    cq_total = int(db.query(func.count(CompetencyQuestion.id))
+                   .filter(CompetencyQuestion.project_id == project_id,
+                           CompetencyQuestion.enabled.is_(True)).scalar() or 0)
+    cq_covered = int(db.query(func.count(func.distinct(CqElementLink.cq_id)))
+                     .filter(CqElementLink.project_id == project_id).scalar() or 0)
+
+    # 数据落地覆盖率（2026-11-30）：分母 = 表格主体类 ∪ 有实例的类（active 内），
+    # 分子 = 有实例的类。用于回答"可被数据实例化的类是否都落地了"；
+    # 严格全类覆盖率（instance_coverage）仍保留，避免概念类/纯关系端点拖低可执行指标。
+    table_subjects = {str(m.get("subject_class")) for m in
+                      (schema.get("structure_maps") or [])
+                      if isinstance(m, dict) and m.get("subject_class")}
+    # 用继承折算后的覆盖集合（子类有实例→父类算覆盖），避免"父类零直接实例"误伤
+    inst_classes = covered_set & class_labels
+    data_denom = (table_subjects & class_labels) | inst_classes
+    data_coverage = round(len(inst_classes) / len(data_denom), 3) if data_denom else 1.0
+
+    # ── qOntology 风格「质量验证」（2026-11-30）──
+    # 结构检查 12 项：按命中的不同规则类别扣分；目标检查：CQ 覆盖率；
+    # 约束检查 4 项：公理/数据冲突、列规则违例、证据闭合、实例覆盖。
+    struct_rules = {str(i.get("rule")) for i in (checks.get("issues") or [])
+                    if i.get("rule")}
+    struct_total = 12
+    struct_failed = min(struct_total, len(struct_rules))
+    structure_score = round((struct_total - struct_failed) / struct_total * 100)
+    target_total = 1
+    target_failed = 0 if (not cq_total or cq_covered >= cq_total) else 1
+    target_score = round(cq_covered / cq_total * 100) if cq_total else 100
+    constraint_items = [
+        ("公理/数据冲突", int(open_conflicts) == 0),
+        ("列级规则违例", data_rule_violations == 0),
+        ("证据闭合率≥90%", evidence_rate >= 0.9),
+        ("数据落地覆盖≥90%", data_coverage >= 0.9),
+    ]
+    constraint_total = len(constraint_items)
+    constraint_failed = sum(1 for _n, ok in constraint_items if not ok)
+    constraint_score = round((constraint_total - constraint_failed)
+                             / constraint_total * 100)
+    items_total = struct_total + constraint_total  # 16：与 qOntology 口径一致
+    items_passed = (struct_total - struct_failed) + (constraint_total - constraint_failed)
+    pass_rate = round(items_passed / items_total, 3) if items_total else 1.0
+    overall_score = round(0.35 * structure_score + 0.35 * target_score
+                          + 0.30 * constraint_score)
+    rating = ("优秀" if overall_score >= 90 else "良好" if overall_score >= 75
+              else "一般" if overall_score >= 60 else "较差")
+    severe_codes = {c for c, s in code_severity.items() if s == "error"}
+    moderate_codes = {c for c, s in code_severity.items() if s == "warning"}
+    minor_codes = {c for c, s in code_severity.items() if s == "info"}
+    if int(open_conflicts) > 0:
+        severe_codes.add("模型冲突")
+    validation = {
+        "overall_score": overall_score,
+        "rating": rating,
+        "items_total": items_total,
+        "items_passed": items_passed,
+        "pass_rate": pass_rate,
+        "target_coverage_rate": round(cq_covered / cq_total, 3) if cq_total else 1.0,
+        "issues_severe": len(severe_codes),
+        "issues_moderate": len(moderate_codes),
+        "issues_minor": len(minor_codes),
+        "panels": [
+            {"key": "structure", "label": "本体结构检查", "score": structure_score,
+             "checked": struct_total, "problems": struct_failed,
+             "failed_rules": sorted(struct_rules)[:12]},
+            {"key": "target", "label": "建模目标检查", "score": target_score,
+             "checked": target_total, "problems": target_failed},
+            {"key": "constraint", "label": "约束数据检查", "score": constraint_score,
+             "checked": constraint_total, "problems": constraint_failed,
+             "items": [{"name": n, "passed": ok} for n, ok in constraint_items]},
+        ],
+    }
+
     return {
         "consistency_violations": int(open_conflicts),
         "cycles": cycle_count,
@@ -176,6 +304,8 @@ def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
         "evidence_dangling": closure.get("dangling") or [],
         "evidence_missing_count": len(closure.get("missing") or []),
         "instance_coverage": instance_coverage,
+        "data_coverage": data_coverage,
+        "table_subject_count": len(table_subjects & class_labels),
         "orphan_classes": orphan[:20],
         "orphan_count": len(orphan),
         "schema_checks": {"passed": checks.get("passed"),
@@ -184,7 +314,22 @@ def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
         "review_trend": trend,
         "pending_reviews": int(pending_count),
         "class_count": len(class_labels),
+        "archived_count": len(archived_labels),
         "instance_count": sum(inst_counts.values()),
+        "validation": validation,
+        # R27 新增
+        "issues_total": issues_total,
+        "issues_by_severity": issues_by_sev,
+        "issues_by_code": issues_by_code,
+        "evidence_gap": evidence_gap,
+        "unmapped_columns": (issues_by_code.get("unmapped_column", 0)
+                             + issues_by_code.get("unmapped_signature", 0)),
+        "orphan_relations": issues_by_code.get("orphan_relation", 0),
+        "data_rules_total": data_rules_total,
+        "data_rule_violations": data_rule_violations,
+        "cq_total": cq_total,
+        "cq_covered": cq_covered,
+        "cq_coverage_rate": round(cq_covered / cq_total, 3) if cq_total else 0.0,
     }
 
 

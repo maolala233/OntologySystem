@@ -28,6 +28,7 @@ import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 import { Segmented } from 'antd';
 import { useAuthStore } from '../shared/auth/authStore';
+import { skeletonsApi, type SkeletonTemplate } from '../api/skeletons';
 import { PROJECT_STATUS, STALE_PUBLISHED_TAG, projectStatusOf as statusOf, statusChip } from '../shared/projectStatus';
 import { fmtSchedule, fmtScheduleFull } from '../shared/schedule';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
@@ -246,6 +247,22 @@ const MyProjectsPage: React.FC = () => {
     const [uploadList, setUploadList] = useState<UploadFile[]>([]);
     const [creating, setCreating] = useState(false);
     const [updating, setUpdating] = useState(false);
+    // R29：新建项目可选骨架资产（非专家模式）
+    const [skeletonOptions, setSkeletonOptions] = useState<SkeletonTemplate[]>([]);
+    const [skeletonsLoading, setSkeletonsLoading] = useState(false);
+
+    const openCreateModal = async () => {
+        setIsModalOpen(true);
+        setSkeletonsLoading(true);
+        try {
+            const r = await skeletonsApi.list();
+            setSkeletonOptions(r.items || []);
+        } catch {
+            setSkeletonOptions([]);
+        } finally {
+            setSkeletonsLoading(false);
+        }
+    };
 
     // 关闭创建弹窗：清空全部输入（名称/描述/构建方式/已选文件），下次打开从空白开始
     const closeCreateModal = () => {
@@ -263,6 +280,7 @@ const MyProjectsPage: React.FC = () => {
             const newProject = await projectsApi.createProject({
                 name: values.name,
                 description: values.description,
+                ...(values.skeleton_id ? { skeleton_id: values.skeleton_id } : {}),
             });
             const pid = newProject.id;
             let docNote = '';
@@ -286,9 +304,11 @@ const MyProjectsPage: React.FC = () => {
                     ? `项目已创建${docNote}，构建已定时`
                     : `项目已创建${docNote}，后台构建已启动`);
             } else {
-                buildNote = values.build_mode === 'scheduled'
-                    ? '；无文档，定时构建已跳过'
-                    : '；上传文档后点「一键构建」即可开始';
+                buildNote = values.skeleton_id
+                    ? `；骨架「${skeletonOptions.find((x) => x.id === values.skeleton_id)?.name || ''}」已就绪，上传文档后点「一键构建」即可`
+                    : (values.build_mode === 'scheduled'
+                        ? '；无文档，定时构建已跳过'
+                        : '；上传文档后点「一键构建」即可开始');
                 message.success(`项目已创建${buildNote}`);
             }
             closeCreateModal();
@@ -923,10 +943,13 @@ const MyProjectsPage: React.FC = () => {
                                 ]}
                             />
                         )}
+                        <Button icon={<ApartmentOutlined />} onClick={() => navigate('/skeletons')}>
+                            骨架管理
+                        </Button>
                         <Button
                             type={!countsReady || counts.total > 0 ? 'primary' : 'default'}
                             icon={<PlusOutlined />}
-                            onClick={() => setIsModalOpen(true)}
+                            onClick={() => void openCreateModal()}
                             className="mp-new-btn"
                         >
                             新建项目
@@ -959,7 +982,7 @@ const MyProjectsPage: React.FC = () => {
                             <Button
                                 type="primary"
                                 icon={<PlusOutlined />}
-                                onClick={() => setIsModalOpen(true)}
+                                onClick={() => void openCreateModal()}
                             >
                                 创建项目
                             </Button>
@@ -1166,6 +1189,32 @@ const MyProjectsPage: React.FC = () => {
                         <Input.TextArea
                             rows={3}
                             placeholder="简要描述这个项目的用途..."
+                        />
+                    </Form.Item>
+
+                    {/* R29：骨架资产（非专家模式）——选中后构建跳过骨架提炼 */}
+                    <Form.Item
+                        name="skeleton_id"
+                        label="使用骨架（可选）"
+                        extra={(
+                            <span>
+                                选中后构建会跳过骨架提炼，实例严格按该骨架生成；不选则由 AI 从文档自动抽取。
+                                <a className="ml-1" onClick={(e) => { e.preventDefault(); navigate('/skeletons'); }}>
+                                    管理骨架
+                                </a>
+                            </span>
+                        )}
+                    >
+                        <Select
+                            allowClear
+                            showSearch
+                            optionFilterProp="label"
+                            loading={skeletonsLoading}
+                            placeholder="不选：AI 从文档自动抽取"
+                            options={skeletonOptions.map((s) => ({
+                                value: s.id,
+                                label: `${s.name}（${s.class_count} 类 / ${s.relation_count} 关系）`,
+                            }))}
                         />
                     </Form.Item>
 

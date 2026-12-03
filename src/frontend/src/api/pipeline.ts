@@ -26,6 +26,10 @@ export interface PipelineSubStep {
     label: string;
     state: 'pending' | 'running' | 'done' | 'skipped' | 'failed' | 'cancelled';
     percent: number;
+    /** 该小步完成后的结果摘要（如 "12 个对象 / 8 种关系"） */
+    result?: string;
+    /** 是否有可点开的中间产物明细（读资料/保存数据这类没有） */
+    detail_available?: boolean;
 }
 
 export interface PipelineReviews {
@@ -182,6 +186,94 @@ export interface BuildSummary {
     is_published: boolean;
     /** 已发布版本号（2026-11-19）：build/summary 直接下发，省掉一次 /versions；未发布为 null */
     published_version_no?: number | null;
+    // ── R27（qOntology 对齐）：抽取期 issues / 模板 / 列规则 / 目标覆盖 ──
+    issues_summary?: {
+        total?: number;
+        by_severity?: Record<string, number>;
+        by_code?: Record<string, number>;
+    };
+    mapping_template_hits?: number;
+    structure_map_calls?: number;
+    mapping_templates?: { created?: number; activated?: number; skipped?: number };
+    data_rules?: number;
+    cq_coverage?: {
+        total_cq?: number;
+        covered_cq?: number;
+        coverage_rate?: number;
+        class_linked?: number;
+        class_total?: number;
+        uncovered_cq?: number;
+    };
+    /** R28：骨架锁定 + 最近一次增量演化 */
+    schema_locked?: boolean;
+    evolution?: {
+        at?: string;
+        changed_doc_ids?: number[];
+        deleted_doc_ids?: number[];
+        added?: { classes?: string[]; relations?: string[]; properties?: string[] };
+        kept?: { classes?: number; relations?: number };
+        conflicts?: Array<Record<string, any>>;
+        removal_candidates?: Array<Record<string, any>>;
+    } | null;
+    /** R29：当前项目应用的骨架资产快照（null = AI 自动抽取） */
+    skeleton?: {
+        id: number;
+        name: string;
+        applied_at: number;
+        class_count: number;
+        relation_count: number;
+        property_count: number;
+        usage_count: number;
+        stale: boolean;
+        exists: boolean;
+        asset_updated_at?: string | null;
+    } | null;
+}
+
+/** R30：AI 处理记录（构建后可见，非专家模式） */
+export interface AiActionItem {
+    id: number;
+    kind: 'merge' | 'schema' | 'rule' | 'conflict' | string;
+    lane: 'high' | 'normal';
+    title: string;
+    detail: string;
+    impact: string;
+    /** 归属的业务小步（用于点小步看明细） */
+    step_key?: string | null;
+    status: string;
+    at: string | null;
+    auto_rule?: string | null;
+    /** 聚合卡片包含的底层条目数（如一次删除 10 个失效元素） */
+    count?: number;
+}
+
+export interface AiActionsPayload {
+    summary: {
+        total: number;
+        high_impact: number;
+        by_kind: Record<string, number>;
+        labels?: Record<string, string>;
+        closed_alerts: number;
+    };
+    items: AiActionItem[];
+}
+
+export interface StepDetailItem {
+    title: string;
+    detail?: string;
+    /** 结论徽标：新增 / 调整 / 保留 / 已处理 … */
+    badge?: string;
+    /** 分组标题（属性 / 列 / 提到该实例的资料 …） */
+    section?: string;
+    /** 结构化明细（对象属性、数据表列、跨资料提及） */
+    table?: { columns: string[]; rows: string[][] };
+}
+
+export interface StepDetails {
+    title: string;
+    total: number;
+    items: StepDetailItem[];
+    truncated?: boolean;
 }
 
 export const pipelineApi = {
@@ -196,6 +288,42 @@ export const pipelineApi = {
         return response.data;
     },
 
+    /** R30 停止后续跑（2026-12-02 用户反馈）：run 撞到「停止中(cancelling)」时，
+     * 旧任务仍持锁，直接返回 already_running，前端会误以为已经重新构建。
+     * 这里等旧任务落终态后再自动发起一次；onWait 用于 UI 提示。
+     * 旧任务正常 running（非停止中）时不打扰，原样返回 already_running。 */
+    runWhenIdle: async (projectId: number, options?: Record<string, any>,
+                        onWait?: () => void): Promise<{
+        mode: string; task_id: string | null; already_running?: boolean;
+        already_scheduled?: boolean; scheduled_at?: string; error?: string;
+        queued_after_stop?: boolean;
+    }> => {
+        const first = await pipelineApi.run(projectId, options);
+        if (!first?.already_running) return first;
+        const tid = first.task_id || undefined;
+        let st: PipelineStatus | null = null;
+        try {
+            st = await pipelineApi.status(projectId, tid, { lean: true });
+        } catch {
+            return first;
+        }
+        if (st?.status !== 'cancelling') return first;
+        onWait?.();
+        for (let i = 0; i < 45; i += 1) { // 最多等 90s（后端取消兜底 60s）
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            try {
+                st = await pipelineApi.status(projectId, tid, { lean: true });
+            } catch {
+                continue;
+            }
+            if (['cancelled', 'stopped', 'failed', 'completed', 'idle'].includes(st?.status || '')) {
+                const rerun = await pipelineApi.run(projectId, options);
+                return { ...rerun, queued_after_stop: true };
+            }
+        }
+        return first;
+    },
+
     /** 管线进度聚合（stages 实时计数 + 审核统计）；taskId 缺省读项目当前管线。
      *  opts.lean：不返回 stats（详情页只用阶段/子进度，SSE 帧里才有它的需要） */
     status: (projectId: number, taskId?: string, opts?: { lean?: boolean }): Promise<PipelineStatus> =>
@@ -204,6 +332,19 @@ export const pipelineApi = {
                 ...(taskId ? { task_id: taskId } : {}),
                 ...(opts?.lean ? { lean: true } : {}),
             },
+        }),
+
+    /** R30：指定小步的明细（点“检查了 104 个对象”看具体清单） */
+    buildDetails: (projectId: number, stage: string, step: string,
+                   limit = 200): Promise<StepDetails> =>
+        sharedGet<StepDetails>(`/api/projects/${projectId}/build-details`, {
+            params: { stage, step, limit },
+        }),
+
+    /** R30：AI 处理记录（构建结束后展示"做了什么"） */
+    aiActions: (projectId: number, limit = 80): Promise<AiActionsPayload> =>
+        sharedGet<AiActionsPayload>(`/api/projects/${projectId}/ai-actions`, {
+            params: { limit },
         }),
 
     /** SSE 事件流 URL（一次性 ticket 鉴权，EventSource 不支持 header）。

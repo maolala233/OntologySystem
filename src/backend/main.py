@@ -7,6 +7,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
+    ai_actions,
+    alignment,
     auth,
     copilot,
     cqs,
@@ -31,6 +33,7 @@ from app.api import (
     resolution,
     reviews,
     roles,
+    skeletons,
     system,
     users,
     versions,
@@ -231,8 +234,12 @@ app.include_router(mcp_tokens.router)  # M5：MCP 令牌管理（admin，03 §16
 app.include_router(mcp_tokens.router_self)  # M5+：MCP 令牌自助管理（登录用户限本人令牌）
 app.include_router(env_configs.router)  # 环境配置（admin）：中间件连接参数 UI 可改
 app.include_router(cqs.router)  # O3-B12：Competency Question 资产 CRUD + 自动评测
+app.include_router(alignment.router)  # R27：抽取期 issues / 映射模板 / 列级数据规则（qOntology 对齐）
 app.include_router(evolution.router)  # O3-B16：QA 失败轨迹分析 → 进化建议
 app.include_router(ontology_imports.router)  # O3-B17：本体导入 + schema 对齐建议
+app.include_router(skeletons.skeleton_router)  # R29：骨架资产（非专家模式骨架管理）
+app.include_router(skeletons.project_skeleton_router)  # R29：项目应用/移除骨架
+app.include_router(ai_actions.router)  # R30：AI 处理记录（非专家模式可见）
 logger.info("[startup] FastAPI app 创建完成，全部路由已注册")
 
 

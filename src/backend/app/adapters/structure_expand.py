@@ -9,6 +9,7 @@
 # 零 LLM：展开本身确定性，同输入同产物；全部产物带逐字证据与切片溯源。
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from typing import Any, Optional
@@ -16,8 +17,10 @@ from typing import Any, Optional
 from app.adapters.resolution import normalize_label
 from app.services.pipeline_profiler import submit_with_context
 
-# 单项目结构映射上限（按切片频次取前 N 个签名）
-MAX_STRUCTURE_MAPS = 6
+# 单项目结构映射上限（按表头签名的行数优先取前 N 个）。
+# 2026-11-30：6 → 12（可用 STRUCTURE_MAP_MAX 覆盖）。大表格语料表种多，
+# 6 会让大量表落回 LLM/无人认领，直接压低实例覆盖率（379 实测 12.6%）。
+MAX_STRUCTURE_MAPS = max(1, int(os.getenv("STRUCTURE_MAP_MAX", "12")))
 # 条款型判定：切片内编号行数下限
 CLAUSE_MIN_LINES = 4
 # 单元格哨兵值（外部对照：'无'/'/'/'-' 等无信息占位）
@@ -119,6 +122,21 @@ def detect_patterns(prepared: list) -> dict[str, int]:
         if sig:
             counts[sig] = counts.get(sig, 0) + 1
     return counts
+
+
+def _signature_row_counts(prepared: list) -> dict[str, int]:
+    """每个表头签名覆盖的数据行总数（用于"大表优先"排程，避免被小表挤掉名额）。"""
+    rows_by_sig: dict[str, int] = {}
+    for _idx, text, _doc, hdr in prepared:
+        base = _norm_signature(hdr) or table_signature(text)
+        if not base:
+            continue
+        for header, rows in parse_md_tables(text):
+            sig = _norm_signature("|".join(header))
+            if sig == base:
+                rows_by_sig[sig] = rows_by_sig.get(sig, 0) + len(rows or [])
+                break
+    return rows_by_sig
 
 
 # ── 结构映射生成（schema 阶段，每签名一次 LLM 决策，缓存）──
@@ -227,11 +245,12 @@ def generate_structure_maps(prepared: list, classes: list[str],
         if progress_cb is not None:
             progress_cb(done, total)
 
-    have = {str(m.get("signature") or "") for m in (existing_maps or [])}
+    have = {_norm_signature(str(m.get("signature") or "")) for m in (existing_maps or [])}
     prepared = _normalize_chunks(prepared)
     counts = detect_patterns(prepared)
-    # 排序保证确定性（频次降序 → 签名序）
-    sigs = sorted(counts, key=lambda s: (-counts[s], s))
+    # 行数优先（大表先展开）→ 频次降序 → 签名序，保证确定性
+    row_counts = _signature_row_counts(prepared)
+    sigs = sorted(counts, key=lambda s: (-row_counts.get(s, 0), -counts[s], s))
     sigs = [s for s in sigs if s not in have][:MAX_STRUCTURE_MAPS]
     if not sigs:
         _notify(0, 0)
@@ -413,7 +432,8 @@ class EntityRegistry:
                 normalize_label(str(class_label or "").strip()))
 
     def get_or_create(self, label: str, class_label: str, props: Optional[dict] = None,
-                      evidence: str = "", chunk_index: int = 0) -> tuple[dict, bool]:
+                      evidence: str = "", chunk_index: int = 0,
+                      locator: Optional[dict] = None) -> tuple[dict, bool]:
         k = self.key(label, class_label)
         if not k[0] or not k[1]:
             raise ValueError("label/class_label 不能为空")
@@ -425,10 +445,13 @@ class EntityRegistry:
                     hit["props"][kk] = vv
             if evidence and not hit.get("evidence"):
                 hit["evidence"] = evidence
+            if locator and not hit.get("_locator"):
+                hit["_locator"] = locator
             return hit, False
         ent = {"label": str(label).strip(), "class_label": str(class_label).strip(),
                "props": dict(props or {}), "confidence": EXPANSION_CONFIDENCE,
-               "evidence": evidence, "chunk_index": chunk_index}
+               "evidence": evidence, "chunk_index": chunk_index,
+               "_locator": locator}
         self.by_key[k] = ent
         return ent, True
 
@@ -586,19 +609,28 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                         # 无条件置前（若已在候选中则移动到首位）——346 修复：
                         # 二级菜单已在候选（排场景按钮后），旧条件会跳过重排
                         subj_cols = [_const_ci] + [c for c in subj_cols if c != _const_ci]
-            for row in rows:
+            _prev_subj_in_table = ""
+            for row_i, row in enumerate(rows):
                 stats["rows"] += 1
                 # 行主体：合格主体列取首个非空值（键列优先、长文本列被护栏排除）；
-                # 续行切片全空 → 合并单元格续行，继承同文档同签名上一个非空主体
+                # 续行切片全空 → 合并单元格续行，继承同文档同签名上一个非空主体；
+                # 同表内主体列空白（合并单元格纵向合并）→ 继承上一行主体（386 交接表：
+                # 编号 2-8 行主体列为空，旧逻辑整表只展开第 1 行）
                 subj_label = ""
                 _subj_ci = -1
+                _inherited = False
                 for _sci in subj_cols:
                     if _sci < len(row) and _clean_cell(row[_sci]):
                         _subj_ci = _sci
                         subj_label = _clean_cell(row[_sci])
                         break
+                if not subj_label and _prev_subj_in_table:
+                    subj_label = _prev_subj_in_table
+                    _subj_ci = subj_cols[0] if subj_cols else -1
+                    _inherited = True
                 if not subj_label and cont_mode:
                     subj_label = registry._last_subj.get((doc, sig), "")
+                    _inherited = True
                 if not subj_label:
                     continue
                 # 伪个体防御：label 与类同名跳过（与闸门口径一致）——
@@ -610,11 +642,16 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                         and _subj_ci != subj_cols[0]:
                     continue
                 registry._last_subj[(doc, sig)] = subj_label
+                _prev_subj_in_table = subj_label
+                # R27：行级证据定位（表格行坐标，落 provenance.locator）
+                loc = {"kind": "table_row", "signature": sig[:400],
+                       "row_index": row_i,
+                       "row_text": " | ".join(c[:40] for c in row[:8])[:500]}
                 row_props: dict[str, str] = {}
                 subj, created = registry.get_or_create(
                     subj_label, subject_class, props=row_props,
                     evidence=f"{doc} 行：{' | '.join(c[:40] for c in row[:8])}",
-                    chunk_index=chunk_index)
+                    chunk_index=chunk_index, locator=loc)
                 stats["entities"] += 1 if created else 0
                 for ci, col in enumerate(col_names):
                     cm = col_map.get(col)
@@ -625,8 +662,13 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                         continue
                     if cm["kind"] == "attribute":
                         name = cm.get("attribute_name") or col
-                        if name not in subj["props"] or not subj["props"].get(name):
+                        old = subj["props"].get(name)
+                        if not old:
                             subj["props"][name] = raw
+                        elif _inherited and raw not in str(old):
+                            # 合并单元格续行：同类属性多行取值合并（如交接项 1~8）
+                            merged = f"{old}；{raw}"
+                            subj["props"][name] = merged[:1500]
                     elif cm["kind"] == "relation":
                         pred = cm.get("predicate") or ""
                         tclass = cm.get("target_class") or ""
@@ -635,7 +677,7 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                         for tok in _split_multi(raw):
                             tgt, tgt_created = registry.get_or_create(
                                 tok, tclass, evidence=f"{doc} {col}={tok[:60]}",
-                                chunk_index=chunk_index)
+                                chunk_index=chunk_index, locator=loc)
                             stats["entities"] += 1 if tgt_created else 0
                             # 多值单元格：引用目标若像编码/多值，登记表记为属性以便溯源
                             if normalize_label(tok) == normalize_label(tclass):
@@ -647,9 +689,12 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                                    "evidence": f"{doc} 行值：{col}={raw[:80]}",
                                    "chunk_index": chunk_index}
                             rel["_expansion"] = True
+                            rel["_locator"] = loc
                             if registry.setdefault_rel(rel):
                                 stats["relations"] += 1
-        return stats, {}
+        ignored = [str(c.get("column") or "") for c in (mapping.get("columns") or [])
+                   if str(c.get("kind") or "") == "ignore" and c.get("column")]
+        return stats, {"ignored_columns": ignored}
 
     # ── 条款型：逐条实例化（编号=自然键，正文=属性，引用列映射为 relation 的情形
     #    由映射给出；无映射时只做主体实例化，关系仍由 LLM 通道负责）──
@@ -679,9 +724,11 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
             if normalize_label(label) == normalize_label(subject_class):
                 continue
             props = {"条款号": no[:60], "条款正文": body[:1000]}
+            cl_loc = {"kind": "clause", "signature": "clause",
+                      "clause_no": no[:80], "row_text": body[:200]}
             ent, created = registry.get_or_create(
                 label, subject_class, props=props,
-                evidence=body[:200], chunk_index=chunk_index)
+                evidence=body[:200], chunk_index=chunk_index, locator=cl_loc)
             stats["entities"] += 1 if created else 0
             stats["clauses"] += 1
             # 条款正文里映射声明的引用（正则二遍：值样例 = 正文 token）
@@ -695,19 +742,23 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                     if len(tok) < 2 or len(tok) > 40:
                         continue
                     tgt, tgt_created = registry.get_or_create(
-                        tok, tclass, evidence=body[:160], chunk_index=chunk_index)
+                        tok, tclass, evidence=body[:160], chunk_index=chunk_index,
+                        locator=cl_loc)
                     stats["entities"] += 1 if tgt_created else 0
                     rel = {"subject_label": ent["label"], "predicate": pred,
                            "object_label": tgt["label"],
                            "confidence": EXPANSION_CONFIDENCE,
                            "evidence": f"{no}：{body[:80]}", "chunk_index": chunk_index}
                     rel["_expansion"] = True
+                    rel["_locator"] = cl_loc
                     if registry.setdefault_rel(rel):
                         stats["relations"] += 1
                     break  # 每条款每谓词只连首例（防正文长串刷边）
-        return stats, {}
+        ignored = [str(c.get("column") or "") for c in (clause_map.get("columns") or [])
+                   if str(c.get("kind") or "") == "ignore" and c.get("column")]
+        return stats, {"ignored_columns": ignored}
 
-    return stats, {}  # 叙事型：原样走 LLM
+    return stats, {"unmapped": bool(parse_md_tables(text))}  # 叙事型/无映射：原样走 LLM
 
 
 def _registry_relations_impl(registry: EntityRegistry) -> list[dict]:
@@ -733,15 +784,21 @@ def expand_all(prepared: list, maps: list[dict]) -> tuple[EntityRegistry, dict]:
         return True
 
     registry.setdefault_rel = _setdefault_rel  # type: ignore[attr-defined]
-    totals = {"entities": 0, "relations": 0, "rows": 0, "clauses": 0, "chunks": 0}
+    totals = {"entities": 0, "relations": 0, "rows": 0, "clauses": 0, "chunks": 0,
+              "ignored_columns": [], "unmapped_chunks": 0}
     if not maps:
         return registry, totals
     for idx, text, doc, hdr in _normalize_chunks(prepared):
-        st, _orph = expand_chunk(idx, text, doc, hdr, maps, registry)
+        st, orphan = expand_chunk(idx, text, doc, hdr, maps, registry)
         if st.get("rows") or st.get("clauses"):
             totals["chunks"] += 1
         for k in ("entities", "relations", "rows", "clauses"):
             totals[k] += st.get(k, 0)
+        for col in (orphan or {}).get("ignored_columns") or []:
+            if col not in totals["ignored_columns"]:
+                totals["ignored_columns"].append(col)
+        if (orphan or {}).get("unmapped"):
+            totals["unmapped_chunks"] += 1
     return registry, totals
 
 

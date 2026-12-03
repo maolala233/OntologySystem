@@ -238,7 +238,9 @@ def run_schema_extraction(self, project_id: int,
                           chunk_limit: int = 200,
                           guidance: Optional[str] = None,
                           model_config_id: Optional[int] = None,
-                          strict_config: Optional[list[dict]] = None) -> dict:
+                          strict_config: Optional[list[dict]] = None,
+                          merge_base: Optional[dict] = None,
+                          evolution_changed_docs: Optional[list[int]] = None) -> dict:
     """Schema 阶段抽取（TBox）。失败置 failed 并上抛（需人工诊断模型配置后重跑）。
 
     guidance：用户注入的抽取引导（规则表单组装的纯文本），进每次切片抽取的 prompt
@@ -286,6 +288,17 @@ def run_schema_extraction(self, project_id: int,
                               f"读取到 {len(chunks)} 个切片，分 {plan['batches_total']} 批开始抽取",
                               {"project_id": project_id, **plan},
                               queue="extract")
+
+            # R27：映射模板种子（表头签名 → 结构映射资产；命中零 LLM）
+            from app.adapters.extraction import _chunk_iter
+            from app.services import mapping_templates as mtpl_service
+
+            proj = db.query(Project).filter(Project.id == project_id).first()
+            if proj is None:
+                raise RuntimeError(f"项目不存在: {project_id}")
+            prepared_for_maps = _chunk_iter(chunks)
+            seed_maps, seed_template_ids = mtpl_service.load_seed_maps(
+                db, proj, prepared_for_maps)
 
             # 2) LLM 并行抽取（缺陷 #5/#2/#9 在 adapters/extraction 内；全量切片单次
             #    归并+跨切片缝合，保证 200+ 批次边界的类间关系不漏缝）
@@ -345,10 +358,15 @@ def run_schema_extraction(self, project_id: int,
                                     strict_config=strict_config,
                                     model_config_id=model_config_id,
                                     stitch_progress_cb=_stitch_progress,
-                                    phase_cb=_phase_progress)
+                                    phase_cb=_phase_progress,
+                                    structure_maps_seed=seed_maps)
 
             # 全部切片失败（如 LLM 连接中断）：不写画布，避免用空骨架覆盖已有图谱
-            if result.chunks_processed and len(result.warnings) >= result.chunks_processed \
+            # 判据只看「切片抽取失败」类警告：伪个体剔除、结构映射跳过等守卫提示
+            # 不是连接故障，若它们把 warnings 数量凑满会误报 all_chunks_failed
+            # （2026-12-01 项目 381 实测：1 切片仅含类名实例 → 被当连接异常整段失败）
+            _fail_cnt = sum(1 for _w in result.warnings if "抽取失败" in str(_w))
+            if result.chunks_processed and _fail_cnt >= result.chunks_processed \
                     and not result.classes:
                 finish_task_progress(
                     task_id, "failed",
@@ -359,18 +377,143 @@ def run_schema_extraction(self, project_id: int,
                 return {"status": "failed", "reason": "all_chunks_failed",
                         "warnings": result.warnings[:10]}
 
+            # R27：映射模板沉淀 + 列级数据规则 + issues 汇总（全部确定性，零 LLM）
+            inferred_rules: list[dict] = []
+            template_stats: dict = {}
+            issue_stats: dict = {"issues": 0, "reviews": 0}
+            issues_summary: dict = {}
+            try:
+                from app.adapters import candidate_guards
+                from app.services import column_rules as column_rules_service
+                from app.services import issue_sink
+
+                table_headers = [h for (_i, _t, _d, h) in prepared_for_maps if h]
+                result.issues.extend(
+                    candidate_guards.check_unmapped_columns(
+                        result.structure_maps, table_headers))
+                inferred_rules = column_rules_service.infer_rules(
+                    result.structure_maps, prepared_for_maps)
+                result.issues.extend(
+                    column_rules_service.rule_violation_issues(inferred_rules))
+                if inferred_rules:
+                    column_rules_service.save_rules(db, project_id, inferred_rules)
+                template_stats = mtpl_service.save_maps(
+                    db, proj, result.structure_maps, prepared_for_maps)
+                if seed_template_ids:
+                    mtpl_service.bump_hits(db, seed_template_ids)
+                issue_sink.clear_issues(db, project_id, ["schema"])
+                issue_stats = issue_sink.persist_issues(
+                    db, project_id, task_id, "schema", result.issues)
+                issues_summary = issue_sink.summarize(result.issues)
+            except Exception as _r27_err:  # noqa: BLE001 —— 增强链路失败不阻断抽取
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    f"[extract] R27 守卫/模板/规则失败（不阻塞）: {_r27_err}")
+
+            # R27：为对象属性补 (document_id, chunk_no) 证据锚点（证据闭合率与发布门禁用）
+            for _op in result.object_properties:
+                _ci = _op.get("_source_chunk_index")
+                if isinstance(_ci, int) and 0 <= _ci < len(rows):
+                    _chunk_row = rows[_ci][0]
+                    _op["source_document_id"] = getattr(_chunk_row, "document_id", None)
+                    _op["source_chunk_no"] = getattr(_chunk_row, "chunk_index", None)
+            # R28：类也补同样的文档锚点——删档后「仅由该文档支撑的元素」才能被识别为
+            # 待移除候选（此前只有关系带 source_document_id，类永远进不了审核）
+            for _cls in result.classes:
+                if _cls.get("source_document_id") is not None:
+                    continue
+                _ci = _cls.get("_source_chunk_index")
+                if isinstance(_ci, int) and 0 <= _ci < len(rows):
+                    _chunk_row = rows[_ci][0]
+                    _cls["source_document_id"] = getattr(_chunk_row, "document_id", None)
+                    _cls["source_chunk_no"] = getattr(_chunk_row, "chunk_index", None)
+
+            # R28：增量骨架演化——只对变更文档抽取，再与旧骨架稳定合并
+            evolution: dict | None = None
+            active_doc_ids = {int(x) for (x,) in db.query(UploadedDocument.id).filter(
+                UploadedDocument.project_id == project_id,
+                UploadedDocument.deleted_at.is_(None)).all()}
+            if merge_base:
+                from app.services.schema_evolution import (
+                    merge_schema as _merge_schema,
+                    persist_evolution_reviews as _persist_evo,
+                )
+
+                # 合并前基线版本（覆盖前快照，可回滚）
+                try:
+                    _auto_version(db, project_id, "schema", "增量演化前")
+                except Exception:  # noqa: BLE001
+                    pass
+                incoming = {
+                    "classes": result.classes,
+                    "object_properties": result.object_properties,
+                    "datatype_properties": result.datatype_properties,
+                    "business_rules": result.business_rules,
+                    "structure_maps": result.structure_maps,
+                }
+                merged, evolution = _merge_schema(
+                    merge_base, incoming,
+                    changed_doc_ids=evolution_changed_docs,
+                    active_doc_ids=active_doc_ids)
+                result.classes = merged.get("classes") or []
+                result.object_properties = merged.get("object_properties") or []
+                result.datatype_properties = merged.get("datatype_properties") or []
+                result.business_rules = merged.get("business_rules") or []
+                result.structure_maps = merged.get("structure_maps") or []
+                try:
+                    _persist_evo(db, project_id, evolution)
+                except Exception:  # noqa: BLE001 —— 审核物化失败不阻断
+                    pass
+
             # 3) 产物写 graph_data（画布兼容节点/边 + "schema" 权威 TBox 键）
             set_task_progress(task_id, "writing", 92, "写入画布与行表",
                               {"project_id": project_id}, queue="extract")
             nodes, id_by_class = _build_nodes(result.classes, chunks, [r[0] for r in rows])
+            # R28：把节点上的文档锚点回填到 schema.classes（节点带定位、schema 键此前不带；
+            # 增量合并/删档检测都以 schema 元素为准，缺锚点则类永远无法进入待移除）
+            _node_anchor = {str((n.get("data") or {}).get("label")): (n.get("data") or {})
+                            for n in nodes}
+            for _cls in result.classes:
+                if _cls.get("source_document_id") is not None:
+                    continue
+                _nd = _node_anchor.get(str(_cls.get("label") or ""))
+                if _nd and _nd.get("source_document_id") is not None:
+                    _cls["source_document_id"] = _nd.get("source_document_id")
+                    if _nd.get("source_chunk_no") is not None:
+                        _cls["source_chunk_no"] = _nd.get("source_chunk_no")
             edges = _build_edges(result.object_properties, id_by_class, result.classes)
-            proj = db.query(Project).filter(Project.id == project_id).first()
-            if proj is None:
-                raise RuntimeError(f"项目不存在: {project_id}")
-            gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+            gd = dict(proj.graph_data) if isinstance(proj.graph_data, dict) else {}
+            if merge_base:
+                # 增量模式：保留旧类节点（锚点/位置）与全部 ABox 实例节点/边
+                def _is_cls_node(node: dict) -> bool:
+                    return str((node.get("data") or {}).get("type")) in ("owl:Class", "Class")
+
+                old_nodes = list(gd.get("nodes") or [])
+                old_edges = list(gd.get("edges") or [])
+                old_class_by_label = {
+                    str((n.get("data") or {}).get("label")): n
+                    for n in old_nodes if _is_cls_node(n)}
+                merged_nodes = []
+                for node in nodes:
+                    label = str((node.get("data") or {}).get("label"))
+                    merged_nodes.append(old_class_by_label.get(label) or node)
+                class_node_ids = {str(n.get("id")) for n in merged_nodes}
+                inst_nodes = [n for n in old_nodes if not _is_cls_node(n)]
+                inst_edges = [e for e in old_edges
+                              if str(e.get("source")) not in class_node_ids
+                              and str(e.get("target")) not in class_node_ids]
+                nodes = merged_nodes + inst_nodes
+                edges = edges + inst_edges
             gd["nodes"] = nodes
             gd["edges"] = edges
+            schema_meta = {}
+            if isinstance(merge_base, dict):
+                for key in ("locked", "imported", "imported_at", "lock_source"):
+                    if key in merge_base:
+                        schema_meta[key] = merge_base[key]
             gd["schema"] = {
+                **schema_meta,
                 "classes": result.classes,
                 "object_properties": result.object_properties,
                 "datatype_properties": result.datatype_properties,
@@ -378,6 +521,15 @@ def run_schema_extraction(self, project_id: int,
                 "business_rules": result.business_rules,
                 # 结构映射（表格/条款 → 行主体 + 列→关系/属性；实例阶段确定性展开用）
                 "structure_maps": result.structure_maps,
+                # R27：确定性守卫汇总 + 映射模板/数据规则计数（详细内容在 pipeline_issues/data_rules 表）
+                "issues_summary": issues_summary,
+                "mapping_templates": template_stats,
+                "mapping_template_hits": len(seed_template_ids),
+                "structure_map_calls": result.structure_map_calls,
+                "data_rules": len(inferred_rules),
+                # R28：增量演化报告 + 贡献文档集合（删除检测依据）
+                "evolution": evolution,
+                "source_document_ids": sorted(active_doc_ids),
                 "task_id": task_id,
                 "extracted_at": int(time.time()),
             }
@@ -403,7 +555,14 @@ def run_schema_extraction(self, project_id: int,
                      "business_rules": len(result.business_rules),
                      "structure_maps": len(result.structure_maps),
                      "structure_map_calls": result.structure_map_calls,
+                     "mapping_template_hits": len(seed_template_ids),
+                     "mapping_templates": template_stats,
+                     "data_rules": len(inferred_rules),
+                     "issues": issue_stats,
+                     "issues_summary": issues_summary,
                      "strict_filtered": result.strict_filtered,
+                     "evolution": evolution,
+                     "source_document_ids": sorted(active_doc_ids),
                      "version_no": version_no,
                      "schema_checks": checks.summary(),
                      "warnings": result.warnings[:10]}
@@ -722,6 +881,7 @@ def run_instance_extraction(self, project_id: int,
                         canon[(_nl(e.label), _nl(e.class_label))] = e.label
                     llm_keys = set(canon)
                     added_e = added_r = 0
+                    added_labels: list[str] = []
                     for ent in registry_entities(registry):
                         k = (_nl(ent["label"]), _nl(ent["class_label"]))
                         if k in llm_keys:
@@ -733,10 +893,13 @@ def run_instance_extraction(self, project_id: int,
                             label=ent["label"], class_label=ent["class_label"],
                             props=ent["props"], confidence=ent["confidence"],
                             evidence=ent["evidence"],
-                            chunk_index=int(ent.get("chunk_index") or 0)))
+                            chunk_index=int(ent.get("chunk_index") or 0),
+                            locator=ent.get("_locator")))
                         canon[k] = ent["label"]
                         llm_keys.add(k)
                         added_e += 1
+                        if len(added_labels) < 300:
+                            added_labels.append(str(ent["label"]))
                     rel_seen = {(_nl(r.subject_label), _nl(r.predicate),
                                  _nl(r.object_label)) for r in result.relations}
                     for rel in registry_relations(registry):
@@ -751,10 +914,12 @@ def run_instance_extraction(self, project_id: int,
                             subject_label=s_lbl, predicate=rel["predicate"],
                             object_label=o_lbl, confidence=rel["confidence"],
                             evidence=rel["evidence"],
-                            chunk_index=int(rel.get("chunk_index") or 0)))
+                            chunk_index=int(rel.get("chunk_index") or 0),
+                            locator=rel.get("_locator")))
                         added_r += 1
                     expansion_stats = {**exp_stats, "entities_added": added_e,
                                        "relations_added": added_r,
+                                       "entity_labels": added_labels,
                                        "maps": len(_maps)}
                 except Exception as e:  # noqa: BLE001 —— 展开失败不影响 LLM 通道
                     expansion_stats = {"error": str(e)[:200]}
@@ -803,7 +968,9 @@ def run_instance_extraction(self, project_id: int,
                 repair_stats = {"error": str(_rep_err)[:200]}
 
             # 全部切片失败（如 LLM 连接中断）：不写画布，避免用空实例覆盖已有图谱
-            if result.chunks_processed and len(result.warnings) >= result.chunks_processed \
+            # 判据同 schema：只数「抽取失败」警告，守卫提示（伪个体剔除等）不算连接故障
+            _inst_fail = sum(1 for _w in result.warnings if "抽取失败" in str(_w))
+            if result.chunks_processed and _inst_fail >= result.chunks_processed \
                     and not result.entities:
                 finish_task_progress(
                     task_id, "failed",
@@ -813,6 +980,26 @@ def run_instance_extraction(self, project_id: int,
                            "chunks_processed": result.chunks_processed})
                 return {"status": "failed", "reason": "all_chunks_failed",
                         "warnings": result.warnings[:10]}
+
+            # R27：实例期 issues（证据缺口/孤儿关系/属性不一致/列规则违例）落库
+            from app.adapters.candidate_guards import check_orphan_relations as _check_orphan
+            from app.services import issue_sink as _issue_sink
+
+            # 展开/修复合并后的最终关系再查一次端点完整性（issue_sink 内部去重）
+            result.issues.extend(_check_orphan(result.relations,
+                                               [e.label for e in result.entities]))
+            _issue_sink.clear_issues(db, project_id, ["instances"])
+            inst_issue_stats = _issue_sink.persist_issues(
+                db, project_id, task_id, "instances", result.issues)
+            inst_issue_summary = _issue_sink.summarize(result.issues)
+
+            # R27：实例归位到最具体子类（「告警中心」不再挂在父类「运维系统」上）
+            retyped_instances = 0
+            try:
+                retyped_instances = _retype_instances_to_specific_class(
+                    result.entities, source_schema)
+            except Exception:  # noqa: BLE001 —— 归位失败不影响抽取
+                pass
 
             # ABox 节点/边并入画布（幂等：实例节点全量替换，类节点保留）
             set_task_progress(task_id, "writing", 85, "写入画布与行表",
@@ -839,12 +1026,28 @@ def run_instance_extraction(self, project_id: int,
             old_edges = [e for e in all_old_edges
                          if str(e.get("source")) in class_ids
                          and str(e.get("target")) in class_ids]  # 旧实例边随重建丢弃
+            # R27：单子类链收敛（父类零实例且非表格主体 → 并入唯一子类）
+            collapse_stats = {"collapsed": []}
+            try:
+                _inst_counts: dict[str, int] = {}
+                for _e in result.entities:
+                    _inst_counts[_e.class_label] = _inst_counts.get(_e.class_label, 0) + 1
+                _table_subjects = {str(m.get("subject_class")) for m in
+                                   ((source_schema or {}).get("structure_maps") or [])
+                                   if isinstance(m, dict) and m.get("subject_class")}
+                collapse_stats = _collapse_single_child_chains(
+                    source_schema, _inst_counts, _table_subjects,
+                    class_nodes, old_edges)
+            except Exception:  # noqa: BLE001 —— 收敛失败不阻塞
+                pass
             # steward 优先：人工编辑/新增的实例与关系、已批准的合并决策不因重抽丢失
             inst_nodes, inst_edges = _preserve_human_decisions(
                 db, project_id, old_nodes, all_old_edges, inst_nodes, inst_edges,
                 by_label, label_ids, class_nodes)
             gd["nodes"] = class_nodes + inst_nodes
             gd["edges"] = old_edges + inst_edges + _build_type_edges(label_ids, class_nodes)
+            if isinstance(source_schema, dict):
+                gd["schema"] = source_schema  # 收敛后的 TBox（含 collapsed_classes 留痕）
             proj.graph_data = gd
             flag_modified(proj, "graph_data")
 
@@ -890,9 +1093,13 @@ def run_instance_extraction(self, project_id: int,
                      "chunks_processed": result.chunks_processed,
                      "cache_hits": result.cache_hits,
                      "review_items_created": review_created,
+                     "issues": inst_issue_stats,
+                     "issues_summary": inst_issue_summary,
                      "version_no": version_no,
                      "schema_version_no": schema_version_no,
                      "inverse_relations_added": inverse_added,
+                     "retyped_instances": retyped_instances,
+                     "collapsed_chains": collapse_stats.get("collapsed") or [],
                      "coref": result.coref_stats,
                      "expansion": expansion_stats,
                      "pattern_filled": result.pattern_filled_count,
@@ -903,13 +1110,10 @@ def run_instance_extraction(self, project_id: int,
                      "warnings": result.warnings[:10]}
             exp_note = ""
             if expansion_stats and expansion_stats.get("entities_added"):
-                exp_note = (f"，结构展开 {expansion_stats['entities_added']} 实体 / "
-                            f"{expansion_stats.get('relations_added', 0)} 关系"
-                            f"（{expansion_stats.get('rows', 0)} 行/"
-                            f"{expansion_stats.get('clauses', 0)} 条款）")
+                exp_note = f"，其中 {expansion_stats['entities_added']} 条由表格/条款结构展开得到"
             finish_task_progress(task_id, "completed",
-                                 f"实例抽取完成：{len(result.entities)} 实体 / "
-                                 f"{len(result.relations)} 关系"
+                                 f"角色识别完成：找到 {len(result.entities)} 条具体数据 / "
+                                 f"{len(result.relations)} 条关联"
                                  + exp_note
                                  + (f"（含反向补全 {inverse_added} 条）" if inverse_added else ""),
                                  stats=stats)
@@ -949,6 +1153,168 @@ def run_instance_extraction(self, project_id: int,
         raise
 
 
+def _retype_instances_to_specific_class(entities: list, schema: dict | None) -> int:
+    """实例归位（2026-11-30）：实例名与某个子类同名、且该子类属于当前标注类时，
+    把 class_label 改到最具体的子类（如「告警中心」由 运维系统 → 告警中心）。
+
+    只做"向下收窄"，不改层级不造类；用于实例覆盖率与检索的类归属精度。
+    """
+    from app.adapters.extraction import normalize_label as _nl
+
+    schema = schema if isinstance(schema, dict) else {}
+    classes: dict[str, str] = {}
+    parents: dict[str, list[str]] = {}
+    for c in schema.get("classes") or []:
+        if not isinstance(c, dict):
+            continue
+        label = str(c.get("label") or "").strip()
+        if not label:
+            continue
+        cn = _nl(label)
+        classes[cn] = label
+        ps = c.get("parent_classes")
+        if not ps:
+            ps = [c.get("parent")] if c.get("parent") else []
+        parents[cn] = [_nl(str(p)) for p in ps if p]
+
+    def _is_descendant(desc: str, anc: str) -> bool:
+        stack, seen = [desc], set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur == anc:
+                return True
+            stack.extend(parents.get(cur) or [])
+        return False
+
+    changed = 0
+    for e in entities:
+        label_n = _nl(getattr(e, "label", "") or "")
+        class_n = _nl(getattr(e, "class_label", "") or "")
+        target = classes.get(label_n)
+        if not target:
+            continue
+        target_n = _nl(target)
+        if target_n != class_n and _is_descendant(target_n, class_n):
+            e.class_label = target
+            changed += 1
+    if changed:
+        import logging
+
+        logging.getLogger(__name__).info("[instances] 实例归位到最具体子类 %s 个", changed)
+    return changed
+
+
+def _collapse_single_child_chains(schema: dict | None, inst_counts: dict,
+                                  table_subjects: set, class_nodes: list,
+                                  class_edges: list) -> dict:
+    """单子类链收敛（2026-11-30）：父类零实例、非表格主体、且只有一个子类 →
+    把父类并入子类（子类继承父类父级、别名/属性合并，关系域值重映射到子类）。
+
+    只做数据可证的收敛：有实例的父类不合并（如 380 监控指标→告警阈值），
+    表格主体类不合并（结构映射/展开依赖）。返回 {collapsed:[{collapsed_parent,into}]}。
+    """
+    schema = schema if isinstance(schema, dict) else {}
+    classes = [c for c in (schema.get("classes") or [])
+               if isinstance(c, dict) and c.get("label")]
+    if not classes:
+        return {"collapsed": []}
+    ops = [o for o in (schema.get("object_properties") or []) if isinstance(o, dict)]
+    by_label = {str(c["label"]): c for c in classes}
+    collapsed: list[dict] = []
+
+    for _round in range(12):
+        children: dict[str, list[str]] = {}
+        for c in classes:
+            label = str(c["label"])
+            ps = c.get("parent_classes") or ([c["parent"]] if c.get("parent") else [])
+            for p in ps:
+                p = str(p or "")
+                if p and p != label and p in by_label:
+                    children.setdefault(p, []).append(label)
+        candidates = [p for p, ch in children.items() if len(set(ch)) == 1]
+        changed = False
+        for p in candidates:
+            child = sorted(set(children[p]))[0]
+            if int(inst_counts.get(p, 0) or 0) > 0:
+                continue  # 有实例的父类保留（真实层级）
+            if p in table_subjects:
+                continue  # 表格主体类不能合并（展开依赖）
+            P, C = by_label.get(p), by_label.get(child)
+            if not P or not C:
+                continue
+            ps = P.get("parent_classes") or ([P["parent"]] if P.get("parent") else [])
+            cps = C.get("parent_classes") or ([C["parent"]] if C.get("parent") else [])
+            merged_parents = sorted({str(x) for x in cps if str(x) != p}
+                                    | {str(x) for x in ps if str(x) != child})
+            C["parent_classes"] = merged_parents
+            C.pop("parent", None)
+            aliases = list(C.get("aliases") or [])
+            for a in [p] + list(P.get("aliases") or []):
+                if a and a not in aliases:
+                    aliases.append(a)
+            if aliases:
+                C["aliases"] = aliases
+            if not str(C.get("definition") or "").strip() and P.get("definition"):
+                C["definition"] = P["definition"]
+            cprops = list(C.get("properties") or [])
+            names = {str(x.get("name")) for x in cprops if isinstance(x, dict)}
+            for prop in P.get("properties") or []:
+                if isinstance(prop, dict) and str(prop.get("name")) not in names:
+                    cprops.append(prop)
+            C["properties"] = cprops
+            classes.remove(P)
+            by_label.pop(p, None)
+            for op in ops:
+                for side in ("domain", "range"):
+                    if str(op.get(side) or "") == p:
+                        op[side] = child
+            id_by_label = {str((n.get("data") or {}).get("label")): str(n.get("id"))
+                           for n in class_nodes if isinstance(n.get("data"), dict)}
+            for node in [n for n in class_nodes
+                         if str((n.get("data") or {}).get("label")) == p]:
+                class_nodes.remove(node)
+            class_edges[:] = [e for e in class_edges if not (
+                str((e.get("data") or {}).get("relation")) == "subclass_of"
+                and str((e.get("data") or {}).get("domain")) == p)]
+            cid = id_by_label.get(child)
+            if cid:
+                existing = {(str((e.get("data") or {}).get("domain")),
+                             str((e.get("data") or {}).get("range")))
+                            for e in class_edges
+                            if str((e.get("data") or {}).get("relation")) == "subclass_of"}
+                for gp in merged_parents:
+                    gid = id_by_label.get(gp)
+                    if not gid or gid == cid or (child, gp) in existing:
+                        continue
+                    class_edges.append({
+                        "id": f"esub_c{len(class_edges)}", "source": cid, "target": gid,
+                        "type": "smoothstep", "label": "subClassOf",
+                        "data": {"label": "subClassOf", "relation": "subclass_of",
+                                 "type": "Hierarchy", "domain": child, "range": gp}})
+                    existing.add((child, gp))
+            for e in class_edges:
+                d = e.get("data") or {}
+                if str(d.get("relation")) in ("subclass_of", "rdf:type",
+                                              "instance_of", ""):
+                    continue
+                if str(d.get("domain") or "") == p:
+                    d["domain"] = child
+                if str(d.get("range") or "") == p:
+                    d["range"] = child
+            collapsed.append({"collapsed_parent": p, "into": child})
+            changed = True
+        if not changed:
+            break
+    if collapsed:
+        schema["collapsed_classes"] = list(schema.get("collapsed_classes") or []) + collapsed
+    # classes 是过滤后的新列表：必须写回 schema（否则父类只从局部列表删除）
+    schema["classes"] = classes
+    return {"collapsed": collapsed}
+
+
 def _build_instance_nodes(entities: list, chunks: list,
                           chunk_rows: Optional[list] = None) -> tuple[list[dict], dict, dict]:
     """实体 → ABox 画布节点（type=owl:NamedIndividual；溯源字段供 graph_rows 拆行）。
@@ -978,6 +1344,9 @@ def _build_instance_nodes(entities: list, chunks: list,
                 "source_chunk_index": e.chunk_index}
         if e.evidence:
             data["source_quote"] = e.evidence
+        _loc = getattr(e, "locator", None)
+        if _loc:
+            data["locator"] = _loc
         # 证据字符定位 + 库内定位键（多文档下 source_chunk_index 是全量序号，与库内 chunk_index 不同）
         _row = chunk_rows[e.chunk_index] if (chunk_rows and isinstance(e.chunk_index, int)
                                              and 0 <= e.chunk_index < len(chunk_rows)) else None
@@ -1018,6 +1387,9 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
             continue
         seen.add(key)
         data: dict[str, Any] = {"relation": r.predicate, "type": "ObjectProperty"}
+        _loc = getattr(r, "locator", None)
+        if _loc:
+            data["locator"] = _loc
         if r.evidence:
             data["source_quote"] = r.evidence
             data["source_document"] = next((c.get("doc") or "" for c in (chunks or [])
@@ -1366,6 +1738,11 @@ def _build_edges(object_properties: list[dict], id_by_class: dict[str, str],
         evidence = str(op.get("evidence") or "").strip()
         if evidence:
             data["source_quote"] = evidence[:1024]
+        if op.get("source_document_id") is not None and op.get("source_chunk_no") is not None:
+            data["source_document_id"] = op["source_document_id"]
+            data["source_chunk_no"] = op["source_chunk_no"]
+        if isinstance(op.get("_source_chunk_index"), int):
+            data["source_chunk_index"] = op["_source_chunk_index"]
         edges.append({"id": f"edge_{i}", "source": s, "target": t,
                       "type": "smoothstep", "label": op.get("label"),
                       "data": data})
@@ -1407,8 +1784,9 @@ def run_resolution_task(self, project_id: int, scope: str = "all",
         stats["project_id"] = project_id
         # "待审"字样已去掉（2026-11-08 用户反馈）：简单模式低风险项随后由 AI 自动初审，
         # 中途报"X 待审"只会让用户以为要自己一条条处理；需人工的数量由完成消息统一说
-        finish_task_progress(task_id, "completed",
-                             f"消解完成：自动合并 {stats['auto_merged']} 处", stats=stats)
+        # 这里不报合并组数：相似叫法的最终判断在「结果核检」阶段由 AI 完成，
+        # 此处 auto_merged 只是确定性合并数，提前报数会和小步明细对不上。
+        finish_task_progress(task_id, "completed", "同义收敛完成", stats=stats)
         return {"status": "completed", **stats}
     except Exception as e:  # noqa: BLE001
         # 取消优先：LLM 调用刚超时/失败返回时可能已收到取消键——此时按取消收场，
@@ -1437,7 +1815,7 @@ def run_conflict_detection_task(self, project_id: int,
         # 措辞（2026-11-08 用户反馈）：冲突是"结果之间的不一致"，去处是审核确认，
         # 不是"检出问题等着修"——和下一阶段"结构自检：通过，无需修复"区分开
         finish_task_progress(task_id, "completed",
-                             f"冲突检测完成：发现 {stats['detected']} 处结果冲突，已转审核确认",
+                             (f"分歧调和完成：发现 {stats['detected']} 处说法不一致，已按 AI 判断处理" if stats['detected'] else "分歧调和完成：资料之间没有发现矛盾"),
                              stats=stats)
         return {"status": "completed", **stats}
     except Exception as e:  # noqa: BLE001

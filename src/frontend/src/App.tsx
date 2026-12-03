@@ -23,6 +23,7 @@ import AssetCenterPage from './pages/AssetCenterPage';
 import AssetDetailPage from './pages/AssetDetailPage';
 import ScorecardPage from './pages/ScorecardPage';
 import DomainManagementPage from './pages/DomainManagementPage';
+import SkeletonManagementPage from './pages/SkeletonManagementPage';
 import UserAdminPage from './features/admin/UserAdminPage';
 import ModuleGrantsPage from './features/admin/ModuleGrantsPage';
 import ModelConfigsPage from './features/admin/ModelConfigsPage';
@@ -88,6 +89,8 @@ function App() {
                         <Route path="tools/ppt" element={<RequireModule module="ppt"><ReportsPage key="ppt" /></RequireModule>} />
                         <Route path="tools/mcp" element={<RequireModule module="mcp"><McpConsolePage /></RequireModule>} />
                         <Route path="domain-management" element={<DomainManagementPage />} />
+                        {/* R29 骨架管理（非专家模式）：可复用骨架资产的列表/编辑/导入 */}
+                        <Route path="skeletons" element={<RequireModule module="projects"><SkeletonManagementPage /></RequireModule>} />
                         {/* M1 管理后台（admin） */}
                         <Route path="admin/users" element={<RequireAdmin><UserAdminPage /></RequireAdmin>} />
                         <Route path="admin/modules" element={<RequireAdmin><ModuleGrantsPage /></RequireAdmin>} />

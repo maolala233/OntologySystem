@@ -24,8 +24,11 @@ import {
     SyncOutlined, RetweetOutlined, PauseCircleOutlined, ClockCircleOutlined,
 } from '@ant-design/icons';
 import { fmtSchedule } from '../../../shared/schedule';
+import BuildTraceTree from './BuildTraceTree';
+import { fallbackDoneSteps } from './traceSteps';
 
-import { PipelineStageState, PipelineSubStep, PipelineStatus, pipelineApi } from '../../../api/pipeline';
+import { PipelineStageState, PipelineSubStep, PipelineStatus, pipelineApi,
+    type AiActionsPayload } from '../../../api/pipeline';
 
 /** 最近一次管线的 task_id（localStorage，锁过期后仍可查 24h 内历史状态） */
 const lastTaskKey = (pid: number) => `pipeline:last:${pid}`;
@@ -218,32 +221,28 @@ const tsOf = (iso?: string | null): number | null => {
     return Number.isNaN(t) ? null : t;
 };
 
-/** 子进度 stats → 统计胶囊（只挑用户看得懂的计数，ETA 不展示） */
+/** 子进度 stats → 统计胶囊（R30 内容优化：只留用户看得懂的处理进度，
+ *  批次/缓存/缝合等实现计数不再露出；ETA 不展示） */
 const statChips = (stats?: Record<string, any>): Array<[string, string]> => {
     if (!stats) return [];
     const num = (v: any): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const chips: Array<[string, string]> = [];
     const done = num(stats.chunks_done);
     const total = num(stats.chunks_total);
-    if (done != null && total != null) chips.push(['切片', `${done.toLocaleString()} / ${total.toLocaleString()}`]);
-    const batchNo = num(stats.batch_no);
-    const batches = num(stats.batches_total);
-    if (batchNo != null && batches != null) chips.push(['批次', `${batchNo} / ${batches}`]);
-    const cacheHits = num(stats.cache_hits);
-    if (cacheHits != null && cacheHits > 0) chips.push(['缓存命中', cacheHits.toLocaleString()]);
+    if (done != null && total != null) chips.push(['已读内容', `${done.toLocaleString()} / ${total.toLocaleString()}`]);
     const phaseDone = num(stats.phase_done);
     const phaseTotal = num(stats.phase_total);
     if (phaseDone != null && phaseTotal != null) {
-        chips.push([stats.phase === 'coref' ? '指代消解' : '已处理', `${phaseDone} / ${phaseTotal}`]);
+        chips.push([stats.phase === 'coref' ? '整理数据' : '已处理', `${phaseDone} / ${phaseTotal}`]);
     }
-    const seg = num(stats.stitch_segment);
-    const segs = num(stats.stitch_segments);
-    if (seg != null && segs != null) chips.push(['缝合', `${seg} / ${segs}`]);
     return chips;
 };
 
 const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, built, onPipeStatus }) => {
     const [status, setStatus] = useState<PipelineStatus | null>(null);
+    // R30：AI 处理记录（构建完成后展示"做了什么"）
+    const [aiActions, setAiActions] = useState<AiActionsPayload | null>(null);
+    const [aiLoading, setAiLoading] = useState(false);
     const [loaded, setLoaded] = useState(false);
     const [starting, setStarting] = useState(false);
     // 临时查看的阶段（null=跟随实时进度 / 构建结束后落在汇总）。
@@ -310,7 +309,10 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         const cache = stepsCacheRef.current;
         let next: Record<string, PipelineSubStep[]> | null = null;
         for (const [key, v] of Object.entries(subs)) {
-            if (cache[key] || !v?.steps?.length) continue;
+            if (!v?.steps?.length) continue;
+            const terminal = ['done', 'skipped', 'failed', 'cancelled'].includes(String(v.status || ''));
+            // 已终态阶段以服务端回放为准（含小步结果）；运行中阶段保留在线收到的实时帧
+            if (cache[key] && !terminal) continue;
             next = next || { ...cache };
             next[key] = v.steps;
         }
@@ -680,13 +682,19 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
     const start = async (restart = false) => {
         setStarting(true);
         try {
-            const r = await pipelineApi.run(projectId, restart ? { restart: true } : undefined);
+            // R30：撞到「停止中」的旧任务时等它退出后再自动发起（否则只回 already_running，
+            // 用户以为新构建开始了，实际什么都没跑）
+            const r = await pipelineApi.runWhenIdle(
+                projectId, restart ? { restart: true } : undefined,
+                () => message.info('上次构建正在停止，停止后会自动开始新构建…'));
             if (!r.task_id && r.mode === 'scheduled') {
                 message.success('构建已定时，将在指定时间自动开始');
                 await refresh();
                 return;
             }
-            if (r.already_running) {
+            if ((r as any).queued_after_stop) {
+                message.success('上次构建已停止，新的构建已开始');
+            } else if (r.already_running) {
                 message.info('构建已在进行中，下方进度条实时更新');
             } else if (restart) {
                 message.success('已重新开始，全部文档将重新解析并抽取');
@@ -731,8 +739,20 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         }
     };
 
-    if (!loaded) {
-        // 首屏骨架（2026-11-19）：原来直接 return null，数据回来时整块突然插入，
+    // R30：构建结束拉一次 AI 处理记录（停止/失败也记录已完成部分的处理）
+    useEffect(() => {
+        const st = status?.status;
+        if (!st || !['completed', 'failed', 'cancelled'].includes(st)) return;
+        let alive = true;
+        setAiLoading(true);
+        pipelineApi.aiActions(projectId)
+            .then((d) => { if (alive) setAiActions(d); })
+            .catch(() => { /* 记录拉取失败不影响构建展示 */ })
+            .finally(() => { if (alive) setAiLoading(false); });
+        return () => { alive = false; };
+    }, [projectId, status?.status, status?.task_id]);
+
+    if (!loaded) {        // 首屏骨架（2026-11-19）：原来直接 return null，数据回来时整块突然插入，
         // 下方文档段要往下蹿一大截，观感就是"好几个 loading 陆续冒出来"。
         // 用和正式版式同序同高的骨架占住位置，加载只表现为"往里填内容"
         return (
@@ -782,6 +802,27 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                 : 'summary';
     const activeKey = peekKey ?? fallbackKey;
     const activeStage = stages.find((st) => st.key === activeKey) || null;
+    // 横向时间线当前阶段的小步（用户要求：进度条走到哪一步，就在条下方展开该步的小步骤；
+    // 环状百分比仍保留在详情区）
+    const activeSteps = (() => {
+        if (!activeStage) return [] as PipelineSubStep[];
+        const live = activeStage.key === runningStage?.key && !!runningNow;
+        let steps = live && s?.sub?.steps?.length
+            ? s.sub.steps
+            : ((s?.stage_subs?.[activeStage.key]?.steps || []).length
+                ? (s?.stage_subs?.[activeStage.key]?.steps || [])
+                : (stepsByStage[activeStage.key] || []));
+        steps = steps.filter((x) => x.state !== 'skipped');
+        if (!steps.length) {
+            // 已完成但任务没写 steps 的阶段（如分歧调和）用默认小步兜底
+            return fallbackDoneSteps(activeStage.key, activeStage.status);
+        }
+        if (activeStage.status === 'done') {
+            return steps.map((sp) => sp.state === 'running'
+                ? { ...sp, state: 'done' as const, percent: 100 } : sp);
+        }
+        return steps;
+    })();
 
     // 阶段快照里的 started/finished 是 UTC ISO；运行中的阶段用当前时间补终点
     const nowMs = Date.now();
@@ -1075,9 +1116,37 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                 </div>
             )}
 
-            {/* 单一详情区：当前阶段明细 / 构建完成后的阶段耗时汇总。
-                2026-11-17：底子从一块浅蓝白改成「冷蓝渐变 + 柔光 + 节点线稿」，
-                和卡面本身的白纸区分开——原来是白底压在冷蓝卡上，整段显得没做过设计 */}
+            {/* 当前阶段的小步展开（2026-12-02）：横向进度条走到哪一步，就在条下展示
+                该步的业务小步骤；环状百分比仍在下方详情区 */}
+            {activeStage && activeSteps.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[#8A94AB]">{stageLabel(activeStage)} · 小步</span>
+                    {activeSteps.map((sp, i) => {
+                        const runningStep = sp.state === 'running';
+                        const done = sp.state === 'done';
+                        return (
+                            <span key={`${sp.key}-${i}`} title={sp.result || undefined}
+                                  className="inline-flex items-center gap-1 rounded-full border px-2 py-[1px] text-[11px]"
+                                  style={{
+                                      borderColor: runningStep ? 'rgba(91,141,239,0.45)'
+                                          : done ? 'rgba(27,135,173,0.24)' : 'rgba(91,141,239,0.16)',
+                                      background: runningStep ? 'rgba(91,141,239,0.12)'
+                                          : done ? 'rgba(27,135,173,0.07)' : 'rgba(255,255,255,0.6)',
+                                      color: runningStep ? '#2A57C6' : done ? '#1B87AD' : '#8A94AB',
+                                  }}>
+                                {runningStep ? <SyncOutlined spin className="text-[10px]" />
+                                    : done ? <CheckCircleOutlined className="text-[10px]" />
+                                        : <span className="h-[5px] w-[5px] rounded-full bg-[#C2C7CF]" />}
+                                {sp.label}
+                                {runningStep && typeof sp.percent === 'number' && (
+                                    <span className="tk-mono text-[10px] opacity-70">{Math.round(sp.percent)}%</span>
+                                )}
+                            </span>
+                        );
+                    })}
+                </div>
+            )}
+
             {stages.length > 0 && (
                 <div
                     className="relative overflow-hidden rounded-[10px] border border-[rgba(91,141,239,0.18)] px-3.5 py-3"
@@ -1331,6 +1400,19 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                                 </>
                             );
                         })()
+                    )}
+                    {/* R30：只展示当前阶段的构建过程（随横向进度条切换） */}
+                    {activeStage && (
+                        <BuildTraceTree
+                            projectId={projectId}
+                            stages={stages}
+                            stepsByStage={stepsByStage}
+                            stageKey={activeStage.key}
+                            currentSteps={(s?.sub?.steps || []) as PipelineSubStep[]}
+                            serverSteps={(s?.stage_subs?.[activeStage.key]?.steps || []) as PipelineSubStep[]}
+                            aiActions={aiActions}
+                            running={!!runningNow}
+                        />
                     )}
                     </div>
                 </div>

@@ -93,6 +93,8 @@ def _apply_approval(item, user, payload: dict, db: Session) -> dict:
         return _approve_cq_suggestion(item, user, payload, db)
     if kind == "schema_match_suggestion":
         return _approve_schema_match(item, user, payload, db)
+    if kind == "schema_change":
+        return _approve_schema_change(item, user, payload, db)
     # conflict_value/conflict_relationship / low_confidence_* / missing_evidence：
     # approve 即"确认收录/以现状为准"，留痕关闭（effect 用人话，前端 toast 直接展示）
     confirmed = (payload.get("label") or payload.get("entity_label")
@@ -189,6 +191,76 @@ def _resolve_cluster_by_labels(db: Session, project_id: int, cluster: dict) -> t
     return canonical.id, dups
 
 
+def rebind_merge_cluster(db: Session, project_id: int, payload: dict) -> dict | None:
+    """把待审聚类的实体 id 重新绑定到当前行表（id 随 graph_data 重建会全部变化）。
+
+    消解在**同一事务**里先建审核项、再回写 blob：blob 监听器删重建 entities，
+    审核项里的 member_ids/canonical_id 立即悬空。若直接判「过期合并」跳过，
+    AI 永远没机会裁决（项目 386 实测：22 组候选全部 stale）。
+    这里按 (label, class) 重新解析成员；同名不同记录（如两个「李继勇」）靠
+    member_classes 区分，找不到完整成员则返回 None 保持原样（交由调用方判过期）。
+    """
+    from app.infrastructure.database import Entity
+
+    cluster = (payload or {}).get("cluster")
+    if not isinstance(cluster, dict):
+        return None
+    labels = [str(x) for x in (cluster.get("member_labels") or []) if str(x)]
+    if len(labels) < 2:
+        return None
+    rows = (db.query(Entity)
+            .filter(Entity.project_id == project_id,
+                    Entity.label.in_(labels),
+                    Entity.is_class_node.is_(False),
+                    Entity.status != "merged").all())
+    if not rows:
+        return None
+
+    by_pair: dict[tuple[str, str], list] = {}
+    by_label: dict[str, list] = {}
+    for r in rows:
+        by_pair.setdefault((r.label, r.class_label or ""), []).append(r)
+        by_label.setdefault(r.label, []).append(r)
+
+    pairs = [(str(m.get("label")), str(m.get("class") or ""))
+             for m in (payload.get("member_classes") or []) if isinstance(m, dict)]
+    if len(pairs) < len(labels):
+        pairs = [(lbl, str(cluster.get("class_label") or "")) for lbl in labels]
+
+    used: set[int] = set()
+    members: list = []
+    for lbl, cl in pairs:
+        cand = [r for r in by_pair.get((lbl, cl), []) if r.id not in used]
+        if not cand:  # 类名漂移时退回同名（仍要求未被占用）
+            cand = [r for r in by_label.get(lbl, []) if r.id not in used]
+        if not cand:
+            continue
+        members.append(cand[0])
+        used.add(cand[0].id)
+    if len(members) < 2:
+        return None
+
+    canonical_label = str(cluster.get("canonical_label") or "")
+    canonical = (next((r for r in members if r.label == canonical_label), None)
+                 or members[0])
+    ordered = [canonical] + [r for r in members if r.id != canonical.id]
+
+    new_cluster = dict(cluster)
+    new_cluster["member_ids"] = [r.id for r in ordered]
+    new_cluster["member_labels"] = [r.label for r in ordered]
+    new_cluster["canonical_id"] = canonical.id
+    new_cluster["canonical_label"] = canonical.label
+    return {
+        **payload,
+        "cluster": new_cluster,
+        "member_classes": [{"label": r.label, "class": r.class_label}
+                           for r in ordered],
+        "suggested_action": {"action": "merge", "canonical_id": canonical.id,
+                             "duplicate_ids": [r.id for r in ordered
+                                               if r.id != canonical.id]},
+    }
+
+
 def _approve_entity_merge(item, user, payload: dict, db: Session) -> dict:
     """合并执行（可逆，merge_entities 自带留痕）+ **画布同步**：
     行表合并（merge_entities）与 blob 更新（删重复节点/边重挂/别名与属性并入规范节点）
@@ -203,6 +275,13 @@ def _approve_entity_merge(item, user, payload: dict, db: Session) -> dict:
     # 消解聚类待审（{"cluster": {...}}，含 similarity）、前端裁决补传 edited_payload。
     # 不取 cluster 兜底会让聚类项 approve 只留痕不落地（人工批量通过同型项同病）。
     cluster = payload.get("cluster") or {}
+    # 行表 id 随 blob 重建全部换新（消解自身的 blob 回写就会触发）：先按
+    # (label, class) 重新绑定，避免整批候选被误判为「过期合并」而放弃裁决。
+    if cluster.get("member_labels"):
+        _rebound = rebind_merge_cluster(db, item.project_id, payload)
+        if _rebound is not None:
+            payload = _rebound
+            cluster = payload["cluster"]
     canonical_id = (ref.get("canonical_id") or payload.get("canonical_id")
                     or cluster.get("canonical_id"))
     duplicate_ids = (ref.get("merged_ids") or payload.get("duplicate_ids")
@@ -220,7 +299,30 @@ def _approve_entity_merge(item, user, payload: dict, db: Session) -> dict:
             canonical_id, duplicate_ids = resolved
     if not canonical_id or not duplicate_ids:
         return {"skipped": "payload 缺 canonical_id/duplicate_ids"}
-    res = merge_entities(int(canonical_id), [int(i) for i in duplicate_ids], db=db)
+    # 重复 id 也可能已被行表重建淘汰（canonical 还在、dups 悬空）——直接
+    # merge_entities 会抛 "Instance has been deleted" 打挂整个核检阶段（2026-12-03 实测）
+    _dup_ids = [int(i) for i in duplicate_ids if int(i) != int(canonical_id)]
+    _live_dup = {int(r[0]) for r in
+                 db.query(Entity.id).filter(Entity.id.in_(_dup_ids or [-1])).all()}
+    _dup_ids = [i for i in _dup_ids if i in _live_dup]
+    # 只差数字/IP 的是不同节点（redis1/redis2、不同管理 IP），即便上游误判也不合并
+    try:
+        from app.adapters.resolution import _differs_only_by_numbers
+
+        _canon_label = str((canonical_row.label if (canonical_row := db.query(Entity)
+                           .filter(Entity.id == int(canonical_id)).first()) else "") or "")
+        if _canon_label and _dup_ids:
+            _dup_rows = (db.query(Entity)
+                         .filter(Entity.id.in_(_dup_ids)).all())
+            _dup_ids = [d.id for d in _dup_rows
+                        if not _differs_only_by_numbers(_canon_label, d.label)]
+    except Exception:  # noqa: BLE001 —— 守卫失败不阻断
+        pass
+    if not _dup_ids:
+        return {"skipped": "重复实体仅编号/IP 不同，属于不同对象，跳过合并"}
+    if not _dup_ids:
+        return {"skipped": "重复实体已不存在（重抽后丢失），跳过合并"}
+    res = merge_entities(int(canonical_id), _dup_ids, db=db)
 
     # ── 画布同步（blob 为准）：行表合并的镜像操作 ──
     try:
@@ -500,6 +602,104 @@ def _approve_cq_suggestion(item, user, payload: dict, db: Session) -> dict:
     db.add(cq)
     db.flush()
     return {"cq_created": cq.id}
+
+
+def _approve_schema_change(item, user, payload: dict, db: Session) -> dict:
+    """增量骨架演化裁决：modify 应用变更；remove 归档/移除（软删，可恢复）。
+
+    payload 形状见 schema_evolution.evolution_review_items：
+    {change: definition|parent|endpoints|remove, kind: class|relation,
+     label, before, after, documents}
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from app.adapters.resolution import normalize_label
+    from app.infrastructure.database import Project
+
+    proj = db.query(Project).filter(Project.id == item.project_id).first()
+    if proj is None:
+        return {"skipped": "project_not_found"}
+    gd = dict(proj.graph_data) if isinstance(proj.graph_data, dict) else {}
+    schema = dict(gd.get("schema") or {})
+    classes = list(schema.get("classes") or [])
+    ops = list(schema.get("object_properties") or [])
+    change = str(payload.get("change") or "")
+    kind = str(payload.get("kind") or "")
+    label = str(payload.get("label") or "")
+    nlabel = normalize_label(label)
+    now = datetime.datetime.utcnow().isoformat(timespec="seconds")
+    effect: dict = {"schema_change": change, "kind": kind, "label": label}
+
+    if change == "remove" and kind == "class":
+        target = next((c for c in classes if normalize_label(c.get("label")) == nlabel), None)
+        if target is None:
+            return {"skipped": "class_not_found", **effect}
+        archived = list(schema.get("archived_classes") or [])
+        archived.append({**target, "archive_reason": "schema_evolution_removed",
+                         "archived_at": now})
+        schema["archived_classes"] = archived
+        schema["classes"] = [c for c in classes
+                             if normalize_label(c.get("label")) != nlabel]
+        schema["object_properties"] = [
+            o for o in ops
+            if normalize_label(o.get("domain")) != nlabel
+            and normalize_label(o.get("range")) != nlabel]
+        node_ids = {str(n.get("id")) for n in gd.get("nodes") or []
+                    if normalize_label((n.get("data") or {}).get("label")) == nlabel}
+        gd["nodes"] = [n for n in gd.get("nodes") or []
+                       if str(n.get("id")) not in node_ids]
+        gd["edges"] = [e for e in gd.get("edges") or []
+                       if str(e.get("source")) not in node_ids
+                       and str(e.get("target")) not in node_ids]
+        effect.update({"removed_class": label, "docs": payload.get("documents")})
+    elif change == "remove" and kind == "relation":
+        before = len(ops)
+        schema["object_properties"] = [
+            o for o in ops if normalize_label(o.get("label")) != nlabel]
+        gd["edges"] = [e for e in gd.get("edges") or []
+                       if normalize_label((e.get("data") or {}).get("relation")) != nlabel]
+        effect.update({"removed_relations": before - len(schema["object_properties"])})
+    elif kind == "class" and change in ("parent", "definition"):
+        target = next((c for c in classes if normalize_label(c.get("label")) == nlabel), None)
+        if target is None:
+            return {"skipped": "class_not_found", **effect}
+        if change == "definition":
+            target["definition"] = str(payload.get("after") or "")
+        else:
+            after = payload.get("after") or []
+            target["parent_classes"] = [str(x) for x in (after if isinstance(after, list) else [after]) if x]
+            target.pop("parent", None)
+        for n in gd.get("nodes") or []:
+            d = n.get("data") or {}
+            if normalize_label(d.get("label")) == nlabel:
+                if change == "definition":
+                    d["definition"] = target.get("definition")
+                else:
+                    d["parent_classes"] = target.get("parent_classes")
+        effect.update({"applied": change, "after": payload.get("after")})
+    elif kind == "relation" and change == "endpoints":
+        target = next((o for o in ops if normalize_label(o.get("label")) == nlabel), None)
+        if target is None:
+            return {"skipped": "relation_not_found", **effect}
+        after = payload.get("after") or {}
+        target["domain"] = str(after.get("domain") or target.get("domain"))
+        target["range"] = str(after.get("range") or target.get("range"))
+        for e in gd.get("edges") or []:
+            d = e.get("data") or {}
+            if normalize_label(d.get("relation")) == nlabel:
+                d["domain"] = target["domain"]
+                d["range"] = target["range"]
+        effect.update({"applied": "endpoints", "after": after})
+    else:
+        raise ReviewStateError(f"未知骨架演化类型: {change}/{kind}", code="INVALID_SCHEMA_CHANGE")
+
+    schema["evolution_applied"] = list(schema.get("evolution_applied") or []) + [
+        {"at": now, **effect, "review_id": item.id, "by": user.id}]
+    gd["schema"] = schema
+    proj.graph_data = gd
+    flag_modified(proj, "graph_data")
+    db.commit()
+    return effect
 
 
 def _approve_schema_match(item, user, payload: dict, db: Session) -> dict:
