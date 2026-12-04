@@ -386,6 +386,37 @@ const ProjectOverviewPage: React.FC = () => {
                 .overview-stack > .ant-card > .ant-card-head .ant-card-head-title > span {
                     min-width: 0;
                 }
+                /* 当前骨架行右侧操作：12px 文本 + 发丝竖线分隔（2026-12-04）。
+                   不用字符「|」，竖线用伪元素挂在除第一个之外的按钮左侧，
+                   行高固定，换行时也不会把字符挤歪 */
+                .ov-skel-actions {
+                    display: flex;
+                    flex-wrap: wrap;
+                    align-items: center;
+                }
+                .ov-skel-actions .ant-btn-link {
+                    height: auto;
+                    padding: 0 9px;
+                    font-size: 12px;
+                    line-height: 16px;
+                }
+                .ov-skel-actions .ant-btn-link:first-child { padding-left: 0; }
+                .ov-skel-actions .ant-btn-link:last-child { padding-right: 0; }
+                .ov-skel-actions .ant-btn-link + .ant-btn-link { position: relative; }
+                .ov-skel-actions .ant-btn-link + .ant-btn-link::before {
+                    content: '';
+                    position: absolute;
+                    left: 0;
+                    top: 50%;
+                    width: 1px;
+                    height: 10px;
+                    background: rgba(91, 141, 239, 0.20);
+                    transform: translateY(-50%);
+                }
+                .ov-skel-actions .ant-btn-link:not(:disabled) { color: #2F62D8 !important; }
+                .ov-skel-actions .ant-btn-link:not(:disabled):hover { color: #1F4FB8 !important; }
+                .ov-skel-actions .ov-skel-danger.ant-btn-link:not(:disabled) { color: #66738F !important; }
+                .ov-skel-actions .ov-skel-danger.ant-btn-link:not(:disabled):hover { color: #B42318 !important; }
                 .overview-stack > .ant-card > .ant-card-body {
                     padding: 10px 20px 16px;
                 }
@@ -590,7 +621,7 @@ const ProjectOverviewPage: React.FC = () => {
 
                     {/* R29：当前骨架（非专家模式）——项目引用的是骨架资产的应用快照 */}
                     {projectReady && summary && (
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-[rgba(91,141,239,0.10)] px-5 py-2.5 text-[12.5px]">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-[rgba(91,141,239,0.10)] px-5 pb-2.5 pt-0 text-[12.5px]">
                             <span className="shrink-0 text-[#8A94AB]">当前骨架</span>
                             {summary.skeleton ? (
                                 <>
@@ -607,7 +638,7 @@ const ProjectOverviewPage: React.FC = () => {
                                     {summary.skeleton.stale && (
                                         <Tag color="gold" style={{ marginInlineEnd: 0 }}>骨架有更新</Tag>
                                     )}
-                                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                                    <div className="ov-skel-actions ml-auto">
                                         {summary.skeleton.stale && (
                                             <Button type="link" size="small" loading={skelBusy}
                                                     onClick={() => void reapplyCurrentSkeleton()}>
@@ -623,7 +654,7 @@ const ProjectOverviewPage: React.FC = () => {
                                         <Button type="link" size="small" onClick={() => void openSkeletonPicker()}>
                                             重新选择骨架
                                         </Button>
-                                        <Button type="link" size="small" danger onClick={clearSkeleton}>
+                                        <Button type="link" size="small" className="ov-skel-danger" onClick={clearSkeleton}>
                                             改用 AI 抽取
                                         </Button>
                                     </div>
@@ -631,7 +662,7 @@ const ProjectOverviewPage: React.FC = () => {
                             ) : summary.schema_locked ? (
                                 <>
                                     <span className="text-[#66738F]">已锁定骨架（自定义/导入，未登记为资产）</span>
-                                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                                    <div className="ov-skel-actions ml-auto">
                                         <Button type="link" size="small"
                                                 disabled={(summary?.schema.classes_total ?? 0) === 0}
                                                 onClick={() => {
@@ -643,7 +674,7 @@ const ProjectOverviewPage: React.FC = () => {
                                         <Button type="link" size="small" onClick={() => void openSkeletonPicker()}>
                                             重新选择骨架
                                         </Button>
-                                        <Button type="link" size="small" danger onClick={clearSkeleton}>
+                                        <Button type="link" size="small" className="ov-skel-danger" onClick={clearSkeleton}>
                                             改用 AI 抽取
                                         </Button>
                                     </div>
@@ -651,7 +682,7 @@ const ProjectOverviewPage: React.FC = () => {
                             ) : (
                                 <>
                                     <span className="text-[#66738F]">AI 自动抽取（从文档提炼）</span>
-                                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                                    <div className="ov-skel-actions ml-auto">
                                         <Button type="link" size="small"
                                                 disabled={(summary?.schema.classes_total ?? 0) === 0}
                                                 onClick={() => {

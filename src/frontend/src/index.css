@@ -1042,21 +1042,34 @@ body .ant-drawer-mask {
   backdrop-filter: saturate(140%) blur(4px);
 }
 
-/* 弹窗 / 抽屉的滚动条槽位固定（2026-11-23）：
+/* 弹窗的滚动条槽位固定（2026-11-23）：
    表单校验错误撑高内容时，.ant-modal-wrap 会多出一条纵向滚动条，
    居中弹窗的可用宽度随之变小，整张卡片看起来会向左跳一下。
    预留 gutter 后，滚动条出现 / 消失都不再改变内容宽度 */
-body .ant-modal-wrap,
-body .ant-drawer-body {
+body .ant-modal-wrap {
   scrollbar-gutter: stable;
 }
 
-/* 抽屉内容区顶底留白（2026-11-24）：antd 默认上下各 24px，在内容以表单/列表为主的
-   抽屉里偏空；统一收到 16px / 14px（左右仍是 24px，与标题对齐）。
-   个别抽屉通过 styles.body 或 .property-drawer 自行给值，优先级更高、不受影响 */
+/* 抽屉内容区：与页面 .page-scroll 同一套滚动条交互（2026-12-04）
+   ——两侧都预留槽位，左右留白一致，滚动条出现/消失内容也不横移。
+   横向 padding 用 16：16 + 两侧槽位 ≈ 视觉 24–26，和页头/页面内容对齐；
+   原来只给右侧留槽（stable），右侧会比左侧多出约 10px。
+   顶底留白：antd 默认上下各 24px，在表单/列表抽屉里偏空，统一收到 16 / 14。
+   个别抽屉通过 styles.body 给上下值仍有效；左右统一由这里收口。 */
 body .ant-drawer .ant-drawer-body {
   padding-top: 16px;
   padding-bottom: 14px;
+  padding-left: 16px !important;
+  padding-right: 16px !important;
+  scrollbar-gutter: stable both-edges;
+}
+
+/* 老 Safari（≤ 18.1）不支持 scrollbar-gutter：没有槽位，左右补回 24 */
+@supports not (scrollbar-gutter: stable) {
+  body .ant-drawer .ant-drawer-body {
+    padding-left: 24px !important;
+    padding-right: 24px !important;
+  }
 }
 
 /* 抽屉标题栏：antd 默认上下各 16px，标题看起来悬在中间；统一收到 12px */

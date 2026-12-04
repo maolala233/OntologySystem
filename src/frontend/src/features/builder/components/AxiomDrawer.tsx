@@ -9,6 +9,7 @@ import { SafetyCertificateOutlined } from '@ant-design/icons';
 
 import { reasoningApi, DeclaredAxiom } from '../../../api/reasoning';
 import { AXIOM_KIND_LABEL } from '../../reviews/reviewShared';
+import DecoConstellation from '../../../components/DecoConstellation';
 import {
     Note, PageLoading, SectionHead, TkTag,
 } from '../../../shared/consoleUi';
@@ -111,17 +112,40 @@ const AxiomDrawer: React.FC<Props> = ({ projectId, open, onClose }) => {
                 {loading && items.length === 0 ? (
                     <PageLoading hint="正在加载公理…" />
                 ) : items.length === 0 ? (
-                    <div className="surface-card relative overflow-hidden">
-                        <div className="flex flex-col items-center justify-center px-4 py-14 text-center">
+                    <div
+                        className="relative overflow-hidden rounded-[14px] border border-[rgba(91,141,239,0.16)]"
+                        style={{
+                            background:
+                                'radial-gradient(360px 200px at 50% -20%, rgba(242,185,80,0.10), transparent 72%),'
+                                + 'radial-gradient(420px 220px at 100% 110%, rgba(91,141,239,0.10), transparent 72%),'
+                                + 'linear-gradient(160deg, #FBFDFF 0%, #F2F7FF 100%)',
+                            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.92), 0 1px 2px rgba(15,23,42,0.03)',
+                        }}
+                    >
+                        <DecoConstellation
+                            id="axiom-empty"
+                            className="pointer-events-none absolute -bottom-8 -right-8 h-[190px] w-[400px] opacity-50"
+                        />
+                        <div className="relative flex flex-col items-center justify-center px-6 py-14 text-center">
                             <span
-                                className="flex h-14 w-14 items-center justify-center rounded-2xl text-[22px] text-[#B8790F]"
-                                style={{ background: 'linear-gradient(135deg, rgba(242,185,80,0.20), rgba(139,92,246,0.08))' }}
+                                className="relative flex h-16 w-16 items-center justify-center rounded-2xl text-[24px] text-[#B8790F]"
+                                style={{
+                                    background: 'linear-gradient(135deg, rgba(242,185,80,0.22), rgba(91,141,239,0.08))',
+                                    boxShadow:
+                                        '0 0 0 6px rgba(242,185,80,0.07),'
+                                        + '0 12px 24px -18px rgba(184,121,15,0.45),'
+                                        + 'inset 0 1px 0 rgba(255,255,255,0.90)',
+                                }}
                             >
                                 <SafetyCertificateOutlined />
                             </span>
-                            <div className="mt-3 text-[14px] font-semibold text-[#0F172A]">暂无已声明公理</div>
-                            <div className="mt-1 text-[12.5px] text-[#66738F]">
+                            <div className="mt-4 text-[14px] font-semibold text-[#0F172A]">暂无已声明公理</div>
+                            <div className="mt-1 text-[12.5px] leading-5 text-[#66738F]">
                                 本次构建未产出公理，或全部被机检拒绝
+                            </div>
+                            <div className="mt-4 h-px w-16 bg-[rgba(91,141,239,0.14)]" aria-hidden />
+                            <div className="mt-3 text-[11.5px] text-[#8A94AB]">
+                                候选公理的拒绝 / 撤回记录可在「审核」查看
                             </div>
                         </div>
                     </div>

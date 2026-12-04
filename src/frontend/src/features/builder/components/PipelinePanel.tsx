@@ -25,7 +25,6 @@ import {
 } from '@ant-design/icons';
 import { fmtSchedule } from '../../../shared/schedule';
 import BuildTraceTree from './BuildTraceTree';
-import { fallbackDoneSteps } from './traceSteps';
 
 import { PipelineStageState, PipelineSubStep, PipelineStatus, pipelineApi,
     type AiActionsPayload } from '../../../api/pipeline';
@@ -121,6 +120,14 @@ const DOT_TONE: Record<string, { bg: string; color: string }> = {
     skipped: { bg: '#F3F5F9', color: '#A3ADC2' },
     pending: { bg: '#F3F5F9', color: '#C2C7CF' },
 };
+
+/** 时间线连接线色：已走过（完成 / 进行中）为青色，置灰阶段只染自己那一半。
+ *  两个阶段之间的线用 50% 硬分界，避免像原来那样整段归前一个阶段——置灰阶段
+ *  左边仍全亮、右边又全灰（2026-12-04 反馈）。 */
+const LINE_INK_DONE = 'rgba(27,135,173,0.34)';
+const LINE_INK_IDLE = '#E4ECF8';
+const lineInk = (status?: string | null): string =>
+    (status === 'done' || status === 'running' ? LINE_INK_DONE : LINE_INK_IDLE);
 
 const STATUS_TAG_STYLE: Record<string, React.CSSProperties> = {
     done: { background: 'rgba(27,135,173,0.10)', color: '#1B87AD', borderColor: 'rgba(27,135,173,0.24)' },
@@ -802,28 +809,6 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                 : 'summary';
     const activeKey = peekKey ?? fallbackKey;
     const activeStage = stages.find((st) => st.key === activeKey) || null;
-    // 横向时间线当前阶段的小步（用户要求：进度条走到哪一步，就在条下方展开该步的小步骤；
-    // 环状百分比仍保留在详情区）
-    const activeSteps = (() => {
-        if (!activeStage) return [] as PipelineSubStep[];
-        const live = activeStage.key === runningStage?.key && !!runningNow;
-        let steps = live && s?.sub?.steps?.length
-            ? s.sub.steps
-            : ((s?.stage_subs?.[activeStage.key]?.steps || []).length
-                ? (s?.stage_subs?.[activeStage.key]?.steps || [])
-                : (stepsByStage[activeStage.key] || []));
-        steps = steps.filter((x) => x.state !== 'skipped');
-        if (!steps.length) {
-            // 已完成但任务没写 steps 的阶段（如分歧调和）用默认小步兜底
-            return fallbackDoneSteps(activeStage.key, activeStage.status);
-        }
-        if (activeStage.status === 'done') {
-            return steps.map((sp) => sp.state === 'running'
-                ? { ...sp, state: 'done' as const, percent: 100 } : sp);
-        }
-        return steps;
-    })();
-
     // 阶段快照里的 started/finished 是 UTC ISO；运行中的阶段用当前时间补终点
     const nowMs = Date.now();
     const stageDuration = (st?: PipelineStageState | null): number | null => {
@@ -964,7 +949,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         >
             <style>{`
                 /* 阶段时间线（2026-11-16 按原型）：圆点 + 连接线，点开临时查看 */
-                .pl-tl { display: flex; align-items: flex-start; gap: 2px; padding: 4px 2px 10px; overflow-x: auto; overflow-y: hidden; }
+                .pl-tl { display: flex; align-items: flex-start; gap: 2px; padding: 4px 2px 15px; overflow-x: auto; overflow-y: hidden; }
                 .pl-tl-item {
                     /* basis 0 + min-width：宽屏按等分撑满、不因分数宽度多出 1px 触发滚动条
                        （原来 basis 92px 在 1440 宽下八等分出现 .5px 溢出，底部会冒横条） */
@@ -997,10 +982,9 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                 .pl-tl-item::after {
                     content: ''; position: absolute; top: 20px;
                     left: calc(50% + 17px); right: calc(-50% + 17px);
-                    height: 2px; background: #E4ECF8; z-index: 2;
+                    height: 2px; background: var(--pl-line, #E4ECF8); z-index: 2;
                 }
                 .pl-tl-item:last-child::after { display: none; }
-                .pl-tl-item.done::after { background: rgba(27,135,173,0.34); }
                 .pl-tl-dot {
                     position: relative; z-index: 3; width: 26px; height: 26px;
                     border-radius: 50%; display: flex; align-items: center;
@@ -1076,7 +1060,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                 2026-11-17：与上方进度条拉开距离（mt-4），不然两条横条上下贴在一起 */}
             {stages.length > 0 && (
                 <div className="pl-tl mt-4">
-                    {stages.map((st) => {
+                    {stages.map((st, i) => {
                         const pendingGap = runningNow && !runningStage
                             ? stages.find((x) => x.status === 'pending') : null;
                         const shown = (st.status === 'running'
@@ -1084,8 +1068,14 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                             ? (stopping ? 'stopping' : (!runningNow ? 'cancelled' : 'running'))
                             : st.status;
                         const tone = DOT_TONE[shown] || DOT_TONE.pending;
+                        const next = stages[i + 1];
+                        const line = next
+                            ? `linear-gradient(90deg, ${lineInk(shown)} 0%, ${lineInk(shown)} 50%, `
+                                + `${lineInk(next.status)} 50%, ${lineInk(next.status)} 100%)`
+                            : undefined;
                         return (
                             <button type="button" key={st.key}
+                                    style={{ '--pl-line': line } as React.CSSProperties}
                                     /* 未走到的阶段不可点（2026-11-16）：还没开始就没有明细可看，
                                        点开只会是空的「等待前置阶段完成」，徒增困惑 */
                                     disabled={st.status === 'pending'}
@@ -1111,37 +1101,6 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                                     <span className="pl-tl-state">{STAGE_STATUS_TEXT[shown] || '待开始'}</span>
                                 </span>
                             </button>
-                        );
-                    })}
-                </div>
-            )}
-
-            {/* 当前阶段的小步展开（2026-12-02）：横向进度条走到哪一步，就在条下展示
-                该步的业务小步骤；环状百分比仍在下方详情区 */}
-            {activeStage && activeSteps.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-[#8A94AB]">{stageLabel(activeStage)} · 小步</span>
-                    {activeSteps.map((sp, i) => {
-                        const runningStep = sp.state === 'running';
-                        const done = sp.state === 'done';
-                        return (
-                            <span key={`${sp.key}-${i}`} title={sp.result || undefined}
-                                  className="inline-flex items-center gap-1 rounded-full border px-2 py-[1px] text-[11px]"
-                                  style={{
-                                      borderColor: runningStep ? 'rgba(91,141,239,0.45)'
-                                          : done ? 'rgba(27,135,173,0.24)' : 'rgba(91,141,239,0.16)',
-                                      background: runningStep ? 'rgba(91,141,239,0.12)'
-                                          : done ? 'rgba(27,135,173,0.07)' : 'rgba(255,255,255,0.6)',
-                                      color: runningStep ? '#2A57C6' : done ? '#1B87AD' : '#8A94AB',
-                                  }}>
-                                {runningStep ? <SyncOutlined spin className="text-[10px]" />
-                                    : done ? <CheckCircleOutlined className="text-[10px]" />
-                                        : <span className="h-[5px] w-[5px] rounded-full bg-[#C2C7CF]" />}
-                                {sp.label}
-                                {runningStep && typeof sp.percent === 'number' && (
-                                    <span className="tk-mono text-[10px] opacity-70">{Math.round(sp.percent)}%</span>
-                                )}
-                            </span>
                         );
                     })}
                 </div>
