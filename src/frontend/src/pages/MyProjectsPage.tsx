@@ -32,6 +32,7 @@ import { skeletonsApi, type SkeletonTemplate } from '../api/skeletons';
 import { PROJECT_STATUS, STALE_PUBLISHED_TAG, projectStatusOf as statusOf, statusChip } from '../shared/projectStatus';
 import { fmtSchedule, fmtScheduleFull } from '../shared/schedule';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
+import EllipsisTip from '../shared/EllipsisTip';
 import { UPLOAD_ACCEPT, UPLOAD_EXTS, UPLOAD_TYPE_LABEL, MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from '../features/builder/documents/uploadFormats';
 import Navbar from '../components/Layout/Navbar';
 import PageScroll from '../components/Layout/PageScroll';
@@ -99,41 +100,6 @@ const fmtDate = (v?: string | null) =>
 const fmtShortDate = (v?: string | null) =>
     v ? new Date(v).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }) : '—';
 
-
-/**
- * 单行截断文本 + 自定义悬浮提示：antd 列自带 ellipsis 的 title 是浏览器原生提示
- * （不可控样式、短文本也弹），项目名称/简介统一用它——只有真正溢出时才弹全文。
- */
-const EllipsisTip: React.FC<{
-    text?: string | null;
-    fallback?: string;
-    className?: string;
-    placement?: 'topLeft' | 'top' | 'topRight';
-    onClick?: React.MouseEventHandler<HTMLSpanElement>;
-}> = ({ text, fallback = '—', className, placement = 'top', onClick }) => {
-    const ref = useRef<HTMLSpanElement>(null);
-    const [hovered, setHovered] = useState(false);
-    const [overflow, setOverflow] = useState(false);
-    if (!text) return <span className={className}>{fallback}</span>;
-    return (
-        <Tooltip title={text} placement={placement}
-                 open={hovered && overflow}>
-            <span
-                ref={ref}
-                className={`block truncate ${className || ''}`}
-                onClick={onClick}
-                onMouseEnter={() => {
-                    const el = ref.current;
-                    setOverflow(!!el && el.scrollWidth > el.clientWidth + 1);
-                    setHovered(true);
-                }}
-                onMouseLeave={() => setHovered(false)}
-            >
-                {text}
-            </span>
-        </Tooltip>
-    );
-};
 
 const MyProjectsPage: React.FC = () => {
     const navigate = useNavigate();
@@ -943,7 +909,7 @@ const MyProjectsPage: React.FC = () => {
                                 ]}
                             />
                         )}
-                        <Button icon={<ApartmentOutlined />} onClick={() => navigate('/skeletons')}>
+                        <Button className="tk-soft-btn" icon={<ApartmentOutlined />} onClick={() => navigate('/skeletons')}>
                             骨架管理
                         </Button>
                         <Button

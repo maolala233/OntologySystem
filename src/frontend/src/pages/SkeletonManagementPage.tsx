@@ -6,18 +6,23 @@
  * 上传 JSON/Excel/CSV/TTL。列表显示规模与被多少项目使用。
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
-    Button, Card, Drawer, Empty, Form, Input, Modal, Popconfirm, Space, Spin, Table, Tabs, Tag, Tooltip, Upload,
+    Button, Drawer, Input, Modal, Popconfirm, Space, Table, Tabs, Upload,
 } from 'antd';
 import {
-    ArrowLeftOutlined, CloudUploadOutlined, CopyOutlined, DeleteOutlined, EditOutlined,
-    PlusOutlined, ReloadOutlined, WarningOutlined,
+    ApartmentOutlined, CloudUploadOutlined, ClusterOutlined, CopyOutlined, DeleteOutlined,
+    EditOutlined, NodeIndexOutlined, PlusOutlined, ProjectOutlined, QuestionCircleOutlined, ReloadOutlined, TagsOutlined,
 } from '@ant-design/icons';
 
 import Navbar from '../components/Layout/Navbar';
 import PageScroll from '../components/Layout/PageScroll';
 import TechHero from '../components/TechHero';
+import DecoConstellation from '../components/DecoConstellation';
+import {
+    Note, PageLoading, SectionHead, StatBand, TkTag, TONE_INK, type ConsoleTone,
+} from '../shared/consoleUi';
+import EllipsisTip from '../shared/EllipsisTip';
 import { message, notifyError } from '../shared/feedback';
 import { SkeletonTemplate, skeletonsApi } from '../api/skeletons';
 import SkeletonAssetEditor, {
@@ -32,10 +37,18 @@ const SOURCE_LABEL: Record<string, string> = {
     from_project: '从项目另存',
 };
 
+/** 来源标签语气：与站内 TKTag 同一组冷调色，不使用 antd 预设色 */
+const SOURCE_TONE: Record<string, ConsoleTone> = {
+    manual: 'brand',
+    import_json: 'violet',
+    import_file: 'cyan',
+    import_ttl: 'amber',
+    from_project: 'quiet',
+};
+
 const fmtDate = (v?: string | null) => (v ? v.slice(0, 16).replace('T', ' ') : '—');
 
 const SkeletonManagementPage: React.FC = () => {
-    const navigate = useNavigate();
     const [searchParams] = useSearchParams();
     const editOpenedRef = useRef(false);
     const [items, setItems] = useState<SkeletonTemplate[]>([]);
@@ -50,10 +63,21 @@ const SkeletonManagementPage: React.FC = () => {
     const [saving, setSaving] = useState(false);
     const [deleting, setDeleting] = useState<SkeletonTemplate | null>(null);
 
-    const breadcrumbs = useMemo(() => ([
-        { title: '我的项目', onClick: () => navigate('/my-projects') },
+    // 骨架管理是「我的项目」的二级页面：面包屑与项目详情页保持一致（首页 / 我的项目 / 当前页）
+    const breadcrumbs = [
+        { title: '首页', path: '/' },
+        { title: '我的项目', path: '/my-projects' },
         { title: '骨架管理' },
-    ]), [navigate]);
+    ];
+
+    // 指标带：全部骨架的类 / 关系 / 属性合计与被引用次数（客户端聚合，随列表同步）
+    const totals = useMemo(() => items.reduce((acc, it) => {
+        acc.classes += it.class_count || 0;
+        acc.relations += it.relation_count || 0;
+        acc.properties += it.property_count || 0;
+        acc.usage += it.usage_count || 0;
+        return acc;
+    }, { classes: 0, relations: 0, properties: 0, usage: 0 }), [items]);
 
     const load = async () => {
         setLoading(true);
@@ -216,51 +240,104 @@ const SkeletonManagementPage: React.FC = () => {
         }
     };
 
+    const handleSaveClick = () => {
+        if (tab === 'file') {
+            message.info('请在「上传文件」页签选择文件，或切回表格/JSON 后保存');
+            return;
+        }
+        void save();
+    };
+
     const columns = [
         {
-            title: '骨架', dataIndex: 'name',
+            title: '骨架', dataIndex: 'name', width: 320,
             render: (_: any, row: SkeletonTemplate) => (
-                <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                        <span className="truncate font-medium text-[#1F2A44]">{row.name}</span>
-                        <Tag style={{ marginInlineEnd: 0 }}>{SOURCE_LABEL[row.source || ''] || row.source || '手工'}</Tag>
-                        {row.usage_count > 0 && (
-                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>被 {row.usage_count} 个项目使用</Tag>
-                        )}
-                    </div>
-                    {row.description && (
-                        <div className="mt-0.5 truncate text-[12px] text-[#8A94AB]">{row.description}</div>
+                <div className="flex min-w-0 items-center gap-2">
+                    <span
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[13px]"
+                        style={{ background: 'rgba(91,141,239,0.10)', color: '#2A57C6' }}
+                    >
+                        <ApartmentOutlined />
+                    </span>
+                    <EllipsisTip
+                        text={row.name}
+                        className="min-w-0 max-w-[180px] text-[13px] font-semibold text-[#1F2A44] cursor-default"
+                    />
+                    <TkTag tone={SOURCE_TONE[row.source || ''] || 'quiet'}>
+                        {SOURCE_LABEL[row.source || ''] || row.source || '手工'}
+                    </TkTag>
+                    {row.usage_count > 0 && (
+                        <TkTag tone="brand" mono>{row.usage_count} 项目</TkTag>
                     )}
                 </div>
             ),
         },
         {
-            title: '规模', width: 190,
-            render: (_: any, row: SkeletonTemplate) => (
-                <span className="text-[12px] text-[#52607A]">
-                    <b style={{ color: '#2F62D8' }}>{row.class_count}</b> 类 ·{' '}
-                    <b style={{ color: '#0E8A6D' }}>{row.relation_count}</b> 关系 ·{' '}
-                    <b style={{ color: '#B8790F' }}>{row.property_count}</b> 属性
-                </span>
+            /* 说明独立成列（与「知识域管理」描述列一致）：单行截断，
+               首列不再承担两行内容，整张表的行高因此收紧 */
+            title: '说明', dataIndex: 'description',
+            ellipsis: { showTitle: false },
+            onHeaderCell: () => ({ title: '' }),
+            render: (v?: string) => (
+                <EllipsisTip text={v} fallback="—" className="text-[12.5px] text-[#66738F] cursor-default" />
             ),
         },
-        { title: '更新时间', dataIndex: 'updated_at', width: 150, render: (v: string) => fmtDate(v) },
         {
-            title: '操作', width: 190,
+            /* 定宽的短内容列居中（与「我的项目」列表同一约定）：
+               左对齐会在列右侧留下大块空白，只有「骨架 / 说明」这类文本列保持左对齐 */
+            title: '规模', width: 260, align: 'center' as const,
             render: (_: any, row: SkeletonTemplate) => (
-                <Space size={2}>
+                <div className="flex items-center justify-center gap-2.5">
+                    {[
+                        { value: row.class_count, label: '类', color: TONE_INK.violet },
+                        { value: row.relation_count, label: '关系', color: TONE_INK.cyan },
+                        { value: row.property_count, label: '属性', color: TONE_INK.amber },
+                    ].map((it, i) => (
+                        <span
+                            key={it.label}
+                            className={`flex items-baseline gap-1 whitespace-nowrap ${i > 0 ? 'border-l border-[rgba(91,141,239,0.14)] pl-2.5' : ''}`}
+                        >
+                            <b className="tk-mono text-[13.5px] font-semibold" style={{ color: it.color }}>{it.value}</b>
+                            <span className="text-[11px] text-[#8A94AB]">{it.label}</span>
+                        </span>
+                    ))}
+                </div>
+            ),
+        },
+        {
+            title: '更新时间', dataIndex: 'updated_at', width: 150, align: 'center' as const,
+            render: (v: string) => <span className="tk-mono text-[12px] text-[#8A94AB]">{fmtDate(v)}</span>,
+        },
+        {
+            /* 三个链接按钮（编辑 / 创建副本 / 删除）合计约 226px，
+               居中后左右各留约 17px 呼吸；列宽留足内边距，避免内容顶出单元格 */
+            title: '操作', width: 260, align: 'center' as const,
+            render: (_: any, row: SkeletonTemplate) => (
+                <Space size={0}>
                     <Button size="small" type="link" icon={<EditOutlined />} onClick={() => void openEdit(row)}>
                         编辑
                     </Button>
-                    <Button size="small" type="link" icon={<CopyOutlined />} onClick={() => void duplicate(row)}>
-                        复制
-                    </Button>
                     <Popconfirm
-                        title="删除这个骨架？"
+                        title={`确认创建「${row.name}」的副本？`}
+                        description={`将复制一份独立的骨架资产，类、关系、属性完整保留，默认命名为「${row.name} 副本」；原骨架和正在使用它的项目不受影响。`}
+                        okText="创建副本" cancelText="取消"
+                        icon={<QuestionCircleOutlined style={{ color: '#2A57C6' }} />}
+                        placement="topRight"
+                        styles={{ body: { maxWidth: 380 } }}
+                        onConfirm={() => void duplicate(row)}
+                    >
+                        <Button size="small" type="link" icon={<CopyOutlined />}>
+                            创建副本
+                        </Button>
+                    </Popconfirm>
+                    <Popconfirm
+                        title={`确认删除「${row.name}」？`}
                         description={row.usage_count > 0
-                            ? `有 ${row.usage_count} 个项目在用；删除后它们会保留快照继续可用，但不能再重新应用该骨架。`
-                            : '删除后不可恢复。'}
+                            ? `该骨架正被 ${row.usage_count} 个项目使用。删除后这些项目仍保留已应用的骨架快照、可以继续构建，但不能再次应用或编辑这个骨架。`
+                            : '删除后不可恢复，骨架中的类、关系、属性定义会一并删除。'}
                         okText="删除" cancelText="取消" okButtonProps={{ danger: true }}
+                        placement="topRight"
+                        styles={{ body: { maxWidth: 380 } }}
                         onConfirm={() => void doDelete(row)}
                     >
                         <Button size="small" type="link" danger icon={<DeleteOutlined />}>删除</Button>
@@ -271,7 +348,7 @@ const SkeletonManagementPage: React.FC = () => {
     ];
 
     return (
-        <div className="flex h-full flex-col">
+        <div className="flex h-full flex-col app-canvas">
             <Navbar breadcrumbs={breadcrumbs} />
             <PageScroll>
                 <TechHero
@@ -282,134 +359,239 @@ const SkeletonManagementPage: React.FC = () => {
                     showConstellation={items.length > 0}
                     actions={(
                         <Space>
-                            <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>刷新</Button>
-                            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新建骨架</Button>
+                            <Button className="tk-soft-btn" icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+                                刷新
+                            </Button>
+                            <Button type="primary" className="tk-primary-btn" icon={<PlusOutlined />} onClick={openCreate}>
+                                新建骨架
+                            </Button>
                         </Space>
                     )}
                 />
-                <Card size="small" style={{ marginTop: 16 }}>
-                    {loading && items.length === 0 ? (
-                        <div className="flex justify-center py-16"><Spin /></div>
-                    ) : items.length === 0 ? (
-                        <Empty description="还没有骨架">
-                            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新建第一个骨架</Button>
-                        </Empty>
-                    ) : (
-                        <Table size="small" rowKey="id" dataSource={items} columns={columns as any}
-                               pagination={false} />
-                    )}
-                </Card>
+
+                {/* 指标带：与「我的项目 / 知识域管理」同一件面板装饰语言——
+                    发光圆点 + 彩色等宽数字 + 竖线分列 */}
+                <StatBand
+                    className="mb-3"
+                    items={[
+                        { label: '骨架总数', value: items.length, tone: 'brand', icon: <ApartmentOutlined />, hint: '可复用的 TBox 资产' },
+                        { label: '类', value: totals.classes, tone: 'violet', icon: <ClusterOutlined />, hint: '全部骨架合计' },
+                        { label: '关系', value: totals.relations, tone: 'cyan', icon: <NodeIndexOutlined />, hint: '全部骨架合计' },
+                        { label: '属性', value: totals.properties, tone: 'amber', icon: <TagsOutlined />, hint: '全部骨架合计' },
+                        { label: '引用项目', value: totals.usage, tone: 'quiet', icon: <ProjectOutlined />, hint: '应用过骨架的项目数' },
+                    ]}
+                />
+
+                {loading && items.length === 0 ? (
+                    <PageLoading hint="正在加载骨架…" />
+                ) : items.length === 0 ? (
+                    /* 空态不画表格：白色表头 + 占位单元格在浅蓝画布上太突兀，
+                       改成一张带星座线稿的冷调面板（与构建面板的空态同一套语言） */
+                    <div
+                        className="surface-card relative overflow-hidden"
+                        style={{
+                            background:
+                                'radial-gradient(520px 220px at 50% 0%, rgba(91,141,239,0.12), transparent 70%),'
+                                + 'linear-gradient(150deg, #FBFDFF 0%, #F3F8FF 60%, #EEF5FE 100%)',
+                        }}
+                    >
+                        <DecoConstellation
+                            id="skel-empty"
+                            className="pointer-events-none absolute -bottom-8 -right-6 h-[150px] w-[420px] opacity-60"
+                            style={{ transform: 'scaleY(-1)' }}
+                        />
+                        <div className="relative flex flex-col items-center justify-center px-4 py-16 text-center">
+                            <span
+                                className="flex h-14 w-14 items-center justify-center rounded-2xl text-[22px] text-[#2F62D8]"
+                                style={{ background: 'linear-gradient(135deg, rgba(91,141,239,0.16), rgba(139,92,246,0.10))' }}
+                            >
+                                <ApartmentOutlined />
+                            </span>
+                            <div className="mt-3 text-[14px] font-semibold text-[#0F172A]">还没有骨架</div>
+                            <div className="mt-1 max-w-[640px] text-[12.5px] leading-5 text-[#66738F]">
+                                骨架是可复用的 TBox 资产：类、关系、属性一次定义，新建项目时直接选用，构建会跳过骨架提炼。
+                            </div>
+                            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                                <Button type="primary" className="tk-primary-btn" icon={<PlusOutlined />} onClick={openCreate}>
+                                    新建第一个骨架
+                                </Button>
+                                <Button className="tk-soft-btn" onClick={() => { openCreate(); setTab('file'); }}>
+                                    从文件导入
+                                </Button>
+                            </div>
+                        </div>
+                    </div>
+                ) : (
+                    /* 冷蓝表体：与「我的项目 / 知识域管理」列表同一套表头、行 hover 与首末列呼吸 */
+                    <div className="surface-card tk-table">
+                        <Table
+                            size="middle"
+                            rowKey="id"
+                            dataSource={items}
+                            columns={columns as any}
+                            /* 窄屏（<960）横向滚动，宽屏仍铺满卡片 */
+                            scroll={{ x: 960 }}
+                            pagination={{
+                                pageSize: 10,
+                                showSizeChanger: false,
+                                showTotal: (t) => `共 ${t} 个骨架`,
+                            }}
+                        />
+                    </div>
+                )}
             </PageScroll>
 
             <Drawer
-                title={editing ? `编辑骨架 · ${editing.name}` : '新建骨架'}
-                width={900}
+                title={(
+                    <span className="flex min-w-0 items-center gap-2">
+                        <span
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[13px]"
+                            style={{ background: 'rgba(91,141,239,0.10)', color: '#2A57C6' }}
+                        >
+                            <ApartmentOutlined />
+                        </span>
+                        <span className="truncate">{editing ? `编辑骨架 · ${editing.name}` : '新建骨架'}</span>
+                    </span>
+                )}
+                width={920}
                 open={drawerOpen}
                 onClose={() => setDrawerOpen(false)}
-                extra={(
-                    <Space>
-                        <Button onClick={() => setDrawerOpen(false)}>取消</Button>
-                        <Button type="primary" loading={saving} onClick={() => {
-                            if (tab === 'file') {
-                                message.info('请在「上传文件」页签选择文件，或切回表格/JSON 后保存');
-                                return;
-                            }
-                            void save();
-                        }}>
-                            保存骨架
-                        </Button>
-                    </Space>
+                styles={{ header: { padding: '10px 24px' }, body: { padding: '14px 24px 12px' } }}
+                footer={(
+                    <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                        <span className="text-[12.5px] text-[#8A94AB]">保存后可在新建项目时选用</span>
+                        <Space>
+                            <Button onClick={() => setDrawerOpen(false)}>取消</Button>
+                            <Button type="primary" loading={saving} onClick={handleSaveClick}>保存骨架</Button>
+                        </Space>
+                    </div>
                 )}
             >
-                <div className="mb-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-                    <div>
-                        <div className="mb-1 text-[12px] text-[#52607A]">骨架名称</div>
-                        <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="如 销售合同骨架" />
-                    </div>
-                    <div className="md:col-span-2">
-                        <div className="mb-1 text-[12px] text-[#52607A]">说明（可选）</div>
-                        <Input value={description} onChange={(e) => setDescription(e.target.value)}
-                               placeholder="这个骨架适用的业务范围" />
-                    </div>
+                <div className="tk-controls space-y-3">
+                    <Note tone="quiet">
+                        <div className="text-[12.5px] text-[#52607A]">
+                            骨架是可复用的 TBox 资产：<span className="tk-note-title">类、关系、属性</span>（名称 + 数据类型 + 枚举 + 必填）。
+                            项目新建或切换骨架时直接选用，构建会跳过骨架提炼、实例严格按骨架生成。
+                        </div>
+                    </Note>
+
+                    {/* 抽屉内分区卡：在冷白纸面里再压一层极淡的冷蓝（右上柔光 + 底部冷白渐变），
+                        与抽屉主背景拉开层次，又不至于像「表单弹窗」那样整块压蓝 */}
+                    <section
+                        className="surface-card p-4"
+                        style={{
+                            background:
+                                'radial-gradient(260px 140px at 100% 0%, rgba(91,141,239,0.10), transparent 72%),'
+                                + 'linear-gradient(180deg, #FFFFFF 0%, #F7FAFF 100%)',
+                        }}
+                    >
+                        <SectionHead title="基本信息" hint="名称必填，说明可选" />
+                        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+                            <div>
+                                <span className="tk-field-label">骨架名称</span>
+                                <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="如 销售合同骨架" />
+                            </div>
+                            <div className="md:col-span-2">
+                                <span className="tk-field-label">说明（可选）</span>
+                                <Input value={description} onChange={(e) => setDescription(e.target.value)}
+                                       placeholder="这个骨架适用的业务范围" />
+                            </div>
+                        </div>
+                    </section>
+
+                    <section>
+                        <SectionHead
+                            title="骨架结构"
+                            hint="在线编辑 / 粘贴 JSON / 上传文件，三种方式任选其一"
+                            className="mb-2"
+                        />
+                        <Tabs
+                            activeKey={tab}
+                            onChange={(k) => setTab(k as any)}
+                            items={[
+                                {
+                                    key: 'table',
+                                    label: '在线编辑',
+                                    children: (
+                                        <div>
+                                            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs text-[#8A94AB]">
+                                                <span className="tk-chip tk-chip--quiet">类 → 关系 → 属性</span>
+                                                <span>分开编辑；属性按「名称 + 数据类型 + 枚举值 + 必填」定义，保存后可在新建项目时选用。</span>
+                                            </div>
+                                            <SkeletonAssetEditor value={editor} onChange={setEditor} />
+                                        </div>
+                                    ),
+                                },
+                                {
+                                    key: 'paste',
+                                    label: '粘贴 JSON',
+                                    children: (
+                                        <div>
+                                            <div className="mb-2 text-xs text-[#8A94AB]">
+                                                粘贴大模型生成的骨架 JSON（classes / object_properties / datatype_properties）。
+                                            </div>
+                                            <Input.TextArea rows={16} value={jsonText}
+                                                            onChange={(e) => setJsonText(e.target.value)}
+                                                            placeholder={'{"classes":[{"label":"合同","definition":"法律合同","properties":[{"name":"金额","data_type":"float"}]}],"object_properties":[]}'}
+                                                            style={{ fontFamily: 'monospace', fontSize: 12 }} />
+                                        </div>
+                                    ),
+                                },
+                                {
+                                    key: 'file',
+                                    label: '上传文件',
+                                    children: (
+                                        <div>
+                                            <Note className="mb-2">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span>支持 JSON（大模型契约）、Excel/CSV（元素类型 / 名称 / 父类 / 目标类 / 属性类型）、TTL/OWL。</span>
+                                                    <Space size={6}>
+                                                        <Button size="small" className="tk-soft-btn" onClick={() => void downloadJsonTemplate()}>
+                                                            下载 JSON 模板
+                                                        </Button>
+                                                        <Button size="small" className="tk-soft-btn" onClick={() => void downloadXlsxTemplate()}>
+                                                            下载 Excel 模板
+                                                        </Button>
+                                                    </Space>
+                                                </div>
+                                            </Note>
+                                            <div className="mb-2 text-xs text-[#8A94AB]">
+                                                模板内含“客户 / 账户 / 持有”示例；按同样列名填写后上传即可。名称留空时用文件名。
+                                            </div>
+                                            <Upload.Dragger accept=".json,.csv,.tsv,.xlsx,.xlsm,.ttl,.owl,.rdf,.n3,.nt,.jsonld"
+                                                            maxCount={1}
+                                                            beforeUpload={(f) => { void uploadFile(f as File); return false; }}
+                                                            fileList={[]}>
+                                                <p className="ant-upload-drag-icon"><CloudUploadOutlined /></p>
+                                                <p className="ant-upload-text">点击或拖入骨架文件</p>
+                                                <p className="ant-upload-hint">不超过 8MB；导入后可在列表中继续编辑</p>
+                                            </Upload.Dragger>
+                                        </div>
+                                    ),
+                                },
+                            ]}
+                        />
+                    </section>
                 </div>
-                <Tabs
-                    activeKey={tab}
-                    onChange={(k) => setTab(k as any)}
-                    items={[
-                        {
-                            key: 'table',
-                            label: '在线编辑',
-                            children: (
-                                <div>
-                                    <div className="mb-2 text-xs" style={{ color: '#8A94AB' }}>
-                                        类 → 关系 → 属性分开编辑；属性按「名称 + 数据类型 + 枚举值 + 必填」定义。
-                                        保存后可在新建项目时选用。
-                                    </div>
-                                    <SkeletonAssetEditor value={editor} onChange={setEditor} />
-                                </div>
-                            ),
-                        },
-                        {
-                            key: 'paste',
-                            label: '粘贴 JSON',
-                            children: (
-                                <div>
-                                    <div className="mb-2 text-xs" style={{ color: '#8A94AB' }}>
-                                        粘贴大模型生成的骨架 JSON（classes / object_properties / datatype_properties）。
-                                    </div>
-                                    <Input.TextArea rows={16} value={jsonText}
-                                                    onChange={(e) => setJsonText(e.target.value)}
-                                                    placeholder={'{"classes":[{"label":"合同","definition":"法律合同","properties":[{"name":"金额","data_type":"float"}]}],"object_properties":[]}'}
-                                                    style={{ fontFamily: 'monospace', fontSize: 12 }} />
-                                </div>
-                            ),
-                        },
-                        {
-                            key: 'file',
-                            label: '上传文件',
-                            children: (
-                                <div>
-                                    <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" style={{ color: '#8A94AB' }}>
-                                        <span>支持 JSON（大模型契约）、Excel/CSV（元素类型/名称/父类/目标类/属性类型）、TTL/OWL。</span>
-                                        <Button size="small" onClick={() => void downloadJsonTemplate()}>下载 JSON 模板</Button>
-                                        <Button size="small" onClick={() => void downloadXlsxTemplate()}>下载 Excel 模板</Button>
-                                    </div>
-                                    <div className="mb-2 text-xs" style={{ color: '#8A94AB' }}>
-                                        模板内含“客户/账户/持有”示例；按同样列名填写后上传即可。名称留空时用文件名。
-                                    </div>
-                                    <Upload.Dragger accept=".json,.csv,.tsv,.xlsx,.xlsm,.ttl,.owl,.rdf,.n3,.nt,.jsonld"
-                                                    maxCount={1}
-                                                    beforeUpload={(f) => { void uploadFile(f as File); return false; }}
-                                                    fileList={[]}>
-                                        <p className="ant-upload-drag-icon"><CloudUploadOutlined /></p>
-                                        <p className="ant-upload-text">点击或拖入骨架文件</p>
-                                        <p className="ant-upload-hint">不超过 8MB；导入后可在列表中继续编辑</p>
-                                    </Upload.Dragger>
-                                </div>
-                            ),
-                        },
-                    ]}
-                />
             </Drawer>
 
             <Modal
-                title="该骨架正被项目使用"
+                title="确认删除正在使用的骨架？"
                 open={!!deleting}
                 onCancel={() => setDeleting(null)}
                 okText="仍然删除（项目保留快照）"
                 okButtonProps={{ danger: true }}
                 onOk={() => deleting && void doDelete(deleting, true)}
             >
-                <div className="flex items-start gap-2 text-sm">
-                    <WarningOutlined className="mt-0.5" style={{ color: '#B8790F' }} />
-                    <div>
-                        骨架「{deleting?.name}」被 {deleting?.usage_count} 个项目引用。删除后：
+                <Note tone="amber">
+                    <div className="text-[13px] text-[#3D4B66]">
+                        骨架「<b>{deleting?.name}</b>」正被 <b className="tk-mono">{deleting?.usage_count}</b> 个项目使用。删除后：
                         <ul className="mt-1 list-disc pl-5 text-[12.5px] text-[#52607A]">
-                            <li>这些项目已应用的骨架快照仍然有效，可以继续构建；</li>
-                            <li>但项目不能再"重新应用"这个骨架，也不能在骨架管理里继续编辑它。</li>
+                            <li>这些项目会保留已应用的骨架快照，可以继续构建；</li>
+                            <li>但不能再重新应用或编辑这个骨架。</li>
                         </ul>
                     </div>
-                </div>
+                </Note>
             </Modal>
         </div>
     );

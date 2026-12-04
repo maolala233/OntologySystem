@@ -262,7 +262,7 @@ const SkeletonEditorDrawer: React.FC<Props> = ({  open, projectId, nodes, edges,
       ),
     },
     {
-      title: '起点类 (domain)', dataIndex: 'domain', width: 190,
+      title: '起点类 (domain)', dataIndex: 'domain',
       render: (_: any, row: RelRow) => (
         <Select size="small" showSearch style={{ width: '100%' }} placeholder="选择类"
                 value={row.domain || undefined} options={classOptions}
@@ -270,7 +270,7 @@ const SkeletonEditorDrawer: React.FC<Props> = ({  open, projectId, nodes, edges,
       ),
     },
     {
-      title: '终点类 (range)', dataIndex: 'range', width: 190,
+      title: '终点类 (range)', dataIndex: 'range',
       render: (_: any, row: RelRow) => (
         <Select size="small" showSearch style={{ width: '100%' }} placeholder="选择类"
                 value={row.range || undefined} options={classOptions}
@@ -322,7 +322,7 @@ const SkeletonEditorDrawer: React.FC<Props> = ({  open, projectId, nodes, edges,
               <>
                 <Table size="small" rowKey="key" pagination={false}
                        dataSource={classRows} columns={classColumns as any}
-                       scroll={{ y: 420, x: 760 }} />
+                       scroll={{ x: 760 }} />
                 <Button className="mt-2" type="dashed" icon={<PlusOutlined />} onClick={addClass}>
                   添加类
                 </Button>
@@ -336,7 +336,7 @@ const SkeletonEditorDrawer: React.FC<Props> = ({  open, projectId, nodes, edges,
               <>
                 <Table size="small" rowKey="key" pagination={false}
                        dataSource={relRows} columns={relColumns as any}
-                       scroll={{ y: 420, x: 640 }} />
+                       scroll={{ x: 640 }} />
                 <Button className="mt-2" type="dashed" icon={<PlusOutlined />} onClick={addRel}>
                   添加关系
                 </Button>

@@ -173,7 +173,8 @@ const AppLayout: React.FC = () => {
     // 资产中心的图谱详情 /asset-center/:id 同理继续高亮「资产中心」（2026-11-25）
     const selectedMenuKey = (() => {
         const path = location.pathname;
-        if (path === '/my-projects' || path.startsWith('/projects/') || path.startsWith('/ontology-builder/')) {
+        if (path === '/my-projects' || path === '/skeletons'
+            || path.startsWith('/projects/') || path.startsWith('/ontology-builder/')) {
             return '/my-projects';
         }
         if (path === '/asset-center' || path.startsWith('/asset-center/')) return '/asset-center';

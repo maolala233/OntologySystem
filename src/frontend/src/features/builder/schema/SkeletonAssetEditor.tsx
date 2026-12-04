@@ -5,9 +5,11 @@
  * 分开编辑（不再用「名称:类型」文本）；关系用 domain/range 下拉，选项实时来自类表。
  * 组件只负责编辑，保存由调用方决定（新建/更新骨架资产）。
  */
-import React, { useEffect, useMemo, useState } from 'react';
-import { Button, Input, Modal, Select, Switch, Table, Tabs, Tag, Tooltip } from 'antd';
+import React, { useMemo, useState } from 'react';
+import { Button, Input, Modal, Popconfirm, Select, Switch, Table, Tabs, Tooltip } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
+
+import { Note, TkTag } from '../../../shared/consoleUi';
 
 export interface EditorProperty {
     name: string;
@@ -200,7 +202,7 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
                 const types = Array.from(new Set(row.properties.map((p) => p.data_type)));
                 return (
                     <div className="flex items-center gap-1.5">
-                        <Button size="small" onClick={() => openProps(row)} disabled={readonly}>
+                        <Button size="small" className="tk-soft-btn" onClick={() => openProps(row)} disabled={readonly}>
                             {row.properties.length} 个属性
                         </Button>
                         {types.length > 0 && (
@@ -216,12 +218,49 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
         },
         {
             title: '', width: 44,
-            render: (_: any, row: EditorClass) => (
-                <Button type="text" size="small" danger icon={<DeleteOutlined />} disabled={readonly}
-                        onClick={() => onChange({
-                            ...value, classes: value.classes.filter((c) => c.key !== row.key),
-                        })} />
-            ),
+            render: (_: any, row: EditorClass) => {
+                // 行删除只改编辑态，保存才落库：普通行直接删，仅当类被关系/子类引用时
+                // 才弹确认（否则保存校验会报「引用不在类清单中」，用户不知道原因）
+                const label = row.label.trim();
+                const relRefs = label
+                    ? value.relations.filter((r) => r.domain === label || r.range === label).length
+                    : 0;
+                const childRefs = label
+                    ? value.classes.filter((c) => c.key !== row.key && c.parents.includes(label)).length
+                    : 0;
+                const propCount = row.properties.length;
+                const remove = () => onChange({
+                    ...value, classes: value.classes.filter((c) => c.key !== row.key),
+                });
+                const removeButton = (onClick?: () => void) => (
+                    <Button type="text" size="small" danger icon={<DeleteOutlined />}
+                            disabled={readonly} onClick={onClick} />
+                );
+                if (readonly) return removeButton();
+                if (relRefs > 0 || childRefs > 0) {
+                    const parts = [
+                        relRefs > 0 ? `${relRefs} 条关系引用了它` : '',
+                        childRefs > 0 ? `${childRefs} 个子类以它为父类` : '',
+                    ].filter(Boolean).join('，');
+                    return (
+                        <Popconfirm
+                            title="移除这个类？"
+                            description={`${parts}。移除后需要先调整这些引用才能保存。`}
+                            okText="移除" cancelText="取消" okButtonProps={{ danger: true }}
+                            onConfirm={remove}
+                        >
+                            {removeButton()}
+                        </Popconfirm>
+                    );
+                }
+                return (
+                    <Tooltip title={propCount > 0
+                        ? `移除这个类（含 ${propCount} 个属性；保存后生效）`
+                        : '移除这个类（保存后生效）'}>
+                        {removeButton(remove)}
+                    </Tooltip>
+                );
+            },
         },
     ];
 
@@ -234,7 +273,7 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
             ),
         },
         {
-            title: '起点类 (domain)', dataIndex: 'domain', width: 200,
+            title: '起点类 (domain)', dataIndex: 'domain',
             render: (_: any, row: EditorRelation) => (
                 <Select size="small" showSearch style={{ width: '100%' }} placeholder="选择类"
                         disabled={readonly} value={row.domain || undefined} options={classOptions}
@@ -242,7 +281,7 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
             ),
         },
         {
-            title: '终点类 (range)', dataIndex: 'range', width: 200,
+            title: '终点类 (range)', dataIndex: 'range',
             render: (_: any, row: EditorRelation) => (
                 <Select size="small" showSearch style={{ width: '100%' }} placeholder="选择类"
                         disabled={readonly} value={row.range || undefined} options={classOptions}
@@ -251,12 +290,17 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
         },
         {
             title: '', width: 44,
-            render: (_: any, row: EditorRelation) => (
-                <Button type="text" size="small" danger icon={<DeleteOutlined />} disabled={readonly}
-                        onClick={() => onChange({
-                            ...value, relations: value.relations.filter((r) => r.key !== row.key),
-                        })} />
-            ),
+            render: (_: any, row: EditorRelation) => {
+                const removeButton = (
+                    <Button type="text" size="small" danger icon={<DeleteOutlined />} disabled={readonly}
+                            onClick={() => onChange({
+                                ...value, relations: value.relations.filter((r) => r.key !== row.key),
+                            })} />
+                );
+                return readonly
+                    ? removeButton
+                    : <Tooltip title="移除这条关系（保存后生效）">{removeButton}</Tooltip>;
+            },
         },
     ];
 
@@ -313,9 +357,11 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
         {
             title: '', width: 44,
             render: (_: any, _row: EditorProperty, idx: number) => (
-                <Button type="text" size="small" danger icon={<DeleteOutlined />}
-                        onClick={() => setPropsModal((m) => (m
-                            ? { ...m, rows: m.rows.filter((_, i) => i !== idx) } : m))} />
+                <Tooltip title="移除这个属性（点「确定」后生效）">
+                    <Button type="text" size="small" danger icon={<DeleteOutlined />}
+                            onClick={() => setPropsModal((m) => (m
+                                ? { ...m, rows: m.rows.filter((_, i) => i !== idx) } : m))} />
+                </Tooltip>
             ),
         },
     ];
@@ -328,12 +374,14 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
                         key: 'classes',
                         label: `类（${value.classes.filter((c) => c.label.trim()).length}）`,
                         children: (
-                            <>
-                                <Table size="small" rowKey="key" pagination={false}
-                                       dataSource={value.classes} columns={classColumns as any}
-                                       scroll={{ y: 380, x: 820 }} />
+                            <div className="tk-controls">
+                                <div className="surface-card tk-table !rounded-xl">
+                                    <Table size="middle" rowKey="key" pagination={false}
+                                           dataSource={value.classes} columns={classColumns as any}
+                                           scroll={{ x: 820 }} />
+                                </div>
                                 {!readonly && (
-                                    <Button className="mt-2" type="dashed" icon={<PlusOutlined />}
+                                    <Button className="tk-soft-btn tk-soft-btn-dashed mt-2" icon={<PlusOutlined />}
                                             onClick={() => onChange({
                                                 ...value,
                                                 classes: [...value.classes, {
@@ -344,19 +392,21 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
                                         添加类
                                     </Button>
                                 )}
-                            </>
+                            </div>
                         ),
                     },
                     {
                         key: 'relations',
                         label: `关系（${value.relations.filter((r) => r.label.trim()).length}）`,
                         children: (
-                            <>
-                                <Table size="small" rowKey="key" pagination={false}
-                                       dataSource={value.relations} columns={relationColumns as any}
-                                       scroll={{ y: 380, x: 660 }} />
+                            <div className="tk-controls">
+                                <div className="surface-card tk-table !rounded-xl">
+                                    <Table size="middle" rowKey="key" pagination={false}
+                                           dataSource={value.relations} columns={relationColumns as any}
+                                           scroll={{ x: 660 }} />
+                                </div>
                                 {!readonly && (
-                                    <Button className="mt-2" type="dashed" icon={<PlusOutlined />}
+                                    <Button className="tk-soft-btn tk-soft-btn-dashed mt-2" icon={<PlusOutlined />}
                                             onClick={() => onChange({
                                                 ...value,
                                                 relations: [...value.relations, {
@@ -366,7 +416,7 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
                                         添加关系
                                     </Button>
                                 )}
-                            </>
+                            </div>
                         ),
                     },
                 ]}
@@ -379,26 +429,31 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
                 onOk={saveProps}
                 okText="确定"
                 width={720}
+                className="tk-form-compact"
             >
-                <div className="mb-2 text-xs" style={{ color: '#8A94AB' }}>
+                <Note tone="quiet" className="mb-3">
                     属性名与数据类型分开设置；枚举类型补充可选值，勾选必填后构建时会校验缺失。
-                </div>
-                <Table size="small" rowKey={(_: any, i?: number) => String(i)} pagination={false}
-                       dataSource={propsModal?.rows || []} columns={propColumns as any} />
-                <Button className="mt-2" type="dashed" icon={<PlusOutlined />}
-                        onClick={() => setPropsModal((m) => (m
-                            ? { ...m, rows: [...m.rows, { name: '', data_type: 'string' }] } : m))}>
-                    添加属性
-                </Button>
-                {propsModal && propsModal.rows.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1">
-                        {propsModal.rows.map((p) => (
-                            <Tag key={p.name + p.data_type} style={{ marginInlineEnd: 0 }}>
-                                {p.name || '（未命名）'} · {p.data_type}{p.required ? ' · 必填' : ''}
-                            </Tag>
-                        ))}
+                </Note>
+                <div className="tk-controls">
+                    <div className="surface-card tk-table !rounded-xl">
+                        <Table size="middle" rowKey={(_: any, i?: number) => String(i)} pagination={false}
+                               dataSource={propsModal?.rows || []} columns={propColumns as any} />
                     </div>
-                )}
+                    <Button className="tk-soft-btn tk-soft-btn-dashed mt-2" icon={<PlusOutlined />}
+                            onClick={() => setPropsModal((m) => (m
+                                ? { ...m, rows: [...m.rows, { name: '', data_type: 'string' }] } : m))}>
+                        添加属性
+                    </Button>
+                    {propsModal && propsModal.rows.length > 0 && (
+                        <div className="mt-3 flex flex-wrap gap-1.5">
+                            {propsModal.rows.map((p, i) => (
+                                <TkTag key={`${p.name}-${i}`} tone={p.required ? 'brand' : 'quiet'} mono>
+                                    {p.name || '（未命名）'} · {p.data_type}{p.required ? ' · 必填' : ''}
+                                </TkTag>
+                            ))}
+                        </div>
+                    )}
+                </div>
             </Modal>
         </>
     );
