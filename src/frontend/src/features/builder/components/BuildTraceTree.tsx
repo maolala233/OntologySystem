@@ -6,7 +6,7 @@
  * 不再把所有阶段一次性铺开。
  */
 import React, { useState } from 'react';
-import { Popover, Tag, Spin } from 'antd';
+import { Popover, Spin } from 'antd';
 import {
     CheckCircleFilled, CloseCircleFilled, LoadingOutlined, MinusCircleOutlined,
     RightOutlined,
@@ -15,7 +15,7 @@ import type {
     AiActionItem, AiActionsPayload, PipelineStageState, PipelineSubStep, StepDetails,
 } from '../../../api/pipeline';
 import { pipelineApi } from '../../../api/pipeline';
-import { fallbackDoneSteps } from './traceSteps';
+import { resolveStageSteps } from './traceSteps';
 
 const ACTION_STAGE: Record<string, string> = {
     merge: 'resolution',
@@ -29,11 +29,6 @@ const ACTION_STEP_FALLBACK: Record<string, string> = {
     schema: 'write',
     rule: 'scan',
     conflict: 'materialize',
-};
-
-const STATUS_TEXT: Record<string, string> = {
-    done: '完成', running: '进行中', pending: '待开始', skipped: '已跳过',
-    failed: '失败', cancelled: '已中止',
 };
 
 const BADGE_STYLE: Record<string, string> = {
@@ -106,19 +101,15 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
     const stage = stages.find((s) => s.key === stageKey);
     if (!stage) return null;
 
-    const live = stage.status === 'running';
-    let steps = (serverSteps?.length
-        ? serverSteps
-        : (live && currentSteps?.length
-            ? currentSteps
-            : (stepsByStage[stage.key] || []))).filter((x) => x.state !== 'skipped');
-    // 阶段已完成但子任务没写 steps（如分歧调和）：用默认业务小步兜底，
-    // 不能显示"正在准备…"（2026-12-03 用户反馈）
-    if (!steps.length) steps = fallbackDoneSteps(stage.key, stage.status);
-    if (stage.status === 'done') {
-        steps = steps.map((sp) => sp.state === 'running'
-            ? { ...sp, state: 'done' as const, percent: 100 } : sp);
-    }
+    // 与详情卡顶部的「第 n 步 / 已完成 n 步」共用同一份解析结果，
+    // 避免进度数字和小步列表各用一套数据源（2026-12-04 反馈）
+    const steps = resolveStageSteps({
+        stageKey: stage.key,
+        status: stage.status,
+        currentSteps,
+        serverSteps,
+        cachedSteps: stepsByStage[stage.key] || [],
+    });
 
     const actions = (aiActions?.items || []).filter(
         (a) => ACTION_STAGE[a.kind] === stage.key);
@@ -130,42 +121,15 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
         if (stepKey) (actionsByStep[stepKey] ||= []).push(a);
         else unmatchedActions.push(a);
     }
-    const statusText = stage.status === 'skipped' ? '已跳过'
-        : stage.status === 'failed' ? '失败'
-            : live ? '进行中'
-                : (STATUS_TEXT[stage.status] || '');
-
     return (
-        <div className="mt-3 rounded-[12px] border border-[rgba(91,141,239,0.14)] bg-[rgba(251,253,255,0.6)] p-3">
+        <div className="mt-3 border-t border-[rgba(91,141,239,0.12)] pt-3">
             <div className="mb-2 flex flex-wrap items-center gap-1.5">
                 <span className="tk-mark" aria-hidden />
-                <span className="text-[12.5px] font-semibold text-[#2A3550]">
-                    {stage.label} · 构建过程
-                </span>
-                {statusText && (
-                    <Tag style={{
-                        marginInlineEnd: 0, fontSize: 10.5, lineHeight: '16px',
-                        background: 'rgba(91,141,239,0.08)', borderColor: 'rgba(91,141,239,0.18)',
-                        color: stage.status === 'failed' ? '#B42318' : live ? '#2F62D8' : '#66738F',
-                    }}>{statusText}</Tag>
-                )}
-                {typeof stage.duration_seconds === 'number' && stage.duration_seconds > 0 && (
-                    <span className="tk-mono text-[10.5px] text-[#A3ADC2]">
-                        {stage.duration_seconds < 1 ? '<1s' : `${Math.round(stage.duration_seconds)}s`}
-                    </span>
-                )}
+                <span className="text-[14px] font-semibold text-[#2A3550]">构建过程</span>
                 <span className="ml-auto text-[10.5px] text-[#A3ADC2]">
                     {running ? '每完成一步会记在这里' : '本阶段的过程记录'}
                 </span>
             </div>
-
-            {stage.detail && (
-                <div className={`mb-2 rounded-[8px] px-2.5 py-1.5 text-[12px] leading-[1.7] ${
-                    stage.status === 'failed' ? 'bg-[rgba(180,35,24,0.06)] text-[#B42318]'
-                        : 'bg-[rgba(91,141,239,0.06)] text-[#52607A]'}`}>
-                    {stage.detail}
-                </div>
-            )}
 
             <div className="relative pl-[18px]">
                 <span className="absolute left-[6px] top-[6px] bottom-[6px] w-px bg-[rgba(91,141,239,0.18)]" />
@@ -202,6 +166,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                     trigger="click"
                                     placement="bottomLeft"
                                     getPopupContainer={() => document.body}
+                                    styles={{ body: { padding: 0 } }}
                                     onOpenChange={(open) => { if (open) void loadDetails(stage.key, sp.key); }}
                                     content={(() => {
                                         const d = details[`${stage.key}:${sp.key}`];
@@ -210,7 +175,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                         }
                                         const data = d.data;
                                         return (
-                                            <div className="w-[520px] max-h-[420px] overflow-y-auto">
+                                            <div className="w-[520px] max-h-[420px] overflow-y-auto px-3.5 py-3">
                                                 <div className="mb-1.5 text-[12.5px] font-semibold text-[#2A3550]">
                                                     {data?.title || '明细'}
                                                     {data?.total ? ` · 共 ${data.total} 条` : ''}
@@ -256,8 +221,9 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                     trigger="click"
                                     placement="bottomLeft"
                                     getPopupContainer={() => document.body}
+                                    styles={{ body: { padding: 0 } }}
                                     content={(
-                                        <div className="w-[420px] max-h-[360px] overflow-y-auto">
+                                        <div className="w-[420px] max-h-[360px] overflow-y-auto px-3.5 py-3">
                                             <div className="mb-1.5 text-[12.5px] font-semibold text-[#2A3550]">
                                                 {sp.label} · 共 {stepActions.length} 条
                                             </div>
@@ -289,8 +255,9 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                 {unmatchedActions.map((a: AiActionItem) => (
                     <Popover key={`${a.kind}-${a.id}`} trigger="click" placement="bottomLeft"
                              getPopupContainer={() => document.body}
+                             styles={{ body: { padding: 0 } }}
                              content={(
-                                 <div className="w-[420px]">
+                                 <div className="w-[420px] px-3.5 py-3">
                                      <div className="text-[13px] font-semibold text-[#2A3550]">{a.title}</div>
                                      {a.detail && <div className="mt-1 text-[12px] leading-[1.7] text-[#52607A]">{a.detail}</div>}
                                      {a.impact && <div className="mt-1 text-[11.5px] text-[#8A94AB]">{a.impact}</div>}

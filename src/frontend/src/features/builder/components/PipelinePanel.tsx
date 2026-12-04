@@ -25,6 +25,7 @@ import {
 } from '@ant-design/icons';
 import { fmtSchedule } from '../../../shared/schedule';
 import BuildTraceTree from './BuildTraceTree';
+import { resolveStageSteps } from './traceSteps';
 
 import { PipelineStageState, PipelineSubStep, PipelineStatus, pipelineApi,
     type AiActionsPayload } from '../../../api/pipeline';
@@ -125,7 +126,7 @@ const DOT_TONE: Record<string, { bg: string; color: string }> = {
  *  两个阶段之间的线用 50% 硬分界，避免像原来那样整段归前一个阶段——置灰阶段
  *  左边仍全亮、右边又全灰（2026-12-04 反馈）。 */
 const LINE_INK_DONE = 'rgba(27,135,173,0.34)';
-const LINE_INK_IDLE = '#E4ECF8';
+const LINE_INK_IDLE = '#D9E2F1';
 const lineInk = (status?: string | null): string =>
     (status === 'done' || status === 'running' ? LINE_INK_DONE : LINE_INK_IDLE);
 
@@ -949,7 +950,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         >
             <style>{`
                 /* 阶段时间线（2026-11-16 按原型）：圆点 + 连接线，点开临时查看 */
-                .pl-tl { display: flex; align-items: flex-start; gap: 2px; padding: 4px 2px 15px; overflow-x: auto; overflow-y: hidden; }
+                .pl-tl { --pl-gap: 2px; display: flex; align-items: flex-start; gap: var(--pl-gap); padding: 4px 2px 15px; overflow-x: auto; overflow-y: hidden; }
                 .pl-tl-item {
                     /* basis 0 + min-width：宽屏按等分撑满、不因分数宽度多出 1px 触发滚动条
                        （原来 basis 92px 在 1440 宽下八等分出现 .5px 溢出，底部会冒横条） */
@@ -981,8 +982,10 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                    线本身只占圆点之间的空隙，不会压到文字 */
                 .pl-tl-item::after {
                     content: ''; position: absolute; top: 20px;
-                    left: calc(50% + 17px); right: calc(-50% + 17px);
-                    height: 2px; background: var(--pl-line, #E4ECF8); z-index: 2;
+                    /* 线端点贴到圆点外沿（13px = 圆点半径），右端再扣掉列间距；
+                       这样置灰段左右都正好接到圆点，不会一边多一边少（2026-12-04） */
+                    left: calc(50% + 13px); right: calc(-50% + 13px - var(--pl-gap));
+                    height: 2px; background: var(--pl-line, #D9E2F1); z-index: 2;
                 }
                 .pl-tl-item:last-child::after { display: none; }
                 .pl-tl-dot {
@@ -1189,20 +1192,15 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                             const live = stageDuration(activeStage);
                             const stageDetail = detailMessage(activeStage, shown);
                             // 子步骤只用后端数据（2026-11-16 用户要求前端不写死）：
-                            // 当前阶段优先取实时 sub.steps，其次取运行中真实采集到的缓存
-                            // （完成态回放）；都没有就不展示，由下面的占位文案说明
-                            const observed: PipelineSubStep[] = (activeKey === s?.stage && s?.sub?.steps?.length)
-                                ? s.sub.steps
-                                : (stepsByStage[activeStage.key] || []);
-                            const detailSteps: PipelineSubStep[] = observed.map((st) => (
-                                shown === 'done' ? { ...st, state: 'done' as const, percent: 100 }
-                                    : shown === 'skipped' ? { ...st, state: 'skipped' as const, percent: 0 }
-                                        : st
-                            ));
-                            // 后端标了 skipped 的步骤（如解析阶段不需要补写向量）不会再执行，
-                            // 灰段只会让这一行"缺一块"，直接不展示（2026-11-17 反馈）。
-                            // pending 仍保留：那是后面真会执行的步骤，灰着表示还没轮到
-                            const visibleSteps = detailSteps.filter((s) => s.state !== 'skipped');
+                            // 详情头和下方构建过程共用同一个解析器，避免"上面完成 4 步、
+                            // 下面还停在第二步"（2026-12-04 反馈）。
+                            const visibleSteps = resolveStageSteps({
+                                stageKey: activeStage.key,
+                                status: activeStage.status,
+                                currentSteps: activeKey === s?.stage ? (s?.sub?.steps || []) : [],
+                                serverSteps: s?.stage_subs?.[activeStage.key]?.steps || [],
+                                cachedSteps: stepsByStage[activeStage.key] || [],
+                            });
                             // 方案八的一句话摘要用：当前步骤、步序、已完成步数（全部后端数据）
                             const runStepIdx = visibleSteps.findIndex((s) => s.state === 'running');
                             const runStep = runStepIdx >= 0 ? visibleSteps[runStepIdx] : null;
@@ -1367,7 +1365,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                             stages={stages}
                             stepsByStage={stepsByStage}
                             stageKey={activeStage.key}
-                            currentSteps={(s?.sub?.steps || []) as PipelineSubStep[]}
+                            currentSteps={(s?.stage === activeStage.key ? (s?.sub?.steps || []) : []) as PipelineSubStep[]}
                             serverSteps={(s?.stage_subs?.[activeStage.key]?.steps || []) as PipelineSubStep[]}
                             aiActions={aiActions}
                             running={!!runningNow}

@@ -160,7 +160,8 @@ const ProjectDocsCard: React.FC<Props> = ({
     const columns: ColumnsType<DocumentRow> = [
         // 列名用「文档名称」：卡片标题已经是「文档（N）」，表头再写「文档」会和标题重复，
         // 也说不清这一列装的是什么（2026-11-16）
-        { title: '文档名称', dataIndex: 'filename', key: 'filename', ellipsis: true },
+        // 只截断、不挂原生 title 悬停提示（2026-12-04 用户要求去掉）
+        { title: '文档名称', dataIndex: 'filename', key: 'filename', ellipsis: { showTitle: false } },
         // 默认展示文档自身的解析状态；只有「解析阶段正在解析这一份」时临时显示「解析中」——
         // 后端 run_parse 结束才落 parsed，本地缓存可能还是上一轮的 parsed（进入页面瞬间/轮询间隔），
         // 不兜这一下会出现「上面正在解析、下面已解析」（2026-11-11 实测）
@@ -291,12 +292,8 @@ const ProjectDocsCard: React.FC<Props> = ({
                 <span className="flex items-center gap-1">
                     <UploadOutlined />
                     <span>支持</span>
-                    {/* 2026-11-23 收敛为四类办公文档：文案改用统一格式名，比一串小写扩展名
-                        更好读；具体扩展名放进 title，悬停仍可核对是 .doc/.docx 这类细节 */}
-                    <span
-                        className="text-[11px] font-medium text-[#52607A]"
-                        title={UPLOAD_EXTS.map((e) => `.${e}`).join(' / ')}
-                    >
+                    {/* 2026-12-04：用户要求去掉悬停提示，只保留统一格式名 */}
+                    <span className="text-[11px] font-medium text-[#52607A]">
                         {UPLOAD_TYPE_LABEL}
                     </span>
                 </span>

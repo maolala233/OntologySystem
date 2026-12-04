@@ -27,3 +27,42 @@ export function fallbackDoneSteps(stageKey: string, status: string): PipelineSub
         percent: 100,
     }));
 }
+
+/**
+ * 统一阶段小步的来源（2026-12-04）：
+ * 详情卡顶部的「第 n 步 / 已完成 n 步」和下方构建过程必须用同一份列表，
+ * 否则会出现环形右侧已经完成 4 步、下面还停在第二步。
+ * 优先级：运行中实时帧 > 服务端回放 > 本地缓存；已完成阶段把 running 归为 done。
+ */
+export function resolveStageSteps({
+    stageKey,
+    status,
+    currentSteps,
+    serverSteps,
+    cachedSteps,
+}: {
+    stageKey: string;
+    status: string;
+    currentSteps?: PipelineSubStep[];
+    serverSteps?: PipelineSubStep[];
+    cachedSteps?: PipelineSubStep[];
+}): PipelineSubStep[] {
+    let steps: PipelineSubStep[];
+    if (status === 'running' && currentSteps?.length) {
+        steps = currentSteps;
+    } else if (serverSteps?.length) {
+        steps = serverSteps;
+    } else if (currentSteps?.length) {
+        steps = currentSteps;
+    } else {
+        steps = cachedSteps || [];
+    }
+    steps = steps.filter((x) => x.state !== 'skipped');
+    if (status === 'done') {
+        steps = steps.map((sp) => sp.state === 'running'
+            ? { ...sp, state: 'done' as const, percent: 100 }
+            : sp);
+    }
+    if (!steps.length) return fallbackDoneSteps(stageKey, status);
+    return steps;
+}
