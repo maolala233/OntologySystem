@@ -146,7 +146,11 @@ const ProjectDocsCard: React.FC<Props> = ({
                     : `已上传 ${files.length} 个文档：自动解析并开始构建本体…`;
             pipelineApi.runWhenIdle(projectId, undefined,
                 () => message.info('上次构建正在停止，停止后会自动开始新构建…'))
-                .then(() => message.success(okMsg))
+                .then(() => {
+                    message.success(okMsg);
+                    // 构建锁/进度已写入后再刷新一次，否则页面会先读到上一次 completed
+                    onChanged?.();
+                })
                 .catch(() => message.success(`已上传 ${files.length} 个文档，解析中…`));
             await load();
             onChanged?.();

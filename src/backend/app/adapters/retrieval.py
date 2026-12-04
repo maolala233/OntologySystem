@@ -1144,9 +1144,14 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
 
     # 类锚定实例清单有保留名额（最多 3 条：锚定清单 2 条 + 全图分布概览 1 条）——
     # 枚举问题的决定性证据；全图计数类问题（"总共有多少实例"）依赖概览入选
-    fused = (_dedup(inventory)[:3] + axiom_hits[:2] + _dedup(graph_facts)[:MAX_GRAPH_FACTS]
+    # 应急/预案问题优先保原文：压缩图事实名额、多给 2 条原文切片，否则「影响」
+    # 和「处置步骤」常被分散到同一切片的两段、切片却被挤出引用列表（386 实测）。
+    emergency = bool(_EMERGENCY_RE.search(query.question or ""))
+    graph_cap = 3 if emergency else MAX_GRAPH_FACTS
+    source_cap = MAX_SOURCES + 2 if emergency else MAX_SOURCES
+    fused = (_dedup(inventory)[:3] + axiom_hits[:2] + _dedup(graph_facts)[:graph_cap]
              + _dedup(text_hits))
-    result = fused[:MAX_SOURCES]
+    result = fused[:source_cap]
     # 语义推理引用垫底补充（不与事实混排）：
     # 推理引用有保留名额——事实满额时压缩事实到 8 条，保证层级/归属类问题
     # 能拿到推理证据；事实不足时推理最多补 MAX_INFERRED_SOURCES 条
@@ -1157,8 +1162,8 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
             logger.warning(f"[retrieval] 推理引用注入失败，忽略：{e}")
             inferred = []
         if inferred:
-            result = result[:MAX_SOURCES - MAX_INFERRED_RESERVED]
-            result.extend(inferred[:min(MAX_INFERRED_SOURCES, MAX_SOURCES - len(result))])
+            result = result[:max(0, source_cap - MAX_INFERRED_RESERVED)]
+            result.extend(inferred[:min(MAX_INFERRED_SOURCES, source_cap - len(result))])
     return result
 
 
@@ -1182,6 +1187,9 @@ _QA_SYSTEM_PROMPT = """你是一位熟悉这套业务系统的数据分析同事
 - 长清单被上下文预算截断时，回答"共 N 个"并列出可见部分；不要把"当前可见的 M 个"说成"全部 N 个"。
 - 按属性分组计数时，各组之和必须等于总数；属性缺失的实例归入"未标注"单列，不得漏掉这一项。
 
+【应急处置类问题】
+用户问应急预案、影响、处置/救治步骤时：先用一句话明确「影响」，再按资料原文顺序列处置/救治步骤，步骤要带编号和关键操作；资料里某段步骤缺失时，明确说明缺哪一段，不要把其他预案的步骤套过来。
+
 【语义推理引用】
 来自公理/规则推导的结论可用于归属、层级类问题，表述成"根据语义推导"，和文档原文区分开。
 
@@ -1193,25 +1201,97 @@ _ANSWER_TAIL = "\n\n请根据以上信息回答问题，并在适当位置标注
 
 MAX_QA_CONTEXT_CHARS = 12000
 
+# 应急/预案类问题：原文切片必须同时保住「影响」和「处置步骤」两段。
+# 普通切片按头部截断时，后者常被 1100 字符预算切掉（实测预案三「马坡职场网络
+# 异常」只答出影响、说步骤缺失，其实步骤就在同一切片的后半段）。
+_EMERGENCY_RE = re.compile(r"(应急|预案|处置|救治|影响|步骤|故障|异常|切换)")
+_STEP_MARKERS = ("处置策略", "处置步骤", "救治步骤", "具体步骤", "操作步骤",
+                 "处置方案", "应急措施")
+_IMPACT_MARKERS = ("◆影响：", "◆影响:", "影响：")
+
+
+def _emergency_excerpt(text: str, cap: int) -> str | None:
+    """从含应急语义的切片里抽取「影响 + 处置步骤」两段，返回 None 表示不适用。"""
+    step_at = -1
+    for m in _STEP_MARKERS:
+        i = text.find(m)
+        if i >= 0 and (step_at < 0 or i < step_at):
+            step_at = i
+    if step_at < 0:
+        return None
+    imp_at = -1
+    for m in _IMPACT_MARKERS:
+        i = text.find(m)
+        if i >= 0 and (imp_at < 0 or i < imp_at):
+            imp_at = i
+    head = ""
+    if 0 <= imp_at < step_at:
+        end = text.find("\n", imp_at)
+        head = text[imp_at:end if end > 0 else imp_at + 160].strip()
+    room = max(0, cap - len(head) - 1)
+    body = text[step_at:step_at + room].strip()
+    out = f"{head}\n{body}".strip() if head else body
+    return out or None
+
 
 def _build_user_prompt(question: str, sources: list[RetrievedSource]) -> str:
     """拼 QA 上下文（预算 12k 字符，优先保图谱事实/清单，文本切片后置压缩）。
 
     17-19k 字符的长上下文会把首 token 拖到几十秒；图事实/清单是枚举题的决定性
     证据，给 2400 字符额度，普通原文切片 1100 字符；总额耗尽后只保留来源标题。
+    应急/预案类问题的原文切片改用「影响 + 处置步骤」摘录，并放宽到 2600 字符，
+    避免步骤段被头部截断吃掉。
     """
     budget = MAX_QA_CONTEXT_CHARS
+    emergency = bool(_EMERGENCY_RE.search(question or ""))
     lines: list[str] = []
     for i, s in enumerate(sources):
-        cap = 2400 if s.ref_type in ("graph_edge", "graph_node", "axiom") else 1100
-        allowed = max(0, min(cap, budget))
+        is_text = s.ref_type not in ("graph_edge", "graph_node", "axiom")
+        cap = 1100 if is_text else 2400
         quote = str(s.quote or "")
+        if emergency and is_text:
+            excerpt = _emergency_excerpt(quote, 2600)
+            if excerpt:
+                quote, cap = excerpt, 2600
+        allowed = max(0, min(cap, budget))
         if allowed and len(quote) > allowed:
             quote = quote[:allowed].rstrip() + "…"
         budget -= len(quote)
         lines.append(f"[{i + 1}] 来源：{s.doc_file}（{s.ref_type}）\n    内容：{quote}")
     context = "\n\n".join(lines)
     return f"【用户问题】\n{question}\n\n【参考信息列表】\n{context}{_ANSWER_TAIL}"
+
+
+def _fallback_answer(question: str, sources: list[RetrievedSource]) -> str:
+    """模型不可用/返回空时的兜底：应急题直接按原文整理「影响 + 处置步骤」。
+
+    原来的兜底只是把前 5 条引用原样拼出来，用户看到的是资料片段而不是答案；
+    应急处置类问题即使模型挂了，也必须能拿到影响和规定步骤。
+    """
+    if not sources:
+        return "未检索到足够的相关信息，无法回答该问题。"
+    if _EMERGENCY_RE.search(question or ""):
+        terms = [t for t in _question_terms(question or "") if len(t) >= 2]
+        cands: list[tuple[int, int, str]] = []
+        seen: set[str] = set()
+        for order, s in enumerate(sources):
+            ex = _emergency_excerpt(str(s.quote or ""), 2600)
+            if not ex:
+                continue
+            key = ex[:60]
+            if key in seen:
+                continue
+            seen.add(key)
+            # 兜底也要挑和问题最贴近的预案段落：问「切换」时不能只给网络异常那段
+            hit = sum(1 for t in terms if t in ex)
+            cands.append((hit, order, ex))
+        if cands:
+            cands.sort(key=lambda x: (-x[0], x[1]))
+            parts = [ex for _, _, ex in cands[:2]]
+            return ("（对话模型暂时不可用，以下直接按资料原文整理影响和处置内容）\n\n"
+                    + "\n\n".join(parts))
+    return "根据检索到的信息：\n" + "\n".join(
+        f"[{i + 1}] {s.quote}" for i, s in enumerate(sources[:5]))
 
 
 def _confidence(sources: list[RetrievedSource]) -> float:
@@ -1385,8 +1465,7 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
             logger.error(f"[retrieval] LLM 生成失败：{e}")
             reasoning.append(f"LLM 生成失败，回退引用聚合（{e}）")
     if not answer:
-        answer = ("未检索到足够的相关信息，无法回答该问题。" if not sources else
-                  "根据检索到的信息：\n" + "\n".join(f"[{i + 1}] {s.quote}" for i, s in enumerate(sources[:5])))
+        answer = _fallback_answer(query.question, sources)
     return QAResult(
         answer=answer,
         sources=sources,
@@ -1482,7 +1561,8 @@ def _is_failed(result: QAResult, llm_failed: bool) -> bool:
         return True
     if not result.sources:
         return True
-    return result.answer.strip().startswith(("未检索到足够的相关信息", "根据检索到的信息"))
+    return result.answer.strip().startswith(
+        ("未检索到足够的相关信息", "根据检索到的信息", "（对话模型暂时不可用"))
 
 
 def _core_question(question: str) -> str:

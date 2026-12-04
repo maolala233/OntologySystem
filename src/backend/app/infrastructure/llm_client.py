@@ -1576,6 +1576,18 @@ class LLMClient:
                     "stop": ["</s>", "\n\n\n"]
                 }
 
+                # 关思考方言必须与 call_llm/call_llm_stream 同款：QA 走的正是本方法，
+                # 此前漏接导致方舟 glm-5-3 思考吞掉输出预算 → 40s 空响应（386 实测）。
+                if self._should_disable_think():
+                    _base = (self.base_url or "").lower()
+                    if self._is_ollama:
+                        api_kwargs["extra_body"] = {"reasoning_effort": "none"}
+                    elif "volces.com" in _base or "api.deepseek.com" in _base:
+                        api_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+                    else:
+                        api_kwargs["extra_body"] = {
+                            "chat_template_kwargs": {"enable_thinking": False}}
+
                 if timeout is not None:
                     api_kwargs["timeout"] = timeout
 
@@ -1627,6 +1639,13 @@ class LLMClient:
                                 if chunk_count % 50 == 0:
                                     logger.info(f"[LLM] 已接收 {chunk_count} 个 chunk, 当前内容长度={len(full_content)} 字符，耗时={time.time()-stream_start:.2f}s")
                         logger.info(f"[LLM] 流式响应完成，总内容长度={len(full_content)} 字符，总耗时={time.time()-stream_start:.2f}s")
+                        if not full_content.strip():
+                            # 实测 glm-5-3 长上下文偶发只回流思考内容、正文 0 字符（40s 空转），
+                            # 重试同一流式请求仍为空；改用非流式拿正文，避免问答链空跑两轮修复。
+                            logger.warning("[LLM] 流式响应正文为空，改用非流式重试")
+                            if attempt < max_retries - 1:
+                                stream = False
+                                continue
                         note_llm_final_output(full_content)
                         return {"content": full_content}
                     except GeneratorExit:

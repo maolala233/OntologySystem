@@ -100,6 +100,8 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
                         () => message.info('上次构建正在停止，停止后会自动开始新构建…'));
                     message.success(
                         `已上传 ${r.saved?.length ?? 0} 个文档${_rep}；一键构建已启动，完成后确认高优先级结果即可`);
+                    // 管线锁已在 dispatch 时写入，再刷新状态；换任务后页面不应停留在旧 completed
+                    onChanged?.();
                 } catch {
                     message.success(`已上传 ${r.saved?.length ?? 0} 个文档${_rep}，解析任务已派发`);
                 }
