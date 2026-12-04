@@ -659,9 +659,26 @@ def _sync_instance_props_to_classes(db, project_id: int) -> int:
             for k, v in props.items():
                 bucket.setdefault(str(k), []).append(v)
 
+        def _effective_declared(label: str, stack: set[str]) -> list[dict]:
+            """类+祖先链声明的属性（subclass_of 继承；子类同名覆盖）。"""
+            if label in stack:
+                return []
+            stack = stack | {label}
+            cls = by_label.get(label) or {}
+            merged: dict[str, dict] = {}
+            for parent in (cls.get("parent_classes") or []):
+                parent = str(parent or "")
+                if parent and parent in by_label:
+                    for prop in _effective_declared(parent, stack):
+                        merged[str(prop.get("name"))] = prop
+            for prop in (cls.get("properties") or []):
+                if isinstance(prop, dict) and prop.get("name"):
+                    merged[str(prop.get("name"))] = prop
+            return list(merged.values())
+
         changed = False
         for cls_label, cls in by_label.items():
-            declared = [p for p in (cls.get("properties") or []) if isinstance(p, dict)]
+            declared = _effective_declared(cls_label, set())
             if not declared and inst_props.get(cls_label):
                 cls["properties"] = [{
                     "name": name[:80],
@@ -676,10 +693,11 @@ def _sync_instance_props_to_classes(db, project_id: int) -> int:
             ntype = str(data.get("type") or "")
             if ntype in ("owl:Class", "Class") or not data.get("class_label"):
                 continue
-            cls = by_label.get(str(data.get("class_label") or ""))
+            cls_label = str(data.get("class_label") or "")
+            cls = by_label.get(cls_label)
             if cls is None:
                 continue
-            allowed = {str(p.get("name")) for p in (cls.get("properties") or [])
+            allowed = {str(p.get("name")) for p in _effective_declared(cls_label, set())
                        if isinstance(p, dict) and p.get("name")}
             props = data.get("properties") if isinstance(data.get("properties"), dict) else {}
             drop = [k for k in props if str(k) not in allowed]

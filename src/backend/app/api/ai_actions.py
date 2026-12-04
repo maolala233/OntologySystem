@@ -594,13 +594,27 @@ def build_step_details(project_id: int, stage: str, step: str,
         total = _q.count()
         ents = _q.limit(limit).all()
         title = "整理归属时补充的数据" if step == "enrich" else "具体数据"
-        cls_props: dict[str, dict[str, str]] = {}
-        for c in (schema.get("classes") or []):
-            if not isinstance(c, dict) or not c.get("label"):
-                continue
-            cls_props[str(c["label"])] = {
-                str(p.get("name")): str(p.get("data_type") or "string")
-                for p in (c.get("properties") or []) if isinstance(p, dict) and p.get("name")}
+        _classes_by_label = {
+            str(c.get("label")): c for c in (schema.get("classes") or [])
+            if isinstance(c, dict) and c.get("label")}
+
+        def _effective_types(label: str, stack: set[str]) -> dict[str, str]:
+            if label in stack:
+                return {}
+            stack = stack | {label}
+            c = _classes_by_label.get(label) or {}
+            out: dict[str, str] = {}
+            for parent in (c.get("parent_classes") or []):
+                parent = str(parent or "")
+                if parent and parent in _classes_by_label:
+                    out.update(_effective_types(parent, stack))
+            for p in (c.get("properties") or []):
+                if isinstance(p, dict) and p.get("name"):
+                    out[str(p["name"])] = str(p.get("data_type") or "string")
+            return out
+
+        cls_props = {label: _effective_types(label, set())
+                     for label in _classes_by_label}
         for e in ents:
             props = e.props if isinstance(e.props, dict) else {}
             types = cls_props.get(str(e.class_label), {})

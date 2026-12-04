@@ -707,6 +707,27 @@ def _tbox_from_graph(gd: dict) -> dict:
                 uniq.append(p)
         if uniq:
             class_props[label] = uniq
+    # 类属性继承：子类实例可写父类声明的属性（subclass_of 语义）。
+    # class_props 先收集各类自有属性，再沿 parent_classes 递归合并（子类同名覆盖）。
+    _own_props = {k: list(v) for k, v in class_props.items()}
+
+    def _effective_props(label: str, stack: set[str]) -> list[dict]:
+        if label in stack:
+            return []
+        stack = stack | {label}
+        merged: dict[str, dict] = {}
+        for parent in class_parents.get(label, []):
+            for prop in _effective_props(parent, stack):
+                merged[str(prop.get("name"))] = prop
+        for prop in _own_props.get(label, []):
+            merged[str(prop.get("name"))] = prop
+        return list(merged.values())
+
+    for label in list(classes):
+        effective = _effective_props(label, set())
+        if effective:
+            class_props[label] = effective
+
     ops = {}
     for op in schema.get("object_properties") or []:
         label = str((op or {}).get("label") or "").strip()
@@ -1675,14 +1696,32 @@ def _build_nodes(classes: list[dict], chunks: Optional[list] = None,
 
     nodes = []
     id_by_class: dict[str, str] = {}
+    _by_label = {str(c.get("label") or "").strip(): c for c in classes
+                 if isinstance(c, dict) and str(c.get("label") or "").strip()}
+
+    def _effective_props(label: str, stack: set[str]) -> dict:
+        """类节点展示父类属性（subclass_of 继承）；子类同名覆盖。"""
+        if label in stack:
+            return {}
+        stack = stack | {label}
+        c = _by_label.get(label) or {}
+        out: dict = {}
+        for parent in (c.get("parent_classes") or []):
+            parent = str(parent or "")
+            if parent in _by_label:
+                out.update(_effective_props(parent, stack))
+        for p in (c.get("properties") or []):
+            if isinstance(p, dict) and p.get("name"):
+                out[p["name"]] = p.get("data_type")
+        return out
+
     for i, c in enumerate(classes):
         label = str(c.get("label") or "").strip()
         if not label:
             continue
         node_id = f"cls_{i}_{abs(hash(label)) % 100000}"
         id_by_class[label] = node_id
-        props = {p.get("name"): p.get("data_type") for p in (c.get("properties") or [])
-                 if p.get("name")}
+        props = _effective_props(label, set())
         data: dict[str, Any] = {"label": label, "type": "Class", "class_label": label,
                                 "properties": props, "aliases": c.get("aliases") or []}
         if c.get("definition"):
