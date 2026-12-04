@@ -109,17 +109,18 @@ export default function SourceCard({ index, source, highlighted }: {
     const quote = cleanQuote(source.quote);
     const md = ontologyView ? '' : toCitationMarkdown(source.quote);
 
-    // 高亮：正文角标点过来时左侧亮一条品牌竖条 + 一层淡底（inset 阴影，不占布局宽度）
+    // 每条证据独立成卡：白底 + 细描边 + 轻间距，1/2/3 条在视觉上能分开；
+    // 高亮仍用左侧品牌竖条 + 淡蓝底，不改变卡片尺寸。
     const cardCls = highlighted
-        ? 'bg-[rgba(91,141,239,0.10)] shadow-[inset_2px_0_0_0_#5B8DEF]'
-        : 'hover:bg-[rgba(255,255,255,0.55)]';
+        ? 'border-[#5B8DEF] bg-[rgba(91,141,239,0.08)] shadow-[inset_2px_0_0_0_#5B8DEF]'
+        : 'border-[rgba(91,141,239,0.16)] bg-white/80 hover:border-[rgba(91,141,239,0.28)] hover:bg-white';
     const toneCls = REF_TYPE_TONE[source.ref_type] === 'violet' ? 'tk-chip tk-chip--violet' : 'tk-chip';
     const kind = source.evidence_kind || KIND_BY_REF[source.ref_type] || '';
     const kindLabel = EVIDENCE_KIND_LABEL[kind] || REF_TYPE_LABEL[source.ref_type] || source.ref_type;
     const triple = tripleTitle(source);
 
     return (
-        <div className={`rounded-[8px] px-2.5 py-2 text-[12px] transition-colors ${cardCls}`}>
+        <div className={`rounded-[10px] border px-3 py-2.5 text-[12px] transition-colors ${cardCls}`}>
             <div className="mb-1 flex flex-wrap items-center gap-1.5">
                 <span className="tk-chip tk-chip--quiet tk-mono !px-1.5">[{index + 1}]</span>
                 <Tip text={`检索通道：${REF_TYPE_LABEL[source.ref_type] ?? source.ref_type}`}>
