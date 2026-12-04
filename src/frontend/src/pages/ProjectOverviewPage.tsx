@@ -21,6 +21,7 @@ import { PROJECT_STATUS, statusChip } from '../shared/projectStatus';
 import PipelinePanel from '../features/builder/components/PipelinePanel';
 import ProjectDocsCard from '../features/builder/components/ProjectDocsCard';
 import BuildResultsPanel from '../features/builder/components/BuildResultsPanel';
+import QualityPanel from '../features/builder/components/QualityPanel';
 import { useBuilderStore } from '../features/builder/store';
 import type { ProjectData } from '../types/ontology';
 import Navbar from '../components/Layout/Navbar';
@@ -682,11 +683,15 @@ const ProjectOverviewPage: React.FC = () => {
                                      onChanged={bumpPipelineSignal} />
 
                     {!building && summary && summary.schema.classes_total > 0 && (
-                        <BuildResultsPanel projectId={pid} summary={summary}
-                                           publishedVersionNo={publishedVersionNo}
-                                           // 项目元数据还没回来时传 undefined：退回探测逻辑，避免误弹选择器
-                                           hasDomain={projectReady ? !!domainName : undefined}
-                                           onPublishedChange={() => { load(); loadProject(pid); }} />
+                        <>
+                            <BuildResultsPanel projectId={pid} summary={summary}
+                                               publishedVersionNo={publishedVersionNo}
+                                               // 项目元数据还没回来时传 undefined：退回探测逻辑，避免误弹选择器
+                                               hasDomain={projectReady ? !!domainName : undefined}
+                                               onPublishedChange={() => { load(); loadProject(pid); }} />
+                            {/* 质量评估是独立板块：与构建结果平级，同为这张大卡里的一段 */}
+                            <QualityPanel projectId={pid} axiomTotal={summary.axioms?.total} />
+                        </>
                     )}
                 </div>
             </PageScroll>

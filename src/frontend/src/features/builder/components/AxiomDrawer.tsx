@@ -1,12 +1,17 @@
 /**
- * R27：公理查看抽屉（构建后只读）。
+ * R27：公理查看抽屉（构建后只读，2026-12-04 视觉重制）。
  * 数据源：GET /projects/{id}/reasoning/axioms（画布 graph_data 已声明公理）。
- * 按类型分组展示：谓词/类对/取值/基数，口径与 逻辑增补 阶段一致。
+ * 按类型分组展示：冷调说明条 + 彩条小标题 + 冷蓝表体，口径与 逻辑增补 阶段一致。
  */
 import React, { useEffect, useMemo, useState } from 'react';
-import { Drawer, Empty, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Drawer, Table, Tooltip } from 'antd';
+import { SafetyCertificateOutlined } from '@ant-design/icons';
+
 import { reasoningApi, DeclaredAxiom } from '../../../api/reasoning';
 import { AXIOM_KIND_LABEL } from '../../reviews/reviewShared';
+import {
+    Note, PageLoading, SectionHead, TkTag,
+} from '../../../shared/consoleUi';
 
 interface Props {
     projectId: number;
@@ -19,21 +24,6 @@ const KIND_ORDER = [
     'functional', 'inverse_functional', 'inverse_of', 'transitive', 'symmetric',
     'subproperty_of', 'cardinality',
 ];
-
-const KIND_COLOR: Record<string, string> = {
-    subclass_of: 'geekblue',
-    equivalent_classes: 'purple',
-    disjoint_with: 'volcano',
-    domain_fix: 'cyan',
-    range_fix: 'cyan',
-    functional: 'green',
-    inverse_functional: 'green',
-    inverse_of: 'blue',
-    transitive: 'gold',
-    symmetric: 'magenta',
-    subproperty_of: 'orange',
-    cardinality: 'red',
-};
 
 function describe(a: DeclaredAxiom): string {
     const cls = a.classes || [];
@@ -93,57 +83,87 @@ const AxiomDrawer: React.FC<Props> = ({ projectId, open, onClose }) => {
     const countByKind = (kind: string) => items.filter((a) => a.kind === kind).length;
 
     return (
-        <Drawer title={`公理查看（已声明 ${items.length} 条）`} width={780} open={open}
-                onClose={onClose} destroyOnClose>
-            <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-                这里展示构建完成后**已通过机检与自动裁决、正式生效**的公理（上下位/等价/互斥/函数性/互逆/传递/对称/基数/域值修正）。
-                候选阶段被闸门拒绝或复验撤回的不在此列，可在「审核」里查看留痕。
-            </Typography.Paragraph>
-            {items.length === 0 && !loading ? (
-                <Empty description="暂无已声明公理（本次构建未产出，或全部被机检拒绝）" />
-            ) : (
-                <Space direction="vertical" size={6} style={{ width: '100%' }}>
-                    {grouped.map(([kind, rows]) => (
-                        <div key={kind}>
-                            <Space size={6} style={{ marginBottom: 4 }}>
-                                <Tag color={KIND_COLOR[kind] || 'default'}>
-                                    {AXIOM_KIND_LABEL[kind] || kind}
-                                </Tag>
-                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                                    {countByKind(kind)} 条
-                                </Typography.Text>
-                            </Space>
-                            <Table<DeclaredAxiom>
-                                size="small"
-                                rowKey="key"
-                                loading={loading}
-                                dataSource={rows}
-                                pagination={false}
-                                columns={[
-                                    {
-                                        title: '公理', dataIndex: 'kind', width: 130,
-                                        render: (k: string) => AXIOM_KIND_LABEL[k] || k,
-                                    },
-                                    {
-                                        title: '对象', key: 'target',
-                                        render: (_: any, a) => (
-                                            <Tooltip title={a.key}>
-                                                <Typography.Text>{describe(a)}</Typography.Text>
-                                            </Tooltip>
-                                        ),
-                                    },
-                                    {
-                                        title: '类型', dataIndex: 'kind', width: 150,
-                                        render: (k: string) => (
-                                            <Typography.Text code style={{ fontSize: 11 }}>{k}</Typography.Text>
-                                        ),
-                                    },
-                                ]}
-                            />
-                        </div>
-                    ))}
-                </Space>
+        <Drawer
+            title={(
+                <span className="flex min-w-0 items-center gap-2">
+                    <span
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[13px]"
+                        style={{ background: 'rgba(242,185,80,0.18)', color: '#B8790F' }}
+                    >
+                        <SafetyCertificateOutlined />
+                    </span>
+                    <span className="truncate">公理查看</span>
+                    <TkTag tone="amber" mono>{items.length} 条</TkTag>
+                </span>
             )}
+            width={780}
+            open={open}
+            onClose={onClose}
+            destroyOnClose
+            styles={{ header: { padding: '10px 24px' }, body: { padding: '14px 24px 16px' } }}
+        >
+            <div className="space-y-4">
+                <Note tone="quiet">
+                    这里展示构建完成后已通过机检与自动裁决、正式生效的公理（上下位 / 等价 / 互斥 / 函数性 / 互逆 / 传递 / 对称 / 基数 / 域值修正）。
+                    候选阶段被闸门拒绝或复验撤回的不在此列，可在「审核」里查看留痕。
+                </Note>
+
+                {loading && items.length === 0 ? (
+                    <PageLoading hint="正在加载公理…" />
+                ) : items.length === 0 ? (
+                    <div className="surface-card relative overflow-hidden">
+                        <div className="flex flex-col items-center justify-center px-4 py-14 text-center">
+                            <span
+                                className="flex h-14 w-14 items-center justify-center rounded-2xl text-[22px] text-[#B8790F]"
+                                style={{ background: 'linear-gradient(135deg, rgba(242,185,80,0.20), rgba(139,92,246,0.08))' }}
+                            >
+                                <SafetyCertificateOutlined />
+                            </span>
+                            <div className="mt-3 text-[14px] font-semibold text-[#0F172A]">暂无已声明公理</div>
+                            <div className="mt-1 text-[12.5px] text-[#66738F]">
+                                本次构建未产出公理，或全部被机检拒绝
+                            </div>
+                        </div>
+                    </div>
+                ) : (
+                    <div className="space-y-4">
+                        {grouped.map(([kind, rows]) => (
+                            <section key={kind}>
+                                <SectionHead
+                                    className="mb-2"
+                                    title={AXIOM_KIND_LABEL[kind] || kind}
+                                    hint={`${countByKind(kind)} 条`}
+                                />
+                                <div className="surface-card tk-table !rounded-xl">
+                                    <Table<DeclaredAxiom>
+                                        size="small"
+                                        rowKey="key"
+                                        loading={loading}
+                                        dataSource={rows}
+                                        pagination={false}
+                                        columns={[
+                                            {
+                                                title: '公理表达式', key: 'target',
+                                                render: (_: any, a) => (
+                                                    <Tooltip title={a.key}>
+                                                        <span className="text-[13px] text-[#1F2A44]">{describe(a)}</span>
+                                                    </Tooltip>
+                                                ),
+                                            },
+                                            {
+                                                title: '类型', dataIndex: 'kind', width: 160,
+                                                render: (k: string) => (
+                                                    <span className="tk-mono text-[11.5px] text-[#8A94AB]">{k}</span>
+                                                ),
+                                            },
+                                        ]}
+                                    />
+                                </div>
+                            </section>
+                        ))}
+                    </div>
+                )}
+            </div>
         </Drawer>
     );
 };

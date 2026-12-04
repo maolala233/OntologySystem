@@ -17,7 +17,6 @@ import {
 import { BuildSummary } from '../../../api/pipeline';
 import { publishApi } from '../../../api/governance';
 import { publishWithDomain } from './publishFlow';
-import QualityPanel from './QualityPanel';
 import AxiomDrawer from './AxiomDrawer';
 import DecoConstellation from '../../../components/DecoConstellation';
 import { ReadOutlined } from '@ant-design/icons';
@@ -219,9 +218,6 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersi
           </div>
         );
       })()}
-      {/* R27：本体质量评估（构建后展示，指标口径与记分卡一致） */}
-      <QualityPanel projectId={projectId} axiomTotal={summary.axioms?.total} />
-
       <AxiomDrawer projectId={projectId} open={axiomOpen}
                    onClose={() => setAxiomOpen(false)} />
       <style>{`
