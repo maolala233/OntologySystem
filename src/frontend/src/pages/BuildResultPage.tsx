@@ -5,7 +5,7 @@
  *
  * 2026-11-17 视觉对齐资产中心「已发布本体详情」：
  *   浅色外壳 + 内缩深色台面（.asset-workspace）→ 左栏深色信息面板（.asset-panel：
- *   身份 / 结构概览 / 质量自检 / 图例 / 操作）→ 右侧占位工具条 + 类实例列表 + 画布。
+ *   身份 / 结构概览 / 图例 / 操作）→ 右侧占位工具条 + 类实例列表 + 画布。
  *   原来「白卡头部 + bg-gray-900 圆角块 + 浮在画布中央的工具条」那套是旧版拼装：
  *   头部白卡和深色画布硬切、工具条压在列表头上、列表树箭头和圆点不共线。
  */
@@ -40,7 +40,7 @@ const AP_DIV = 'rgba(255,255,255,0.07)';
 const AP_STATS = [
     { key: 'classes', label: '类', color: '#B585F2', ink: '#C9AEF8' },
     { key: 'instances', label: '实例', color: '#5B8DEF', ink: '#9BC0F7' },
-    { key: 'relations', label: '关系', color: '#5AC8FA', ink: '#8BDCF2' },
+    { key: 'relations', label: '关系类型', color: '#5AC8FA', ink: '#8BDCF2' },
     { key: 'properties', label: '属性', color: '#F2B950', ink: '#F5D08C' },
 ] as const;
 
@@ -270,11 +270,6 @@ const BuildResultPage: React.FC = () => {
         return <WorkspaceSkeleton breadcrumbs={breadcrumbs} />;
     }
 
-    const sc = (summary.pipeline?.selfcheck || null) as null | {
-        rounds?: number; fixed?: number; remaining?: number;
-    };
-    const checks = summary.checks;
-    const checkPassed = !checks || checks.error_count === 0;
     const statusMeta = PROJECT_STATUS[projectStatus] || PROJECT_STATUS.ready;
 
     // 结构概览：优先用构建摘要（口径与详情页一致），图谱没加载出来时不会掉成 0
@@ -282,7 +277,10 @@ const BuildResultPage: React.FC = () => {
         switch (key) {
             case 'classes': return summary.schema?.classes_total ?? 0;
             case 'instances': return summary.instances?.total ?? 0;
-            case 'relations': return summary.relation_stats?.total_edges ?? summary.relations_total ?? graphEdges.length;
+            case 'relations':
+                // 关系类型数（与骨架/项目列表同口径），不再把类型边/层级边算成「关系」
+                return summary.relation_stats?.relation_types
+                    ?? summary.schema?.object_properties_total ?? 0;
             case 'properties':
                 return (summary.schema?.object_properties_total ?? 0)
                     + (summary.schema?.datatype_properties_total ?? 0);
@@ -503,7 +501,7 @@ const BuildResultPage: React.FC = () => {
                     }
                 `}</style>
 
-                {/* ── 左栏：项目身份 + 结构概览 + 质量自检 + 图例 + 操作 ──
+                {/* ── 左栏：项目身份 + 结构概览 + 图例 + 操作 ──
                     原来这些（除了图例）挤在页面顶部一张白卡里，和深色画布硬切成两块；
                     并进深色面板后，整页只剩"一块台面"这一个材质 */}
                 <div
@@ -594,38 +592,7 @@ const BuildResultPage: React.FC = () => {
                             </div>
                         )}
 
-                        {/* 质量自检（原头部卡里的两个标签）：状态点 + 说明，
-                            比 antd 预设色标签（浅绿/浅红底）压在深色面板上更贴这套材质 */}
-                        {(checks || sc) && (
-                            <div className="border-b px-5 py-3.5" style={{ borderColor: AP_DIV }}>
-                                <div className="mb-2 flex items-center gap-2 text-[13px] font-semibold text-[#E6EAF2]">
-                                    <span className="ap-mark" aria-hidden />
-                                    质量自检
-                                </div>
-                                {checks && (
-                                    <div className="flex items-center gap-2 text-[12.5px]">
-                                        <span
-                                            className="h-2 w-2 shrink-0 rounded-full"
-                                            style={{
-                                                background: checkPassed ? '#34C3A4' : '#F2685C',
-                                                boxShadow: `0 0 8px ${checkPassed ? 'rgba(52,195,164,0.75)' : 'rgba(242,104,92,0.75)'}`,
-                                            }}
-                                        />
-                                        <span style={{ color: checkPassed ? '#8BE8CF' : '#FFB4AC' }}>
-                                            {checkPassed ? '机检通过' : `机检 ${checks.error_count} 处问题`}
-                                        </span>
-                                    </div>
-                                )}
-                                {sc && (
-                                    <div className="mt-1.5 text-[12px] leading-5 text-[#A9B7D9]">
-                                        自检修复 {sc.rounds ?? 0} 轮 · 修复 {sc.fixed ?? 0} 处
-                                        {(sc.remaining ?? 0) > 0 && (
-                                            <span style={{ color: '#F5D08C' }}> · 剩余 {sc.remaining} 硬伤</span>
-                                        )}
-                                    </div>
-                                )}
-                            </div>
-                        )}
+
 
                         {/* 图例：配色与画布一致（深色主题档），圆点上带一层同色荧光。
                             面板最后一段，所以不画下边线（否则面板底部会多一条悬空的发丝线） */}

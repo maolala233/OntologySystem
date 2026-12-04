@@ -61,7 +61,9 @@ def _build_project_list_items(db: Session, rows: list[Project], *,
         db.query(Entity.project_id, sa_func.count())
         .filter(Entity.project_id.in_(ids),
                 Entity.is_class_node.is_(False),
-                Entity.status != "merged")
+                # 与构建结果页同口径：合并/驳回的实例都不算（列表此前只排 merged，
+                # 会比重检后的真实实例数偏大）
+                Entity.status.notin_(("merged", "rejected")))
         .group_by(Entity.project_id).all())
 
     # 比发布版本新的构建版本存在 → 「已发布但内容已更新」（重新构建过、可重新发布）
@@ -80,16 +82,23 @@ def _build_project_list_items(db: Session, rows: list[Project], *,
     node_expr = _project_node_count_expr(db)
     if node_expr is None:
         node_expr = sa_func.literal(0)
+    arch_expr = _project_archived_count_expr(db)
+    if arch_expr is None:
+        arch_expr = sa_func.literal(0)
     counts: dict = {
-        pid: (int(cls_n or 0), int(node_n or 0))
-        for pid, cls_n, node_n in db.query(
-            Project.id, cls_expr.label("cls_total"), node_expr.label("nodes_total"))
+        pid: (int(cls_n or 0), int(node_n or 0), int(arch_n or 0))
+        for pid, cls_n, node_n, arch_n in db.query(
+            Project.id, cls_expr.label("cls_total"), node_expr.label("nodes_total"),
+            arch_expr.label("archived_total"))
         .filter(Project.id.in_(ids)).all()
     }
 
     out: list[ProjectBrief] = []
     for p in rows:
-        classes_total, nodes_total = counts.get(p.id, (0, 0))
+        classes_total, nodes_total, archived_total = counts.get(p.id, (0, 0, 0))
+        # 归档类仍留在 schema.classes 里（读取时过滤），列表此前直接把数组长度当类数，
+        # 会出现「列表 218 类 / 详情 113 类」。这里扣掉归档，与构建结果页同口径。
+        classes_total = max(0, classes_total - archived_total)
         item = ProjectBrief.model_validate(p)
         # 判定顺序（2026-11-09 测试4）：构建中/待构建 > 已发布 > 已构建 > 草稿——
         # 发布后重新构建必须显示「构建中」，不能被 is_published 吞掉
@@ -207,6 +216,26 @@ def _project_node_count_expr(db: Session):
     return None
 
 
+def _project_archived_count_expr(db: Session):
+    """SQL 侧归档类数量：schema.archived_classes 数组长度。
+
+    schema.classes 里保留归档类（读取时按 archived_labels 过滤），列表统计必须扣掉，
+    否则会出现「列表 218 类 / 进入项目 113 类」的口径差。
+    """
+    from sqlalchemy import func
+
+    dialect = db.get_bind().dialect.name
+    if dialect == "mysql":
+        return func.coalesce(
+            func.json_length(func.json_extract(
+                Project.graph_data, "$.schema.archived_classes")), 0)
+    if dialect == "sqlite":
+        return func.coalesce(
+            func.json_array_length(func.json_extract(
+                Project.graph_data, "$.schema.archived_classes")), 0)
+    return None
+
+
 @router.get("/my/paged", response_model=ProjectPage)
 def get_my_projects_paged(
     scope: str = "mine",
@@ -301,10 +330,12 @@ def get_my_projects_paged(
                 raise HTTPException(
                     status_code=400,
                     detail="当前数据库不支持按 draft/ready 状态筛选")
+            arch_expr = _project_archived_count_expr(db) or func.literal(0)
+            active_cls = cls_expr - arch_expr
             if "ready" in wanted:
-                preds.append(and_(idle_cond, not_published, cls_expr > 0))
+                preds.append(and_(idle_cond, not_published, active_cls > 0))
             if "draft" in wanted:
-                preds.append(and_(idle_cond, not_published, cls_expr == 0))
+                preds.append(and_(idle_cond, not_published, active_cls == 0))
         status_cond = or_(*preds)
         rows_q = rows_q.filter(status_cond)
         count_q = count_q.filter(status_cond)
@@ -368,8 +399,12 @@ def get_project(project_id: int, lean: bool = Query(False),
     item = ProjectListItem.model_validate(project)
     gd = project.graph_data if isinstance(project.graph_data, dict) else {}
     schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    # 与列表/构建结果同口径：归档类不算活动类
+    _archived_labels = {str(c.get("label")) for c in (schema.get("archived_classes") or [])
+                        if isinstance(c, dict)}
     classes_total = len([c for c in (schema.get("classes") or [])
-                         if isinstance(c, dict) and c.get("label")])
+                         if isinstance(c, dict) and c.get("label")
+                         and str(c.get("label")) not in _archived_labels])
     from sqlalchemy import func as sa_func
 
     from app.tasks.pipeline_tasks import pipeline_build_active, pipeline_schedule_for

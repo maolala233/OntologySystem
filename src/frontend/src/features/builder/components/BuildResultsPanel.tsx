@@ -76,7 +76,9 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersi
   // 右角给一枚同色淡底图标块（与「我的项目」统计卡同一件装饰），把右侧那片空白填掉
   const statCards = [
     { title: '类', value: summary.schema.classes_total, c: '#6D3FD8', t: 'rgba(139,92,246,0.16)', icon: <AppstoreOutlined /> },
-    { title: '关系', value: summary.relation_stats?.total_edges ?? summary.relations_total, c: '#1B87AD', t: 'rgba(27,135,173,0.14)', icon: <PartitionOutlined /> },
+    // 「关系」与骨架/项目列表同口径：关系类型数（object properties）。此前取 total_edges，
+    // 把 instance_of/subclass_of 等类型与层级边也算进来，上百个关系类型会显示成几百条边。
+    { title: '关系类型', value: summary.relation_stats?.relation_types ?? summary.schema?.object_properties_total ?? 0, c: '#1B87AD', t: 'rgba(27,135,173,0.14)', icon: <PartitionOutlined /> },
     { title: '实例', value: summary.instances.total, c: '#2F62D8', t: 'rgba(91,141,239,0.16)', icon: <ClusterOutlined /> },
     { title: '公理', value: summary.axioms.total, c: '#B8790F', t: 'rgba(242,185,80,0.24)', icon: <SafetyCertificateOutlined /> },
   ];
