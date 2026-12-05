@@ -15,6 +15,7 @@ import EmptyState from '../components/EmptyState';
 import { publishApi } from '../api/governance';
 import { ProjectData } from '../types/ontology';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
+import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../shared/treeKey';
 
 /** 资产详情返回的是「发布快照」视角，比构建器的 ProjectData 多这几个字段（2026-11-16） */
 interface AssetProjectData extends ProjectData {
@@ -213,17 +214,20 @@ const AssetDetailPage: React.FC = () => {
         const q = treeSearchQuery.toLowerCase();
         const nodes = classNodes.map((classNode) => {
             const title = classNode.data?.label || '未命名类';
-            const children = (classToInstances[classNode.id] || []).map((iid) => {
+            const classKey = String(classNode.id);
+            // 多类归属实例去重 + 组合 key（antd Tree key 必须全局唯一）
+            const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
                 const inst = graphNodes.find((n) => n.id === iid);
                 return {
                     title: inst?.data?.label || '未命名实例',
-                    key: iid,
+                    key: makeInstanceTreeKey(classKey, String(iid)),
+                    dataNodeId: String(iid),
                     icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#5B8DEF' }} />,
                     isLeaf: true,
                     searchableTitle: inst?.data?.label || '未命名实例',
                 };
             });
-            return { title, key: classNode.id, icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#B585F2' }} />, children, searchableTitle: title };
+            return { title, key: classKey, dataNodeId: classKey, icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#B585F2' }} />, children, searchableTitle: title };
         });
         if (!q) return nodes;
         return nodes
@@ -244,11 +248,16 @@ const AssetDetailPage: React.FC = () => {
     const listTreeAllExpanded = listExpandableNodes.length > 0
         && listExpandableNodes.every((n: any) => manualExpandedKeys.has(n.key));
 
-    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys) => {
+    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys, info) => {
         if (selectedKeys.length === 0) return;
         setSelectedEdge(null);
-        setSelectedNode({ type: 'node', id: selectedKeys[0] as string });
+        setSelectedNode({ type: 'node', id: treeNodeId(info.node) || String(selectedKeys[0]) });
     };
+    const treeSelectedKeys = useMemo(() => {
+        if (!selectedNode) return [];
+        const keys = findTreeKeysByNodeId(listTreeData as any[], selectedNode.id);
+        return keys.length ? keys : [selectedNode.id];
+    }, [listTreeData, selectedNode]);
 
     // 展开/收起只改变视图，入口文案已随状态切换，不再弹全局提示（2026-11-20）
     const toggleExpand = (node: any) => {
@@ -846,7 +855,7 @@ const AssetDetailPage: React.FC = () => {
                                             showIcon
                                             expandedKeys={Array.from(manualExpandedKeys)}
                                             onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}
-                                            selectedKeys={selectedNode ? [selectedNode.id] : []}
+                                            selectedKeys={treeSelectedKeys}
                                             onSelect={onTreeSelect}
                                             treeData={listTreeData as any}
                                             blockNode

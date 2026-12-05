@@ -20,6 +20,7 @@ import { projectsApi } from '../../../api/projects';
 import { setUnsavedGuard } from '../../../utils/unsavedGuard';
 import Tip from '../../../shared/Tip';
 import { useImeSafeSearch } from '../../../shared/useImeSafeSearch';
+import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../../../shared/treeKey';
 import { extractionApi } from '../../../api/extraction';
 import { versionsApi } from '../../../api/governance';
 import { graphApi, graphEditApi, GraphEditResult } from '../../../api/graphview';
@@ -407,17 +408,20 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         const q = treeSearchQuery.toLowerCase();
         const nodes = classNodes.map((classNode) => {
             const title = classNode.data?.label || '未命名类';
-            const children = (classToInstances[classNode.id] || []).map((iid) => {
+            const classKey = String(classNode.id);
+            // 多类归属实例会重复出现：去重 + 组合 key（antd Tree key 必须全局唯一）
+            const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
                 const inst = graphNodes.find((n) => n.id === iid);
                 return {
                     title: inst?.data?.label || '未命名实例',
-                    key: iid,
+                    key: makeInstanceTreeKey(classKey, String(iid)),
+                    dataNodeId: String(iid),
                     icon: <span className="inline-block w-3 h-3 rounded-full mr-2" style={{ background: '#5B8DEF' }} />,
                     isLeaf: true,
                     searchableTitle: inst?.data?.label || '未命名实例',
                 };
             });
-            return { title, key: classNode.id, icon: <span className="inline-block w-3 h-3 rounded-full mr-2" style={{ background: '#B585F2' }} />, children, searchableTitle: title };
+            return { title, key: classKey, dataNodeId: classKey, icon: <span className="inline-block w-3 h-3 rounded-full mr-2" style={{ background: '#B585F2' }} />, children, searchableTitle: title };
         });
         if (!q) return nodes;
         return nodes
@@ -438,11 +442,16 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
     const listTreeAllExpanded = listExpandableNodes.length > 0
         && listExpandableNodes.every((n: any) => manualExpandedKeys.has(n.key));
 
-    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys) => {
+    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys, info) => {
         if (selectedKeys.length === 0) return;
         setSelectedEdge(null);
-        setSelectedNode({ type: 'node', id: selectedKeys[0] as string });
+        setSelectedNode({ type: 'node', id: treeNodeId(info.node) || String(selectedKeys[0]) });
     };
+    const treeSelectedKeys = useMemo(() => {
+        if (!selectedNode) return [];
+        const keys = findTreeKeysByNodeId(listTreeData as any[], selectedNode.id);
+        return keys.length ? keys : [selectedNode.id];
+    }, [listTreeData, selectedNode]);
 
     // 展开/收起只改变视图，入口文案已随状态切换，不再弹全局提示（2026-11-20）
     const toggleExpand = (node: any) => {
@@ -896,7 +905,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                         showIcon
                                         expandedKeys={Array.from(manualExpandedKeys)}
                                         onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}
-                                        selectedKeys={selectedNode ? [selectedNode.id] : []}
+                                        selectedKeys={treeSelectedKeys}
                                         onSelect={onTreeSelect}
                                         treeData={listTreeData as any}
                                         blockNode

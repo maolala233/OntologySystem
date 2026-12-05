@@ -6,6 +6,7 @@ import type { TreeProps } from 'antd';
 import { message, confirmModal, notifyError } from '../../../shared/feedback';
 import Tip from '../../../shared/Tip';
 import { useImeSafeSearch } from '../../../shared/useImeSafeSearch';
+import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../../../shared/treeKey';
 import EmptyState from '../../../components/EmptyState';
 import {
     SaveOutlined,
@@ -1750,20 +1751,28 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
 
         return classNodes.map(classNode => {
             const classTitle = classNode.data?.label || '未命名类';
-            const children = classToInstances[classNode.id]?.map(instance => {
+            const classKey = String(classNode.id);
+            // 多类归属实例去重 + 组合 key（antd Tree key 必须全局唯一）
+            const seen = new Map<string, any>();
+            (classToInstances[classNode.id] || []).forEach((instance: any) => {
+                if (instance?.id != null) seen.set(String(instance.id), instance);
+            });
+            const children = Array.from(seen.values()).map(instance => {
                 const instanceTitle = instance.data?.label || '未命名实例';
                 return {
                     title: instanceTitle,
-                    key: instance.id,
+                    key: makeInstanceTreeKey(classKey, String(instance.id)),
+                    dataNodeId: String(instance.id),
                     icon: <span className="inline-block w-3 h-3 rounded-full mr-2 bg-[#f79767]" />,
                     isLeaf: true,
                     searchableTitle: instanceTitle,
                 };
-            }) || [];
+            });
 
             return {
                 title: classTitle,
-                key: classNode.id,
+                key: classKey,
+                dataNodeId: classKey,
                 icon: <span className="inline-block w-3 h-3 rounded-full mr-2 bg-[#4cc9f0]" />,
                 children,
                 searchableTitle: classTitle,
@@ -1787,14 +1796,19 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
         && listExpandableNodes.every((n: any) => manualExpandedKeys.has(n.key));
 
     // 树节点点击
-    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys) => {
+    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys, info) => {
         if (selectedKeys.length === 0) return;
-        const key = selectedKeys[0] as string;
+        const key = treeNodeId(info.node) || String(selectedKeys[0]);
         const node = nodes.find(n => n.id === key);
         if (node) {
             onNodeClick(node);
         }
     };
+    const treeSelectedKeys = useMemo(() => {
+        if (!selectedElement) return [];
+        const keys = findTreeKeysByNodeId(listTreeData as any[], selectedElement.id);
+        return keys.length ? keys : [selectedElement.id];
+    }, [listTreeData, selectedElement]);
 
     // 全部展开/折叠（仅控制列表内部显示，不影响画布）
     const expandAllTreeNodes = () => {
@@ -2293,7 +2307,7 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                                         showIcon
                                         expandedKeys={Array.from(manualExpandedKeys)}
                                         onExpand={onTreeExpand}
-                                        selectedKeys={selectedElement ? [selectedElement.id] : []}
+                                        selectedKeys={treeSelectedKeys}
                                         onSelect={onTreeSelect}
                                         treeData={listTreeData}
                                         blockNode

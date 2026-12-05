@@ -22,6 +22,7 @@ import {
 import { pipelineApi } from '../api/pipeline';
 import { projectsApi } from '../api/projects';
 import { PROJECT_STATUS } from '../shared/projectStatus';
+import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../shared/treeKey';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
 import { useBuilderStore } from '../features/builder/store';
 import D3ForceGraph, { spacingLabel } from '../components/OntologyGraph/D3ForceGraph';
@@ -196,11 +197,15 @@ const BuildResultPage: React.FC = () => {
         const q = treeSearchQuery.toLowerCase();
         const nodes = classNodes.map((classNode) => {
             const title = classNode.data?.label || '未命名类';
-            const children = (classToInstances[classNode.id] || []).map((iid) => {
+            const classKey = String(classNode.id);
+            // 同一实例可能多类归属（多条 instance_of）：去重 + 组合 key，
+            // 否则 antd Tree 会报 "Same 'key' exist in the Tree"
+            const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
                 const inst = graphNodes.find((n) => n.id === iid);
                 return {
                     title: inst?.data?.label || '未命名实例',
-                    key: iid,
+                    key: makeInstanceTreeKey(classKey, String(iid)),
+                    dataNodeId: String(iid),
                     icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#5B8DEF' }} />,
                     isLeaf: true,
                     searchableTitle: inst?.data?.label || '未命名实例',
@@ -208,7 +213,8 @@ const BuildResultPage: React.FC = () => {
             });
             return {
                 title,
-                key: classNode.id,
+                key: classKey,
+                dataNodeId: classKey,
                 icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#B585F2' }} />,
                 children,
                 searchableTitle: title,
@@ -233,11 +239,17 @@ const BuildResultPage: React.FC = () => {
     const listTreeAllExpanded = listExpandableNodes.length > 0
         && listExpandableNodes.every((n: any) => manualExpandedKeys.has(n.key));
 
-    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys) => {
+    const onTreeSelect: TreeProps['onSelect'] = (selectedKeys, info) => {
         if (selectedKeys.length === 0) return;
         setSelectedEdge(null);
-        setSelectedNode({ type: 'node', id: selectedKeys[0] as string });
+        // 实例 key 是「类::inst::实例」组合键；选中详情要用真实图节点 id
+        setSelectedNode({ type: 'node', id: treeNodeId(info.node) || String(selectedKeys[0]) });
     };
+    const treeSelectedKeys = useMemo(() => {
+        if (!selectedNode) return [];
+        const keys = findTreeKeysByNodeId(listTreeData as any[], selectedNode.id);
+        return keys.length ? keys : [selectedNode.id];
+    }, [listTreeData, selectedNode]);
 
     const expandAllInstances = () => {
         const classIdsWithInstances = new Set(
@@ -741,7 +753,7 @@ const BuildResultPage: React.FC = () => {
                                             showIcon
                                             expandedKeys={Array.from(manualExpandedKeys)}
                                             onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}
-                                            selectedKeys={selectedNode ? [selectedNode.id] : []}
+                                            selectedKeys={treeSelectedKeys}
                                             onSelect={onTreeSelect}
                                             treeData={listTreeData as any}
                                             blockNode
