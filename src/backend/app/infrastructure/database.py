@@ -938,6 +938,12 @@ def _register_graph_rows_listener() -> None:
                  and (obj in session.new or session.is_modified(obj, ["graph_data"]))]
         if not dirty:
             return
+        # 批量核验（auto_adjudication）期间延迟图投影：实体合并/公理申报逐条 commit
+        # 时不再各重建一次行表（368 实测单次 7.4s × 600+ 项 = 1 小时）。由调用方
+        # 在批次结束时统一 sync 一次；这里只记脏标记。
+        if session.info.get("defer_graph_rows"):
+            session.info["graph_rows_dirty"] = True
+            return
         from app.services.graph_rows import sync_project_rows
 
         for proj in dirty:

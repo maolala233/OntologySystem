@@ -947,7 +947,9 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
             setNeighborhoodPinId(canvasId);
             focusSeqRef.current += 1;
             setFocusRequest({ nodeId: canvasId, seq: focusSeqRef.current });
-        } catch { /* 聚焦失败不阻断详情浏览 */ }
+        } catch {
+            message.warning('画布聚焦失败：节点可能未在当前视图，可先展开所属类再试');
+        }
     }, [projectId, nodes, edges, expandedNodeIds]);
 
     const handleSaveProperties = (values: any) => {
@@ -2321,7 +2323,7 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
 
                         {loading && (
                             <div className="absolute inset-0 flex items-center justify-center z-50" style={{ background: 'rgba(15, 20, 32, 0.75)' }}>
-                                <Spin size="large" tip="正在加载..." />
+                                <Spin size="large" tip="正在加载..."><div style={{ minHeight: 64 }} /></Spin>
                             </div>
                         )}
 
@@ -3112,7 +3114,7 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                             <div className="py-2">
                                 {isDocLoading ? (
                                     <div className="flex justify-center py-8">
-                                        <Spin tip="加载中..." />
+                                        <Spin tip="加载中..."><div style={{ minHeight: 48 }} /></Spin>
                                     </div>
                                 ) : uploadedDocuments.length === 0 ? (
                                     <div className="text-center py-8 text-gray-500">

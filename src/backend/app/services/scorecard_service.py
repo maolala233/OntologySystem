@@ -4,6 +4,7 @@
 # 数据来源：B2 schema_checks、B9 evidence_closure、审核工作流、实体行表。
 from __future__ import annotations
 
+import copy
 from collections import defaultdict
 from datetime import datetime, timedelta
 
@@ -72,7 +73,14 @@ def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
     from app.services.evidence_closure import tbox_evidence_closure
 
     gd = gd if isinstance(gd, dict) else {}
-    schema = gd.get("schema") or {}
+    # 旧构建兜底（2026-12-05）：治理合并把类名降级为别名后，其它类的父类引用可能
+    # 仍是旧名（如「业务系统→接入系统」），会让结构检查误判悬空父类。评分前在副本
+    # 上做一次确定性引用归一，保证展示口径与当前 TBox 语义一致；不写回数据库。
+    from app.services.schema_reference_repair import repair_schema_references
+
+    schema = copy.deepcopy(gd.get("schema") or {})
+    if isinstance(schema, dict):
+        repair_schema_references(schema, lift_archived=True)
     classes = [c for c in (schema.get("classes") or [])
                if isinstance(c, dict) and c.get("label")]
     ops = [o for o in (schema.get("object_properties") or [])
@@ -330,6 +338,8 @@ def compute_scorecard(db: Session, project_id: int, gd: dict) -> dict:
         "cq_total": cq_total,
         "cq_covered": cq_covered,
         "cq_coverage_rate": round(cq_covered / cq_total, 3) if cq_total else 0.0,
+        # 2026-12-05：构建期 AI 对建议级警告的处理记录（含高风险动作），供质量卡展示
+        "warning_repairs": list(schema.get("warning_repairs") or [])[-20:],
     }
 
 

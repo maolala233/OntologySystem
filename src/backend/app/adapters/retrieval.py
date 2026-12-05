@@ -1031,6 +1031,12 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
         axiom_hits = _axiom_sources(query, db) if query.use_graph else []
         seeds = _match_entities(db, query)
         facts = _graph_expand(db, query, seeds) if query.use_graph else []
+        # 结构边（instance_of/subclass_of）只表达成员关系，类清单引用已覆盖；
+        # 挤在图事实名额里会把「访问/途经/包含」等真语义边和原文切片顶掉。
+        _structural = {"instance_of", "subclass_of", "sub_class_of", "rdf:type",
+                       "type", "属于类"}
+        facts = [f for f in facts
+                 if str(f.get("predicate") or "") not in _structural]
         if facts:
             prov = _prov_by_entity(db, query.project_id,
                                    sorted({i for f in facts for i in f["entity_ids"]}))
@@ -1149,9 +1155,17 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
     emergency = bool(_EMERGENCY_RE.search(query.question or ""))
     graph_cap = 3 if emergency else MAX_GRAPH_FACTS
     source_cap = MAX_SOURCES + 2 if emergency else MAX_SOURCES
-    fused = (_dedup(inventory)[:3] + axiom_hits[:2] + _dedup(graph_facts)[:graph_cap]
-             + _dedup(text_hits))
-    result = fused[:source_cap]
+    # 原文切片保底名额（2026-12-05）：此前「类清单 3 + 公理 2 + 图事实 5」正好
+    # 占满 10 条，text_hits 排在最后被整段截掉——拓扑/架构题因此拿不到原文，
+    # 本体增强反而答不过纯 RAG（386 CQ467/CQ475 实测）。现在先留够原文再排图源。
+    text_pool = _dedup(text_hits)
+    text_reserve = max(4, source_cap // 2)
+    text_keep = min(len(text_pool), text_reserve)
+    graph_budget = max(0, source_cap - text_keep)
+    graph_ordered = (_dedup(inventory)[:2] + _dedup(graph_facts)[:graph_cap]
+                     + axiom_hits[:1])
+    graph_taken = graph_ordered[:graph_budget]
+    result = graph_taken + text_pool[:source_cap - len(graph_taken)]
     # 语义推理引用垫底补充（不与事实混排）：
     # 推理引用有保留名额——事实满额时压缩事实到 8 条，保证层级/归属类问题
     # 能拿到推理证据；事实不足时推理最多补 MAX_INFERRED_SOURCES 条

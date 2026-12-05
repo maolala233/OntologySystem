@@ -223,6 +223,19 @@ export interface Scorecard {
     cq_covered?: number;
     cq_coverage_rate?: number;
     archived_count?: number;
+    /** 构建期 AI 对建议级警告的处理记录（高风险动作需复核） */
+    warning_repairs?: Array<{
+        action: 'set_parent' | 'merge_alias' | 'remove_parent' | 'keep' | string;
+        label?: string;
+        parent?: string;
+        into?: string;
+        risk?: 'low' | 'medium' | 'high' | string;
+        confidence?: number;
+        reason?: string;
+        applied?: boolean;
+        skipped_reason?: string;
+        at?: string;
+    }>;
     /** qOntology 风格质量验证（2026-11-30） */
     validation?: {
         overall_score: number;

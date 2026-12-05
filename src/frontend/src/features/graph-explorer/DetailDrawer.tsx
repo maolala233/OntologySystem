@@ -78,7 +78,7 @@ const ChunkContextModal: React.FC<{
             }
         >
             {loading ? (
-                <div className="py-10 text-center"><Spin tip="加载切片原文…" /></div>
+                <div className="py-10 text-center"><Spin tip="加载切片原文…"><div style={{ minHeight: 48 }} /></Spin></div>
             ) : chunk ? (
                 <>
                     {chunk.char_start != null && (

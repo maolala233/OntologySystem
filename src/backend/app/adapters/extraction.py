@@ -1826,6 +1826,10 @@ INSTANCE_SYSTEM_PROMPT = (
     "不能抽成实例；实例的 label 也不得与任何类名相同。"
     "若切片只是制度/定义/规则（没有任何具体个体），entities 返回空数组 []，这是正确答案，"
     "不要为凑数把类或子类降格成实例。"
+    "表格的「序号/流水号/行号」列取值（尤其连续递增的 1、2、3…）不是实例名，不要据此建实例；"
+    "一行记录的主体请用名称列（字段名/名称/系统名称/接口编码等）作 label，序号放进 props。"
+    "列名、表名、栏目名本身也不是实例。整张清单的主体都是业务编码（产品码/校验码等）时，"
+    "才可用该编码作 label。"
     "同一实体的多种称呼都出现时各抽一次，后续消解会合并。\n"
     "3. 每个实例/关系必须给出 evidence：从切片中逐字摘录的原句；没有原文依据的不要抽。"
     "页眉、页脚、页码、水印与密级标识（如「内部资料」「禁止外传」「机密」及页边日期）"
@@ -2070,11 +2074,20 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
     chunks_by_idx = {idx: text for idx, text, _doc, _h in prepared}
     hdr_by_idx = {idx: hdr for idx, _text, _doc, hdr in prepared}
     # 结构映射命中的切片跳过 LLM 实例抽取（349 双通道根除）：实体+行内关系由
-    # 确定性展开唯一产出，LLM 只服务叙事/混合切片——双形态重复实例源头根治
+    # 确定性展开唯一产出，LLM 只服务叙事/混合切片——双形态重复实例源头根治。
+    # 续行切片的列数回退与 expand_all 同口径：只认同文档已命中过的映射签名，
+    # 防止把无关的同列表格整段交给错误映射（386 交接表事故的通用防线）。
     from app.adapters.structure_expand import mapping_hit
 
-    _skip_llm = {idx for idx, text, _d, hdr in prepared
-                 if structure_maps and mapping_hit(text, hdr, structure_maps)}
+    _by_sig = {m.get("signature"): m for m in (structure_maps or [])}
+    _doc_sigs: dict[str, set[str]] = {}
+    _skip_llm: set[int] = set()
+    for idx, text, doc, hdr in prepared:
+        if hdr and hdr in _by_sig:
+            _doc_sigs.setdefault(doc, set()).add(hdr)
+        if structure_maps and mapping_hit(text, hdr, structure_maps,
+                                          allowed_sigs=_doc_sigs.get(doc, set())):
+            _skip_llm.add(idx)
     if _skip_llm:
         print(f"[instances] {len(_skip_llm)}/{len(prepared)} 个切片命中结构映射，"
               f"跳过 LLM 实例抽取（确定性展开接管）")

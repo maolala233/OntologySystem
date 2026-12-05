@@ -988,6 +988,29 @@ def run_instance_extraction(self, project_id: int,
             except Exception as _rep_err:  # noqa: BLE001 —— 修复失败不阻塞抽取
                 repair_stats = {"error": str(_rep_err)[:200]}
 
+            # 实例名质量守卫（平台级，2026-12-05）：表格「序号/行号」或被当实例名的
+            # 布尔/状态取值（是/否）会在任何项目复现（386 业务系统、368/379 接口字段）。
+            # 规则：有名称属性（字段名/名称…）→ 改用名称并合并；无名称、同类有命名
+            # 实例且数字连续 → 判行号噪音剔除；整类都是数字（产品码/校验码）→ 保留。
+            try:
+                from app.services.instance_quality import (
+                    clean_sequence_instances, rewrite_relations,
+                )
+
+                result.entities, _iq = clean_sequence_instances(result.entities)
+                _remaining = {str(getattr(e, "label", "") or "") for e in result.entities}
+                result.relations, _irq = rewrite_relations(
+                    result.relations, _iq.get("renames") or {},
+                    _iq.get("removed_labels") or set(), _remaining)
+                if _iq.get("renamed") or _iq.get("removed") or _irq.get("dropped"):
+                    result.warnings.append(
+                        f"实例名质量守卫：序号/取值改名称 {_iq.get('renamed', 0)} 条、"
+                        f"过滤噪音实例 {_iq.get('removed', 0)} 条、"
+                        f"合并重复 {_iq.get('deduped', 0)} 条、"
+                        f"清理悬空边 {_irq.get('dropped', 0)} 条")
+            except Exception as _iq_err:  # noqa: BLE001 —— 守卫失败不阻塞抽取
+                result.warnings.append(f"实例名质量守卫执行失败（已跳过）：{_iq_err}")
+
             # 全部切片失败（如 LLM 连接中断）：不写画布，避免用空实例覆盖已有图谱
             # 判据同 schema：只数「抽取失败」警告，守卫提示（伪个体剔除等）不算连接故障
             _inst_fail = sum(1 for _w in result.warnings if "抽取失败" in str(_w))

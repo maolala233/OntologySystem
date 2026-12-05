@@ -2411,6 +2411,31 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _logger.warning(f"[pipeline] 过度抽取治理失败 project={project_id}: {_gov_err}")
             profile_stage_end("schema_governance", status="done", detail="完成")
 
+            # ── 建议级警告的 AI 清理（2026-12-05）：硬伤清零后，把孤岛类/单子类链/
+            # 兄弟层级等建议项交给 AI 判断；有实例的类禁止合并，高风险动作需更高
+            # 置信度；落地后复跑机检，新增硬伤则整轮回滚。结果写入 schema.warning_repairs
+            # 供质量卡展示"高风险 AI 代处理"。
+            profile_stage_begin("warning_repair", "建议项清理", tracked=False)
+            try:
+                from app.services.schema_warning_repair import run_warning_repair
+
+                _sub_stage_progress(task_id, "adjudicate", 100,
+                                    "构建收尾：AI 整理结构建议项…",
+                                    steps=_final_steps)
+                _wr = run_warning_repair(project_id, db,
+                                         model_config_id=model_config_id,
+                                         cancel_fn=lambda: is_cancelled(task_id))
+                summary["warning_repair"] = {
+                    k: _wr.get(k) for k in
+                    ("warnings", "applied", "high_risk", "kept", "rejected",
+                     "rolled_back", "skipped") if _wr.get(k) is not None}
+                db.expire_all()
+            except Exception as _wr_err:  # noqa: BLE001 —— 建议项清理失败不阻塞构建
+                from app.core.logging import logger as _logger
+
+                _logger.warning(f"[pipeline] 建议项清理失败 project={project_id}: {_wr_err}")
+            profile_stage_end("warning_repair", status="done", detail="完成")
+
             # 收尾再对账一次：治理/自检可能重写 graph_data，最后确认索引行和多类成员
             # 都在终态里（重复执行幂等，失败不阻断）。
             profile_stage_begin("index_reconcile", "索引对账", tracked=False)

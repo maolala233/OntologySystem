@@ -368,17 +368,20 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
         # 前置 commit 会触发 graph_data → 行表重建（Entity 行 id 全换），预载的
         # ORM 对象随即失效；复验前必须重新加载，否则 find_data_contradictions
         # 访问旧对象抛 ObjectDeletedError 把整个核检阶段打挂（2026-12-03 实测）。
-        try:
-            db.expire_all()
-            all_ents, all_rels = _ents_rels()
-        except Exception:  # noqa: BLE001 —— 重载失败沿用旧集合，复验会自然失败
-            pass
+        # 只有数据反证类公理才需要实体/关系；不可满足类只看 TBox，别白重载全表。
+        if _kind in _AXIOM_CONTRA_KINDS:
+            try:
+                db.expire_all()
+                all_ents, all_rels = _ents_rels()
+            except Exception:  # noqa: BLE001 —— 重载失败沿用旧集合，复验会自然失败
+                pass
         unsat_now = (find_unsatisfiable_classes(_schema())
                      if _kind in _AXIOM_UNSAT_KINDS else [])
         new_unsat = [u for u in unsat_now if u["class"] not in baseline]
-        new_contra = ([c for c in find_data_contradictions(_schema(), all_ents, all_rels)
-                       if c["key"] not in base_contra_keys]
-                      if _kind in _AXIOM_CONTRA_KINDS else [])
+        new_contra = []
+        if _kind in _AXIOM_CONTRA_KINDS:
+            new_contra = [c for c in find_data_contradictions(_schema(), all_ents, all_rels)
+                          if c["key"] not in base_contra_keys]
         if new_unsat or new_contra:
             try:
                 undo()
@@ -654,6 +657,7 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
         from app.infrastructure.database import SessionLocal
 
         db = SessionLocal()
+    db_deferred = False
     try:
         import time as _time
 
@@ -666,6 +670,14 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
         if lvl == "off":
             return {"level": lvl, "scanned": 0, "auto_approved": 0, "rolled_back": 0,
                     "skipped": "level_off"}
+        # 批量核验期间延迟 graph_data → 行表全量投影（2026-12-05）：
+        # 实体合并/公理申报逐条 commit 时各重建一次行表，368 实测单次 7.4s、
+        # 600+ 项 = 1 小时。这里置延迟标记，批次结束统一 sync 一次。
+        try:
+            db.info["defer_graph_rows"] = True
+            db_deferred = True
+        except Exception:  # noqa: BLE001 —— 非 ORM session/异常时退回逐次投影
+            db_deferred = False
         from app.infrastructure.database import ReviewItem
 
         pending = (db.query(ReviewItem)
@@ -872,6 +884,37 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             out["llm"] = llm_res
         return out
     finally:
+        # 延迟投影收口：整批核验结束后只重建一次行表（有 graph_data 变更才做）。
+        # 用独立短会话读已提交的 blob，避免主会话未提交内容造成行表/画布分叉。
+        if db_deferred:
+            try:
+                db.info.pop("defer_graph_rows", None)
+                _graph_dirty = bool(db.info.pop("graph_rows_dirty", False))
+            except Exception:  # noqa: BLE001
+                _graph_dirty = False
+            if _graph_dirty:
+                try:
+                    from app.infrastructure.database import (
+                        OutboxEvent, Project, SessionLocal as _GraphSession,
+                    )
+                    from app.services.graph_rows import sync_project_rows
+
+                    _gs = _GraphSession()
+                    try:
+                        _proj = (_gs.query(Project)
+                                 .filter(Project.id == project_id).first())
+                        if _proj is not None:
+                            sync_project_rows(_gs, project_id, _proj.graph_data)
+                            _gs.add(OutboxEvent(
+                                aggregate_type="project",
+                                aggregate_id=project_id,
+                                event_type="project.graph_rebuilt",
+                                payload={"project_id": project_id}))
+                            _gs.commit()
+                    finally:
+                        _gs.close()
+                except Exception as _sync_err:  # noqa: BLE001 —— 投影失败不掩盖裁决结果
+                    print(f"⚠️ [adjudicate] 延迟行表投影失败 project={project_id}: {_sync_err}")
         if own:
             db.close()
 

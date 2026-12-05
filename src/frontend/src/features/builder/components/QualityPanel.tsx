@@ -66,6 +66,17 @@ const QualityPanel: React.FC<Props> = ({ projectId, axiomTotal }) => {
     const constraintPassed = (constraint?.problems ?? 0) === 0;
     const coverageRate = v.target_coverage_rate ?? 0;
     const coveragePassed = coverageRate >= 1;
+    // 构建期 AI 对建议级警告的处理记录（2026-12-05）：只展示已落地的动作，
+    // 高风险（动到有实例较多的类/表格主体等）在抽屉里显著标出，便于复核。
+    const aiRepairs = (sc.warning_repairs || []).filter((r) => r.applied);
+    const highRiskRepairs = aiRepairs.filter((r) => r.risk === 'high');
+    const AI_ACTION_LABEL: Record<string, string> = {
+        set_parent: '补父类',
+        merge_alias: '并入通用类',
+        remove_parent: '断开多余层级',
+        keep: '保留现状',
+    };
+    const RISK_LABEL: Record<string, string> = { high: '高', medium: '中', low: '低' };
 
     const cards = [
         {
@@ -125,6 +136,13 @@ const QualityPanel: React.FC<Props> = ({ projectId, axiomTotal }) => {
                     <span className="flex min-w-0 items-center gap-2">
                         质量评估
                         <TkTag tone={ratingTone}>{v.rating}</TkTag>
+                        {highRiskRepairs.length > 0 && (
+                            <Tooltip title="构建时 AI 对建议级结构问题做了高风险自动调整，详情里可逐条复核">
+                                <span>
+                                    <TkTag tone="amber">AI 高风险调整 {highRiskRepairs.length}</TkTag>
+                                </span>
+                            </Tooltip>
+                        )}
                         <span className="hidden text-[11px] font-normal text-[#8A94AB] md:inline">
                             构建后自动机检 · 满分 100
                         </span>
@@ -315,6 +333,48 @@ const QualityPanel: React.FC<Props> = ({ projectId, axiomTotal }) => {
                             })}
                         </div>
                     </section>
+
+                    {aiRepairs.length > 0 && (
+                        <section>
+                            <SectionHead title="AI 结构调整" hint="构建时自动处理，高风险项建议复核" className="mb-2" />
+                            <div className="qd-card divide-y divide-[rgba(91,141,239,0.10)]">
+                                {aiRepairs.map((r, i) => {
+                                    const high = r.risk === 'high';
+                                    const ink = high ? '#B42318' : r.risk === 'medium' ? '#B8790F' : '#0E8A6D';
+                                    const tint = high ? 'rgba(180,35,24,0.08)' : r.risk === 'medium' ? 'rgba(242,185,80,0.16)' : 'rgba(27,135,173,0.10)';
+                                    const target = r.parent || r.into || '';
+                                    return (
+                                        <div key={`${r.action}-${r.label}-${i}`} className="qd-row flex items-start gap-3 px-4 py-3">
+                                            <span
+                                                className="mt-0.5 flex h-7 min-w-7 flex-none items-center justify-center rounded-lg px-1.5 text-[11px] font-medium"
+                                                style={{ background: tint, color: ink }}
+                                            >
+                                                {RISK_LABEL[r.risk || 'low'] || '—'}风险
+                                            </span>
+                                            <div className="min-w-0 flex-1">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="text-[13px] font-medium text-[#1F2A44]">
+                                                        {AI_ACTION_LABEL[r.action] || r.action}
+                                                    </span>
+                                                    <span className="tk-mono text-[12px] text-[#2A57C6]">
+                                                        {r.label}{target ? ` → ${target}` : ''}
+                                                    </span>
+                                                    {typeof r.confidence === 'number' && (
+                                                        <span className="tk-mono text-[11px] text-[#8A94AB]">
+                                                            置信度 {Math.round(r.confidence * 100)}%
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                {r.reason && (
+                                                    <div className="mt-0.5 text-[12px] leading-5 text-[#66738F]">{r.reason}</div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </section>
+                    )}
 
                     <section>
                         <SectionHead title="实例覆盖率" hint="可实例化类的覆盖情况" className="mb-2" />

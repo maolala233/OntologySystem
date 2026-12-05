@@ -397,7 +397,7 @@ const AssetCenterPage: React.FC = () => {
 
             {loading ? (
                 <div className="flex justify-center items-center h-96">
-                    <Spin size="large" tip="加载中..." />
+                    <Spin size="large" tip="加载中..."><div style={{ minHeight: 64 }} /></Spin>
                 </div>
             ) : loadError ? (
                 <div className="flex flex-col items-center justify-center h-96 px-4">

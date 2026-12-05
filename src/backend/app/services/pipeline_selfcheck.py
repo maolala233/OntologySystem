@@ -116,16 +116,47 @@ def _apply_action(schema: dict, act: dict) -> Optional[str]:
     classes_by_label = {str(c.get("label") or ""): c
                         for c in schema.get("classes") or [] if isinstance(c, dict)}
 
-    def _drop_class(label: str) -> bool:
+    def _drop_class(label: str, redirect: str | None = None) -> bool:
+        """删类并清理/改指引用（redirect 用于合并别名：保留层级而不是丢边）。"""
         c = classes_by_label.get(label)
         if c is None:
             return False
         schema["classes"] = [x for x in schema["classes"] if x is not c]
-        # 引用它的 parent_classes 一并清掉（悬空防御）
+
+        def _map(p) -> str:
+            p = str(p or "")
+            return redirect if (p == label and redirect) else p
+
         for x in schema["classes"]:
-            pc = x.get("parent_classes") or []
-            if label in pc:
-                x["parent_classes"] = [p for p in pc if p != label]
+            x_label = str(x.get("label") or "")
+            for field in ("parent_classes", "disjoint_with", "equivalent_to"):
+                if field not in x:
+                    continue
+                vals = [_map(p) for p in (x.get(field) or [])]
+                vals = list(dict.fromkeys(v for v in vals if v and v != x_label))
+                if vals:
+                    x[field] = vals
+                else:
+                    x.pop(field, None)
+            for field in ("parent", "sub_class_of"):
+                if str(x.get(field) or "") == label:
+                    if redirect:
+                        x[field] = redirect
+                    else:
+                        x.pop(field, None)
+        for op in schema.get("object_properties") or []:
+            if not isinstance(op, dict):
+                continue
+            for side in ("domain", "range"):
+                if str(op.get(side) or "") == label:
+                    if redirect:
+                        op[side] = redirect
+                    else:
+                        op.pop(side, None)
+            for restr in (op.get("cardinality_restrictions") or []):
+                if isinstance(restr, dict) and str(restr.get("class") or "") == label \
+                        and redirect:
+                    restr["class"] = redirect
         return True
 
     if action == "remove_class":
@@ -137,7 +168,7 @@ def _apply_action(schema: dict, act: dict) -> Optional[str]:
         target = classes_by_label.get(into)
         if target is None or not label or label == into or classes_by_label.get(label) is None:
             return None
-        if not _drop_class(label):
+        if not _drop_class(label, redirect=into):
             return None
         aliases = target.setdefault("aliases", [])
         if label not in aliases:
@@ -337,6 +368,13 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
                     fixed_actions.append(desc)
             if applied:
                 fixed_total += applied
+                # 修复动作后的引用归一兜底（别名→正式名；防残留悬空引用）
+                try:
+                    from app.services.schema_reference_repair import repair_schema_references
+
+                    repair_schema_references(schema, lift_archived=False)
+                except Exception:  # noqa: BLE001 —— 归一失败不阻塞本轮修复
+                    pass
                 gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
                 gd["schema"] = schema
                 proj.graph_data = gd

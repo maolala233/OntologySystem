@@ -476,7 +476,7 @@ const OntologyCanvas: React.FC<{ projectId: number }> = ({ projectId }) => {
 
                 {loading && (
                     <div className="absolute inset-0 flex items-center justify-center bg-white/50 z-50">
-                        <Spin size="large" tip="处理中..." />
+                        <Spin size="large" tip="处理中..."><div style={{ minHeight: 64 }} /></Spin>
                     </div>
                 )}
             </ReactFlow>

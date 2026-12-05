@@ -629,7 +629,10 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
             setNeighborhoodPinId(canvasId);
             focusSeqRef.current += 1;
             setFocusRequest({ nodeId: canvasId, seq: focusSeqRef.current });
-        } catch { /* 聚焦失败不阻断详情浏览 */ }
+        } catch {
+            // 聚焦失败不阻断详情浏览，但不能再静默——此前 404/未渲染会让用户觉得按钮无效
+            message.warning('画布聚焦失败：节点可能未在当前视图，可先展开所属类再试');
+        }
     }, [projectId, graphNodes, graphEdges, expandedNodeIds]);
 
     const renderSelectionDrawers = () => {
@@ -643,7 +646,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                         setSelectedNode({ type: 'node', id: nid });
                         focusCanvasNode(nid);
                     }}
-                    onExpandNode={(nid) => focusCanvasNode(nid)}
+                    onExpandNode={(nid, opts) => focusCanvasNode(nid, opts)}
                     reloadKey={editTick}
                     extraNodeActions={(nid) => {
                         const node = graphNodes.find((n) => String(n.id) === nid);

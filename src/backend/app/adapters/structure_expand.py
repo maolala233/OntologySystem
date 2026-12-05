@@ -198,6 +198,9 @@ STRUCTURE_MAP_SYSTEM_PROMPT = (
     "【关系清单】里已有贴合的优先沿用，没有才在新 relations 里声明；\n"
     "4. key_column 必须选行主体标识列（低基数枚举列，如 二级菜单/单据号/接口号），"
     "禁止选场景按钮/长文本规则列——行主体=该列值，全表行共享同一主体时选取值恒定的那列；"
+    "**禁止把「序号/流水号/行号」列选作 key_column**（否则 1、2、3… 会被当成实例名）；"
+    "有名称列（字段名/名称/系统名称/接口编码等）时优先选名称列；"
+    "整张清单的主体都是业务编码（产品码/校验码）时，才可用编码列作 key_column；"
     "同一映射的多个关系列不得共用同一谓词（谓词须体现列语义差异）；\n"
     "5. 拿不准的列给 ignore，宁缺勿滥。\n"
     "只输出一个 JSON 对象，结构严格遵循给定的 JSON Schema。"
@@ -463,6 +466,15 @@ def _clean_cell(v: str) -> str:
     return "" if v in SENTINEL_VALUES else v
 
 
+_SEQ_VALUE_RE = re.compile(r"^[\d\s.,，。:：/／%％\-—_+]+$")
+
+
+def _looks_like_sequence(v: str) -> bool:
+    """纯编号/日期/百分比类取值（2、3、2025-01-01、80%）不是实体名。"""
+    v = str(v or "").strip()
+    return bool(v) and len(v) <= 12 and bool(_SEQ_VALUE_RE.match(v))
+
+
 def _split_multi(v: str) -> list[str]:
     return [t.strip() for t in re.split(r"[;；,，、/\n]", v) if t.strip()
             and t.strip() not in SENTINEL_VALUES]
@@ -498,12 +510,14 @@ def _subject_candidates(col_names: list[str], col_map: dict, key_column: str,
     return [ci for _, _, ci in scored]
 
 
-def mapping_hit(text: str, table_header: str, maps: list[dict]) -> bool:
+def mapping_hit(text: str, table_header: str, maps: list[dict],
+                allowed_sigs: set[str] | None = None) -> bool:
     """切片是否命中结构映射（349 双通道根除）：表格签名匹配或列数回退命中。
 
     命中的切片实体+行内关系由确定性展开唯一产出，LLM 不再重复抽取——
     双通道双形态实例（展开=服务标识/LLM=服务名称）的源头根治。且表格行占比
     高（≥60% 非空行为表格行）才判命中，混合切片仍走 LLM 保叙述语义。
+    allowed_sigs：续行切片列数回退只允许同文档已命中过的映射签名，防跨文档误绑。
     """
     if not maps:
         return False
@@ -515,31 +529,43 @@ def mapping_hit(text: str, table_header: str, maps: list[dict]) -> bool:
     if sig and any(m.get("signature") == sig for m in maps):
         return True
     tables = parse_md_tables(text)
-    if tables:
+    if tables and not table_header:
+        # 列数回退只服务"续行切片"（meta 表头为空、首行是数据行）。有真实表头
+        # 却匹配不到映射时绝不能按列数硬套——386 事故：值班交接表 6 列被套到
+        # 业务系统 6 列签名，序号 2~12 被实例化成业务系统个体。
         n_cols = len(tables[0][0])
-        if any(len(m.get("signature", "").split("|")) == n_cols for m in maps):
+        cands = [m for m in maps
+                 if len(m.get("signature", "").split("|")) == n_cols
+                 and (allowed_sigs is None or m.get("signature") in allowed_sigs)]
+        if cands:
             return True
     return False
 
 
 def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
-                 maps: list[dict], registry: EntityRegistry) -> tuple[dict, dict]:
+                 maps: list[dict], registry: EntityRegistry,
+                 allowed_sigs: set[str] | None = None) -> tuple[dict, dict]:
     """按映射确定性展开单个切片。返回 ({entities: n, relations: n}, orphans 统计)。
 
     产物直接写进 registry（含行主体与引用目标）。展开产物在调用方统一转
     ExtractedEntity/Relation 后与 LLM 结果合并去重。
+    allowed_sigs：续行切片列数回退只允许同文档已命中过的映射签名。
     """
     by_sig = {m["signature"]: m for m in maps}
     stats = {"entities": 0, "relations": 0, "rows": 0, "clauses": 0}
     sig = _norm_signature(table_header) or table_signature(text)
     mapping = by_sig.get(sig) if sig else None
-    if mapping is None:
+    if mapping is None and not table_header:
         # 列数回退：续行切片 meta 表头为空、首行是数据行——同结构表格（同列数）
         # 挂到同列数的映射上，首行一并当数据行展开。多候选取签名最长者（最具体）。
+        # 有真实表头的切片不允许按列数套映射（386：交接表被套成业务系统）；
+        # 续行切片也只允许同文档已命中过的签名，防跨文档同列数误绑。
         tables0 = parse_md_tables(text)
         if tables0:
             n_cols = len(tables0[0][0])
-            cands = [m for m in maps if len(m.get("signature").split("|")) == n_cols]
+            cands = [m for m in maps
+                     if len(m.get("signature").split("|")) == n_cols
+                     and (allowed_sigs is None or m.get("signature") in allowed_sigs)]
             if cands:
                 mapping = max(cands, key=lambda m: len(m.get("signature")))
                 sig = mapping["signature"]
@@ -610,6 +636,8 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                         # 二级菜单已在候选（排场景按钮后），旧条件会跳过重排
                         subj_cols = [_const_ci] + [c for c in subj_cols if c != _const_ci]
             _prev_subj_in_table = ""
+            _key_ci = (col_names.index(mapping.get("key_column"))
+                       if mapping.get("key_column") in col_names else -1)
             for row_i, row in enumerate(rows):
                 stats["rows"] += 1
                 # 行主体：合格主体列取首个非空值（键列优先、长文本列被护栏排除）；
@@ -619,19 +647,35 @@ def expand_chunk(chunk_index: int, text: str, doc: str, table_header: str,
                 subj_label = ""
                 _subj_ci = -1
                 _inherited = False
-                for _sci in subj_cols:
-                    if _sci < len(row) and _clean_cell(row[_sci]):
-                        _subj_ci = _sci
-                        subj_label = _clean_cell(row[_sci])
-                        break
-                if not subj_label and _prev_subj_in_table:
+                _primary_ci = subj_cols[0] if subj_cols else -1
+
+                def _cell(ci: int) -> str:
+                    return _clean_cell(row[ci]) if 0 <= ci < len(row) else ""
+
+                primary_val = _cell(_primary_ci)
+                if primary_val:
+                    subj_label, _subj_ci = primary_val, _primary_ci
+                elif _prev_subj_in_table:
+                    # 合并单元格纵向合并：主体列空白 → 继承上一行主体，**不得换列**
+                    # （386 交接表：涉及岗位列 2~12 行为空，旧逻辑退到「编号」列，
+                    #  把 2/3/4… 实例化成业务系统个体）
                     subj_label = _prev_subj_in_table
-                    _subj_ci = subj_cols[0] if subj_cols else -1
+                    _subj_ci = _primary_ci
                     _inherited = True
+                else:
+                    # 首行主体列就空：才退回其它候选列（保持旧兜底）
+                    for _sci in subj_cols[1:]:
+                        _v = _cell(_sci)
+                        if _v:
+                            subj_label, _subj_ci = _v, _sci
+                            break
                 if not subj_label and cont_mode:
                     subj_label = registry._last_subj.get((doc, sig), "")
                     _inherited = True
                 if not subj_label:
+                    continue
+                # 序号/日期等纯数值兜底：不是映射声明的键列时，编号值不是实体名
+                if _looks_like_sequence(subj_label) and _subj_ci != _key_ci:
                     continue
                 # 伪个体防御：label 与类同名跳过（与闸门口径一致）——
                 # 例外（366 根治）：指定主体列（subj_cols[0]，护栏重排后的二级菜单/
@@ -788,8 +832,14 @@ def expand_all(prepared: list, maps: list[dict]) -> tuple[EntityRegistry, dict]:
               "ignored_columns": [], "unmapped_chunks": 0}
     if not maps:
         return registry, totals
+    by_sig = {m.get("signature"): m for m in maps}
+    # 同文档已命中过的映射签名：续行切片列数回退只允许这些签名（防跨文档误绑）
+    doc_sigs: dict[str, set[str]] = {}
     for idx, text, doc, hdr in _normalize_chunks(prepared):
-        st, orphan = expand_chunk(idx, text, doc, hdr, maps, registry)
+        if hdr and hdr in by_sig:
+            doc_sigs.setdefault(doc, set()).add(hdr)
+        st, orphan = expand_chunk(idx, text, doc, hdr, maps, registry,
+                                  allowed_sigs=doc_sigs.get(doc, set()))
         if st.get("rows") or st.get("clauses"):
             totals["chunks"] += 1
         for k in ("entities", "relations", "rows", "clauses"):

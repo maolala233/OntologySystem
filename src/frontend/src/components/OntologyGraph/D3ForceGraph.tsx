@@ -1566,14 +1566,27 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
         if (!focusRequest?.nodeId) return;
         if (focusRequest.seq === focusSeqRef.current) return;
         focusSeqRef.current = focusRequest.seq;
-        const nd = d3NodesRef.current.get(focusRequest.nodeId);
-        const zoomBehavior = zoomBehaviorRef.current;
-        if (!nd || nd.x == null || !zoomBehavior) return;  // 布局未就绪时只高亮不缩放
-        const k = 1.4;
-        const t = zoomIdentity.translate(width / 2 - k * nd.x, height / 2 - k * nd.y).scale(k);
-        select(svgRef.current)
-            .transition().duration(500)
-            .call(zoomBehavior.transform, t);
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let tries = 0;
+        const attempt = () => {
+            const nd = d3NodesRef.current.get(focusRequest.nodeId);
+            const zoomBehavior = zoomBehaviorRef.current;
+            // 节点刚展开/布局刚重建时可能还没进 d3Nodes：短轮询重试几次，
+            // 否则一次 early-return 就把 seq 消费掉，表现为"点了没反应"。
+            if ((!nd || nd.x == null || !zoomBehavior) && tries < 10) {
+                tries += 1;
+                timer = setTimeout(attempt, 120);
+                return;
+            }
+            if (!nd || nd.x == null || !zoomBehavior) return;
+            const k = 1.4;
+            const t = zoomIdentity.translate(width / 2 - k * nd.x, height / 2 - k * nd.y).scale(k);
+            select(svgRef.current)
+                .transition().duration(500)
+                .call(zoomBehavior.transform, t);
+        };
+        attempt();
+        return () => { if (timer != null) clearTimeout(timer); };
     }, [focusRequest?.seq, focusRequest?.nodeId, width, height]);
 
     // 固定邻域变化（设置/清除）时重刷高亮：hoverId=null → 落到 pin 或还原

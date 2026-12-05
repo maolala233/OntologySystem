@@ -219,6 +219,23 @@ const GraphExplorer: React.FC<Props> = ({ projectId, refreshKey = 0, onChanged }
         }
     }, [projectId, classFilter]);
 
+    // 画布聚焦：把目标节点平移到视口中心并放大（与"邻域展开"分开，2026-12-05）
+    const focusNode = useCallback((nodeId: string) => {
+        const graph = graphRef.current;
+        const renderer = sigmaRef.current;
+        if (!graph || !renderer) return;
+        if (!graph.hasNode(nodeId)) {
+            message.warning('节点不在当前画布，可先展开所属类或重新装载');
+            return;
+        }
+        (renderer as any).__selectedNode = nodeId;
+        renderer.refresh();
+        const display = (renderer as any).getNodeDisplayData?.(nodeId);
+        if (!display) return;
+        renderer.getCamera().animate(
+            { x: display.x, y: display.y, ratio: 0.3 }, { duration: 400 });
+    }, []);
+
     const expandNeighbors = useCallback(async (nodeId: string) => {
         const { graphApi } = await import('../../api/graphview');
         const r = await graphApi.neighbors(projectId, nodeId, 1);
@@ -312,7 +329,7 @@ const GraphExplorer: React.FC<Props> = ({ projectId, refreshKey = 0, onChanged }
                 <div ref={containerRef} style={{ height: 520 }} />
                 {loading && (
                     <div className="absolute inset-0 flex items-center justify-center" style={{ background: 'rgba(15,20,32,.7)' }}>
-                        <Spin tip="装载图谱中…" />
+                        <Spin tip="装载图谱中…"><div style={{ minHeight: 60 }} /></Spin>
                     </div>
                 )}
                 {!loading && (!meta || meta.node_count === 0) && (
@@ -368,7 +385,7 @@ const GraphExplorer: React.FC<Props> = ({ projectId, refreshKey = 0, onChanged }
                         renderer.getCamera().animate({ x: 0.5, y: 0.5, ratio: 0.4 }, { duration: 300 });
                     }
                 }}
-                onExpandNode={(nid) => expandNeighbors(nid)}
+                onExpandNode={(nid, opts) => (opts?.expand ? expandNeighbors(nid) : focusNode(nid))}
             />
         </div>
     );

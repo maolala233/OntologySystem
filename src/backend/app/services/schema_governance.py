@@ -247,6 +247,8 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
         return {"error": "project_not_found"}
     gd = copy.deepcopy(proj.graph_data) if isinstance(proj.graph_data, dict) else {}
     schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    # 每轮构建重置 AI 建议项处理记录（warning_repair 在本阶段之后重新写入）
+    schema.pop("warning_repairs", None)
     classes = [c for c in schema.get("classes") or [] if isinstance(c, dict)]
     labels = {str(c.get("label")) for c in classes if c.get("label")}
     parents = {str(c.get("label")): {str(p) for p in (c.get("parent_classes") or []) if p}
@@ -350,6 +352,30 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
         if str(c.get("label")) not in {str(x.get("label")) for x in full_classes}:
             full_classes.append(c)
     schema["classes"] = full_classes
+
+    # 引用归一（2026-12-05）：合并/归档只改了被并类自身与关系两端，其它类里
+    # 残留的旧名父类（如「业务系统→接入系统」，而接入系统已并入服务系统作别名）
+    # 会成为悬空父类硬伤 → 质量卡结构检查误判"需关注"。这里统一改指存活类；
+    # 归档类仍在 schema.classes 中（供后续抽取），其引用保持原样，不在这里提升。
+    from app.services.schema_reference_repair import repair_schema_references
+
+    _ref_rep = repair_schema_references(schema, lift_archived=False)
+    if _ref_rep.get("changed"):
+        _cycles_removed += _break_parent_cycles(schema)
+        stats["reference_repairs"] = (
+            int(_ref_rep.get("alias_fixed") or 0)
+            + int(_ref_rep.get("archived_lifted") or 0)
+            + int(_ref_rep.get("self_removed") or 0)
+            + int(_ref_rep.get("dropped") or 0))
+        # 画布边同步改指（subclass_of / 关系两端都用类标签）
+        _renames = _ref_rep.get("renames") or {}
+        if _renames:
+            for e in gd.get("edges") or []:
+                d = e.get("data") or {}
+                for side in ("domain", "range"):
+                    v = str(d.get(side) or "")
+                    if v in _renames:
+                        d[side] = _renames[v]
     schema["quality"] = {
         **stats,
         "active_classes": len(keep),
