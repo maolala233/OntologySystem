@@ -132,7 +132,6 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
             </div>
 
             <div className="relative pl-[18px]">
-                <span className="absolute left-[6px] top-[6px] bottom-[6px] w-px bg-[rgba(91,141,239,0.18)]" />
                 {steps.map((sp, i) => {
                     const stepActions = actionsByStep[sp.key] || [];
                     // 旧构建存的步骤文案仍是「跨资料」：缝合实际发生在同一份资料的不同段落之间，
@@ -147,6 +146,10 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     // （复核通过 / 复核结果 / 跨段落关系），这里补回入口。
                     const hasDetail = !!sp.detail_available
                         || (sp.state === 'done' && ['stitch', 'verify'].includes(sp.key));
+                    // 行间连接线逐行画（2026-12-07）：原来是一条贯穿整个列表的线 + 每枚图标
+                    // 一块 13×13 冷白遮罩，遮罩压在浅蓝渐变底上会露出一枚「灰白方块」。
+                    // 现在线只画在「本行图标下方 → 下一行图标上方」，图标本身不再需要底色
+                    const hasTail = i < steps.length - 1 || unmatchedActions.length > 0;
                     const row = (
                         <>
                             <span className={sp.state === 'running' ? 'font-medium text-[#2A57C6]' : 'text-[#52607A]'}>
@@ -170,7 +173,11 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     );
                     return (
                         <div key={`${sp.key}-${i}`} className="relative">
-                            <span className="absolute -left-[18px] top-[4px] flex h-[13px] w-[13px] items-center justify-center bg-[#FBFDFF]">
+                            {hasTail && (
+                                <span aria-hidden
+                                      className={`absolute -left-[12px] top-[17px] w-px bg-[rgba(91,141,239,0.18)] ${i === steps.length - 1 ? 'bottom-[-2px]' : 'bottom-[-4px]'}`} />
+                            )}
+                            <span className="absolute -left-[18px] top-[4px] flex h-[13px] w-[13px] items-center justify-center">
                                 <StepDot status={sp.state} />
                             </span>
                             {hasDetail ? (
@@ -264,7 +271,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                         </div>
                     );
                 })}
-                {unmatchedActions.map((a: AiActionItem) => (
+                {unmatchedActions.map((a: AiActionItem, j) => (
                     <Popover key={`${a.kind}-${a.id}`} trigger="click" placement="bottomLeft"
                              getPopupContainer={() => document.body}
                              styles={{ body: { padding: 0 } }}
@@ -277,7 +284,11 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                              )}>
                         <button type="button"
                                 className="relative flex w-full items-start gap-1.5 rounded-[6px] py-[2px] text-left text-[11.5px] hover:bg-[rgba(91,141,239,0.08)]">
-                            <span className="absolute -left-[18px] top-[2px] flex h-[13px] w-[13px] items-center justify-center bg-[#FBFDFF] text-[#5B8DEF]">
+                            {j < unmatchedActions.length - 1 && (
+                                <span aria-hidden
+                                      className="absolute -left-[12px] top-[15px] bottom-[-2px] w-px bg-[rgba(91,141,239,0.18)]" />
+                            )}
+                            <span className="absolute -left-[18px] top-[2px] flex h-[13px] w-[13px] items-center justify-center text-[#5B8DEF]">
                                 <RightOutlined className="text-[9px]" />
                             </span>
                             <span className="min-w-0">
@@ -291,8 +302,9 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     <div className="py-1 text-[11.5px] text-[#A3ADC2]">
                         {stage.status === 'skipped' ? '本阶段已跳过'
                             : stage.status === 'failed' ? '本阶段未完成'
-                                : stage.status === 'done' ? '本阶段已完成（没有产生需要记录的小步）'
-                                    : '正在准备…'}
+                                : stage.status === 'pending' ? '等待前置阶段完成'
+                                    : stage.status === 'done' ? '本阶段已完成（没有产生需要记录的小步）'
+                                        : '正在准备…'}
                     </div>
                 )}
             </div>

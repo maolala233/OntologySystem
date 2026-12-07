@@ -174,6 +174,9 @@ export function resolveStageSteps({
     serverSteps?: PipelineSubStep[];
     cachedSteps?: PipelineSubStep[];
 }): PipelineSubStep[] {
+    // 还没开跑的阶段一律不展示小步（2026-12-07 反馈）：不论来源是实时帧、服务端回放
+    // 还是本机缓存，都可能是上一轮构建/阶段切换的残留，会画出「等待前置阶段完成 + 全对钩」
+    if (status === 'pending' || status === 'skipped') return [];
     let steps: PipelineSubStep[];
     if (status === 'running' && currentSteps?.length) {
         steps = currentSteps;
@@ -185,9 +188,11 @@ export function resolveStageSteps({
     }
     steps = steps.filter((x) => x.state !== 'skipped');
     if (status === 'done') {
-        steps = steps.map((sp) => sp.state === 'running'
-            ? { ...sp, state: 'done' as const, percent: 100 }
-            : sp);
+        // 阶段已完成 ⇒ 所有小步都已完成（2026-12-07 用户反馈）：后端只在阶段进行中
+        // 推送「当前阶段」的小步帧，阶段切换后本机缓存里可能停在这一阶段的中间帧
+        //（第一步 done、后两步还是 pending）；以前只把 running 提升为 done，
+        // pending 就留在「未开始」的灰点上，看起来像这一步没跑完。
+        steps = steps.map((sp) => ({ ...sp, state: 'done' as const, percent: 100 }));
     }
     if (!steps.length) steps = fallbackDoneSteps(stageKey, status);
     // 「识别数据表」对业务用户只是中间产物，展示出来反而要解释“整理的是什么表、

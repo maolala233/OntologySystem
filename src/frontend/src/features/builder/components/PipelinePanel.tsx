@@ -51,6 +51,9 @@ interface PipelineSnap {
     saved_at: number;
 }
 
+/** 空缓存常量：缓存不属于当前任务时下发给构建过程，避免每次渲染新建对象 */
+const EMPTY_STEPS: Record<string, PipelineSubStep[]> = {};
+
 const readSnap = (pid: number): PipelineSnap | null => {
     try {
         const raw = localStorage.getItem(snapKey(pid));
@@ -295,9 +298,26 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
     // 完成后不再提供历史阶段的明细，这里按阶段缓存进本机快照做回放（2026-11-16）。
     const stepsCacheRef = useRef<Record<string, PipelineSubStep[]>>({});
     const [stepsByStage, setStepsByStage] = useState<Record<string, PipelineSubStep[]>>({});
+    // 缓存属于哪一轮任务（2026-12-07）：换构建后旧任务的步骤一律不参与渲染——即使
+    // 清缓存的时机被空帧 / 快照回填绕过，也不会把上一轮的小步画到新一轮的阶段下面
+    const stepsCacheTaskRef = useRef<string | null>(null);
+    const [stepsCacheTask, setStepsCacheTask] = useState<string | null>(null);
+    const bindCacheTask = useCallback((taskId?: string | null) => {
+        if (!taskId) return;
+        if (stepsCacheTaskRef.current && stepsCacheTaskRef.current !== taskId) {
+            stepsCacheRef.current = {};
+            setStepsByStage({});
+        }
+        if (stepsCacheTaskRef.current !== taskId) {
+            stepsCacheTaskRef.current = taskId;
+            setStepsCacheTask(taskId);
+        }
+    }, []);
     // 上一次看到的 task_id：换任务时清空步骤缓存（首屏首次加载不清，避免把快照回放的清掉）
     const lastTaskSeenRef = useRef<string | null>(null);
-    const rememberSteps = useCallback((stageKey?: string | null, steps?: PipelineSubStep[]) => {
+    const rememberSteps = useCallback((stageKey?: string | null, steps?: PipelineSubStep[],
+                                       taskId?: string | null) => {
+        bindCacheTask(taskId);
         if (!stageKey || !steps || !steps.length) return;
         const prev = stepsCacheRef.current[stageKey];
         const same = !!prev && prev.length === steps.length && prev.every((p, i) => (
@@ -306,13 +326,15 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         const next = { ...stepsCacheRef.current, [stageKey]: steps };
         stepsCacheRef.current = next;
         setStepsByStage(next);
-    }, []);
+    }, [bindCacheTask]);
     /**
      * 后端按阶段回放子步骤（2026-11-17 stage_subs）：定时构建晚进入、刷新、换浏览器时，
      * 早期阶段的 SSE 帧前端从来没收到过。这里一次性补进缓存——只补缓存里还没有的阶段，
      * 在线期间真实收到过的帧更新（不要被首屏快照覆盖回旧值）。
      */
-    const applyStageSubs = useCallback((subs?: PipelineStatus['stage_subs']) => {
+    const applyStageSubs = useCallback((subs?: PipelineStatus['stage_subs'],
+                                        taskId?: string | null) => {
+        bindCacheTask(taskId);
         if (!subs) return;
         const cache = stepsCacheRef.current;
         let next: Record<string, PipelineSubStep[]> | null = null;
@@ -328,7 +350,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
             stepsCacheRef.current = next;
             setStepsByStage(next);
         }
-    }, []);
+    }, [bindCacheTask]);
 
     const refresh = useCallback(async () => {
         try {
@@ -368,10 +390,12 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                 && !Object.keys(stepsCacheRef.current).length) {
                 stepsCacheRef.current = snap.stepsByStage;
                 setStepsByStage(snap.stepsByStage);
+                stepsCacheTaskRef.current = s.task_id || null;
+                setStepsCacheTask(s.task_id || null);
             }
             // 后端回放各阶段子步骤（2026-11-17）：晚进入的定时构建也能看到早期阶段的明细
-            applyStageSubs(s.stage_subs);
-            if (s.stage && s.sub?.steps?.length) rememberSteps(s.stage, s.sub.steps);
+            applyStageSubs(s.stage_subs, s.task_id);
+            if (s.stage && s.sub?.steps?.length) rememberSteps(s.stage, s.sub.steps, s.task_id);
             setStatus((prev) => {
                 // 迟到的 REST 响应（例如点停止后立刻发出的那一次，读完 Redis 时
                 // worker 还没收尾）不能把已经收到的同一任务终态顶回「停止中/进行中」，
@@ -400,6 +424,8 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         setStatus(null); setLoaded(false); setPeekKey(null);
         stepsCacheRef.current = {};
         setStepsByStage({});
+        stepsCacheTaskRef.current = null;
+        setStepsCacheTask(null);
         lastTaskSeenRef.current = null;
         foreignFrameAtRef.current = 0;
         lastPercentRef.current = 0;
@@ -415,14 +441,23 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
     // status 首帧就带着早期阶段的明细，不能因为这次清缓存又丢一拍
     useEffect(() => {
         const tid = status?.task_id || null;
-        if (lastTaskSeenRef.current && tid && tid !== lastTaskSeenRef.current) {
+        // 空帧（idle / 新任务登记前的间隙）不能把已知任务号清掉（2026-12-07 反馈）：
+        // 以前这里无条件写回 null，下一轮构建的第一帧进来时 ref 已经是 null，
+        // 判断不出「换了新任务」→ 上一轮的 steps 缓存残留，新构建刚开始时
+        // 等待中的阶段下面会画出旧阶段的小步（全对钩）。
+        if (!tid) return;
+        if (lastTaskSeenRef.current && tid !== lastTaskSeenRef.current) {
             setPeekKey(null);
             stepsCacheRef.current = {};
             setStepsByStage({});
-            applyStageSubs(status?.stage_subs);
+            stepsCacheTaskRef.current = tid;
+            setStepsCacheTask(tid);
+            applyStageSubs(status?.stage_subs, tid);
+            // 再补一次 REST：SSE 帧不带 stage_subs，换任务后需要重新拿一轮回放
+            void refresh();
         }
         lastTaskSeenRef.current = tid;
-    }, [status?.task_id, applyStageSubs]);
+    }, [status?.task_id, applyStageSubs, refresh]);
 
     // 纯跟随：临时查看只在打开时的那个阶段内有效——后端阶段推进（status.stage 变化）
     // 就自动回到实时；构建结束（完成/失败/中止）也收回，回到「构建汇总」
@@ -449,7 +484,11 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
             localStorage.setItem(snapKey(projectId), JSON.stringify({
                 status: st.status, task_id: st.task_id, stage: st.stage || '',
                 percent: st.percent || 0, message: st.message || '',
-                stages: st.stages, stepsByStage: stepsCacheRef.current, saved_at: now,
+                stages: st.stages,
+                // 只落属于当前任务的步骤缓存：快照写的瞬间缓存还可能挂着上一轮的任务，
+                // 直接落盘会让下次刷新把它当成「本任务的回放」再读回来（2026-12-07 反馈）
+                stepsByStage: stepsCacheTaskRef.current === st.task_id ? stepsCacheRef.current : {},
+                saved_at: now,
             }));
         } catch {
             /* 配额满 / 隐私模式：忽略，下次刷新再试 */
@@ -498,7 +537,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                         return;
                     }
                     if (data.stage && data.sub?.steps?.length) {
-                        rememberSteps(data.stage, data.sub.steps);
+                        rememberSteps(data.stage, data.sub.steps, data.task_id);
                     }
                     const noReviews = {
                         pending_by_priority: {}, pending_total: 0, need_human: 0, auto_handled: 0,
@@ -540,16 +579,25 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                         return;
                     }
                     // idle 帧不带 stages（保留旧 stages 会把 runningNow 卡在转圈）
-                    setStatus((prev) => (data.status === 'idle'
-                        ? { ...data, stages: [], reviews: prev?.reviews ?? noReviews }
-                        : {
+                    setStatus((prev) => {
+                        if (data.status === 'idle') {
+                            return { ...data, stages: [], reviews: prev?.reviews ?? noReviews };
+                        }
+                        const sameTask = !!prev?.task_id && prev.task_id === data.task_id;
+                        return {
                             ...prev, ...data,
                             stages: incomingStages || prev?.stages || [],
                             reviews: data.reviews ?? prev?.reviews ?? noReviews,
+                            // 换任务后不能沿用上一轮的 REST 回放（stage_subs 只随 REST 下发，
+                            // SSE 帧里没有）：否则新构建里还没跑到的阶段会拿上一轮的小步
+                            //（全对钩）来渲染（2026-12-07 反馈）
+                            stage_subs: sameTask ? prev?.stage_subs : undefined,
                             // sub 帧只在当前阶段有效：后端只在本阶段有子进度键时才注入，
                             // 帧里不带 sub 时要丢掉上一阶段残留的 100%，否则会误判新阶段已完成
-                            sub: data.sub ?? (data.stage && prev?.stage === data.stage ? prev?.sub : undefined),
-                        }));
+                            sub: data.sub ?? (sameTask && data.stage && prev?.stage === data.stage
+                                ? prev?.sub : undefined),
+                        };
+                    });
                     if (data.task_id && data.status && data.status !== 'idle') {
                         localStorage.setItem(lastTaskKey(projectId), data.task_id);
                     }
@@ -633,6 +681,9 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
     }, [subscribe, visible, streamWanted]);
 
     const s = status;
+    // 只有属于当前任务的步骤缓存才允许回放：换构建瞬间、快照回填或清缓存被绕过的
+    // 场景下，旧任务的缓存一律当空（2026-12-07 反馈的「等待阶段下面全是对钩」）
+    const cacheTaskOk = !!stepsCacheTask && stepsCacheTask === (s?.task_id || null);
     // 停止中：后端收到取消后保留运行锁，等 worker 在检查点退出（或超时兜底）
     // 才落 cancelled。这段时间既不是「运行中」也不是「已中止」——按钮要禁用、进度要留在原地
     const stopping = s?.status === 'cancelling';
@@ -790,6 +841,15 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
     const restartMode = !!built || hasRun;
 
     const runningStage = stages.find((st) => st.status === 'running') || null;
+    // 阶段切换空窗：上一阶段已 done、下一阶段还没置 running。时间线把这枚 pending
+    // 阶段显示成「进行中」（下方 pendingGap），连线取色也要跟着这个显示状态，
+    // 否则会割裂成「圆点在脉冲、左侧那截线还是灰的」（2026-12-07 反馈）
+    const pendingGapStage = runningNow && !runningStage
+        ? (stages.find((st) => st.status === 'pending') || null) : null;
+    const shownOf = (st: PipelineStageState): string => (
+        st.status === 'running' || (!!pendingGapStage && st.key === pendingGapStage.key)
+            ? (stopping ? 'stopping' : (!runningNow ? 'cancelled' : 'running'))
+            : st.status);
     const failedStage = stages.find((st) => st.status === 'failed') || null;
     const cancelledStage = stages.find((st) => st.status === 'cancelled') || null;
     const doneCount = stages.filter((st) => st.status === 'done').length;
@@ -1065,24 +1125,23 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
             {stages.length > 0 && (
                 <div className="pl-tl mt-4">
                     {stages.map((st, i) => {
-                        const pendingGap = runningNow && !runningStage
-                            ? stages.find((x) => x.status === 'pending') : null;
-                        const shown = (st.status === 'running'
-                            || (pendingGap && st.key === pendingGap.key))
-                            ? (stopping ? 'stopping' : (!runningNow ? 'cancelled' : 'running'))
-                            : st.status;
+                        const shown = shownOf(st);
                         const tone = DOT_TONE[shown] || DOT_TONE.pending;
                         const next = stages[i + 1];
+                        // 下一段的入线按下一阶段的「显示状态」取色：空窗期的等待阶段
+                        // 在时间线上就是进行中，接到它左侧的那截线不能还是灰的
+                        const nextShown = next ? shownOf(next) : undefined;
                         const line = next
                             ? `linear-gradient(90deg, ${lineInk(shown)} 0%, ${lineInk(shown)} 50%, `
-                                + `${lineInk(next.status)} 50%, ${lineInk(next.status)} 100%)`
+                                + `${lineInk(nextShown)} 50%, ${lineInk(nextShown)} 100%)`
                             : undefined;
                         return (
                             <button type="button" key={st.key}
                                     style={{ '--pl-line': line } as React.CSSProperties}
-                                    /* 未走到的阶段不可点（2026-11-16）：还没开始就没有明细可看，
-                                       点开只会是空的「等待前置阶段完成」，徒增困惑 */
-                                    disabled={st.status === 'pending'}
+                                    /* 未走到的阶段默认不可点（2026-11-16）；构建进行中要能点
+                                       （2026-12-07 反馈）：空窗期默认停在「等待中的阶段」，临时查看
+                                       别的阶段后，只有点得回来才回得到实时，否则会卡在别的阶段 */
+                                    disabled={st.status === 'pending' && !runningNow}
                                     /* 点「当前阶段」＝回到跟随；点别的已完成阶段＝临时查看，
                                        再点一次也收回 */
                                     onClick={() => {
@@ -1146,10 +1205,9 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                                 <div className="grid grid-cols-2 gap-px md:grid-cols-4">
                                     {stages.map((st) => {
                                         const tone = STAGE_TONE[st.status] || STAGE_TONE.pending;
-                                        // 未开始的阶段不可点（2026-11-17 用户反馈）：上方时间线早就
-                                        // 禁掉了 pending，下面这张汇总表却还能点开一个空的「等待前置阶段完成」。
-                                        // 两处口径统一：只放行已经走过（完成/跳过）或出过状况的阶段
-                                        const peekable = st.status !== 'pending';
+                                        // 未开始的阶段默认不可点（2026-11-17）；构建进行中放行（2026-12-07），
+                                        // 与上方时间线同一口径：等待中的阶段要能点回来
+                                        const peekable = st.status !== 'pending' || runningNow;
                                         return (
                                             <button type="button" key={st.key}
                                                     disabled={!peekable}
@@ -1200,7 +1258,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                                 status: activeStage.status,
                                 currentSteps: activeKey === s?.stage ? (s?.sub?.steps || []) : [],
                                 serverSteps: s?.stage_subs?.[activeStage.key]?.steps || [],
-                                cachedSteps: stepsByStage[activeStage.key] || [],
+                                cachedSteps: cacheTaskOk ? (stepsByStage[activeStage.key] || []) : [],
                             });
                             // 方案八的一句话摘要用：当前步骤、步序、已完成步数（全部后端数据）
                             const runStepIdx = visibleSteps.findIndex((s) => s.state === 'running');
@@ -1364,7 +1422,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                         <BuildTraceTree
                             projectId={projectId}
                             stages={stages}
-                            stepsByStage={stepsByStage}
+                            stepsByStage={cacheTaskOk ? stepsByStage : EMPTY_STEPS}
                             stageKey={activeStage.key}
                             currentSteps={(s?.stage === activeStage.key ? (s?.sub?.steps || []) : []) as PipelineSubStep[]}
                             serverSteps={(s?.stage_subs?.[activeStage.key]?.steps || []) as PipelineSubStep[]}
