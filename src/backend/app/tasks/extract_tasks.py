@@ -541,13 +541,21 @@ def run_schema_extraction(self, project_id: int,
             from app.adapters.schema_checks import run_schema_checks
             checks = run_schema_checks({"classes": result.classes,
                                         "object_properties": result.object_properties})
+            # 缝合条数以最终保留下来的关系为准：result.stitched_relations 是缝合调用
+            # 当时新增的计数，后续守卫可能再剔除一些，直接展示会出现「步骤说 33 条、
+            # 点开明细只有 12 条」的口径差。
+            _stitched_flag = any(isinstance(o, dict) and o.get("_stitched")
+                                 for o in result.object_properties)
+            _stitched_final = sum(1 for o in result.object_properties
+                                  if isinstance(o, dict) and o.get("_stitched"))
             stats = {"project_id": project_id,
                      "classes": len(result.classes),
                      "object_properties": len(result.object_properties),
                      "datatype_properties": len(result.datatype_properties),
                      "chunks_processed": result.chunks_processed,
                      "cache_hits": result.cache_hits,
-                     "stitched_relations": result.stitched_relations,
+                     "stitched_relations": (_stitched_final if _stitched_flag
+                                            else result.stitched_relations),
                      "stitch_segments": result.stitch_segments,
                      "consumed_parents": result.consumed_parents,
                      "pruned_classes": result.pruned_classes,
@@ -566,8 +574,9 @@ def run_schema_extraction(self, project_id: int,
                      "version_no": version_no,
                      "schema_checks": checks.summary(),
                      "warnings": result.warnings[:10]}
-            stitch_note = (f"（含跨切片缝合 {result.stitched_relations} 条/{result.stitch_segments} 段）"
-                           if result.stitched_relations else "")
+            _stitch_count = _stitched_final if _stitched_flag else result.stitched_relations
+            stitch_note = (f"（含跨段落缝合 {_stitch_count} 条/{result.stitch_segments} 段）"
+                           if _stitch_count else "")
             assemble_bits = []
             if result.consumed_parents or result.assembled_parents:
                 assemble_bits.append(
@@ -581,8 +590,8 @@ def run_schema_extraction(self, project_id: int,
             assemble_note = (f"（{'，'.join(assemble_bits)}）" if assemble_bits else "")
             check_note = ""
             if checks.error_count or checks.warning_count:
-                check_note = (f"；机检 {checks.error_count} 硬伤 / "
-                              f"{checks.warning_count} 提醒")
+                check_note = (f"；机检发现 {checks.error_count} 个结构问题 / "
+                              f"{checks.warning_count} 条建议")
             finish_task_progress(task_id, "completed",
                                  f"骨架抽取完成：{len(result.classes)} 类 / "
                                  f"{len(result.object_properties)} 关系{stitch_note}"

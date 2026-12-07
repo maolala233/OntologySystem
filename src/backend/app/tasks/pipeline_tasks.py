@@ -107,8 +107,8 @@ _SUB_STEP_RANGES: dict[str, list[tuple[str, str, int, int]]] = {
         ("read", "读资料", 0, 5),
         ("extract", "识别对象与关系", 5, 55),
         ("assemble", "整理框架", 55, 65),
-        ("structure", "整理数据表", 65, 82),
-        ("stitch", "补全跨资料信息", 82, 92),
+        ("structure", "识别数据表", 65, 82),
+        ("stitch", "补全跨段落关系", 82, 92),
         ("write", "保存结果", 92, 100),
     ],
     "instances": [
@@ -274,8 +274,10 @@ def _sub_step_result(stage_key: str, step_key: str,
             return f"识别出 {n} 张数据表" if n else "没有识别到表格结构"
         if step_key == "stitch":
             n = _n("stitched_relations")
-            return (f"补全了 {n} 条跨资料关联" if n
-                    else "不需要补全跨资料信息")
+            # 这一轮补的是「同一份资料不同切片/段落之间」的类间关系（单文档也会发生），
+            # 不是跨资料；此前统一叫「跨资料关联」，单文档项目看会以为串了别的文档。
+            return (f"补全了 {n} 条跨段落关系" if n
+                    else "不需要补全跨段落关系")
         if step_key == "write":
             return "已保存语义框架"
     if stage_key == "instances":
@@ -438,7 +440,9 @@ def _attach_step_results(stage_key: str, steps: list[dict], stats: dict) -> list
             elif _key == "repair":
                 _detail = int(stats.get("selfcheck_fixed") or 0) > 0
             elif _key == "verify":
-                _detail = _n0 > 0
+                # 复核结果即使“没有发现问题”也值得可点：明细里会写“结构复核通过”，
+                # 否则用户看到复核步骤却没有结果可查（394 反馈）。
+                _detail = True
         if _detail and stage_key == "resolution":
             if _key == "load":
                 _detail = int(stats.get("entities_scanned") or 0) > 0

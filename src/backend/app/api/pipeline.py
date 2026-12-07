@@ -199,6 +199,8 @@ def pipeline_status_endpoint(
                     "percent": snap.get("percent"),
                     "message": snap.get("message") or "",
                     "stages": snap.get("stages") or [],
+                    # v2 快照带阶段小步（结果/详情入口）；v1 老快照没有，前端走兜底小步
+                    "stage_subs": snap.get("stage_subs") or {},
                     "reviews": summary,
                     "from_snapshot": True}
         return {"status": "idle", "task_id": None, "stages": [], "reviews": summary}

@@ -73,8 +73,17 @@ def _persist_pipeline_snapshot(task_id: str, status: str, message: str,
     try:
         from app.services.pipeline_snapshot import save_pipeline_snapshot
 
+        # 子步骤明细也一起留痕：Redis 24h 过期后仍能回放「第几步做了什么」，
+        # 否则前端只剩默认小步、详情入口全部消失（2026-12-07 反馈）。
+        try:
+            from app.tasks.pipeline_tasks import build_stage_subs
+
+            stage_subs = build_stage_subs(task_id, stats.get("stages"))
+        except Exception:  # noqa: BLE001 —— 子步骤读不到不影响主快照
+            stage_subs = {}
         save_pipeline_snapshot(task_id=task_id, status=status, message=message,
-                               stats=stats, stage=stage, percent=percent)
+                               stats=stats, stage=stage, percent=percent,
+                               stage_subs=stage_subs)
     except Exception:  # noqa: BLE001 —— 留痕失败不能反过来打断任务收尾
         pass
 

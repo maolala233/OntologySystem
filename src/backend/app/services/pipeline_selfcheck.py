@@ -50,8 +50,8 @@ _REPAIR_JSON_SCHEMA = {
 }
 
 SYSTEM_PROMPT = (
-    "你是本体质量修复器。给定 TBox 机检发现的硬伤清单（类层次环/悬空父类/自父引用/"
-    "不可满足类）和当前类层次，请输出**最小修复动作**消除硬伤。"
+    "你是本体质量修复器。给定 TBox 机检发现的硬伤问题清单（类层次环/悬空父类/自父引用/"
+    "不可满足类）和当前类层次，请输出**最小修复动作**消除问题。"
     "硬性约束：只允许 remove_class（删肇事类）、remove_parent（断开某类的某条 is-a）、"
     "merge_alias（把概念并为已有类别名，删该类）、remove_disjoint（撤销互斥声明）、"
     "remove_cardinality（撤销 min>max 基数）；禁止发明新类/新关系，禁止改写类定义，"
@@ -75,7 +75,7 @@ def _build_llm(db: Session, project_id: int, model_config_id: Optional[int] = No
 
 
 def _repair_material(schema: dict, issues: list[dict]) -> str:
-    """修复素材：硬伤清单 + 相关类的层次/互斥/基数声明（预算内截断）。"""
+    """修复素材：硬伤问题清单 + 相关类的层次/互斥/基数声明（预算内截断）。"""
     involved: set[str] = set()
     for it in issues:
         involved.update(it.get("classes") or [])
@@ -104,7 +104,7 @@ def _repair_material(schema: dict, issues: list[dict]) -> str:
                     and r["min"] > r["max"]:
                 cards.append({"predicate": op.get("label"), "min": r["min"],
                               "max": r["max"], "index": i})
-    return "【机检硬伤】\n" + "\n".join(
+    return "【机检硬伤问题】\n" + "\n".join(
         f"- [{it['rule']}] {it['message']}" for it in issues
     ) + "\n\n【相关类声明】\n" + "\n".join(str(r) for r in rows) + \
         (("\n\n【min>max 基数】\n" + "\n".join(str(c) for c in cards)) if cards else "")
@@ -212,7 +212,7 @@ def _apply_action(schema: dict, act: dict) -> Optional[str]:
 
 def _materialize_remaining_errors(db: Session, project_id: int,
                                   issues: list[dict]) -> None:
-    """修复轮次耗尽仍有硬伤 → critical 审核项（发布门禁拦下；同规则 pending 去重）。"""
+    """修复轮次耗尽仍有硬伤问题 → critical 审核项（发布门禁拦下；同规则 pending 去重）。"""
     from sqlalchemy.orm.attributes import flag_modified  # noqa: F401
 
     from app.infrastructure.database import ReviewItem
@@ -229,7 +229,7 @@ def _materialize_remaining_errors(db: Session, project_id: int,
             project_id=project_id, item_type="conflict_axiom",
             payload={"rule": it["rule"], "message": it["message"],
                      "classes": it.get("classes") or [], "source": "pipeline_selfcheck"},
-            reason=f"自检未修掉的硬伤：{it['message'][:200]}",
+            reason=f"自检未修掉的结构问题：{it['message'][:200]}",
             priority="critical", status="pending"))
 
 
@@ -237,7 +237,7 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
                          rounds: int = 2, model_config_id: Optional[int] = None,
                          progress_cb: Optional[Callable[[str, float], None]] = None,
                          cancel_fn: Optional[Callable[[], bool]] = None) -> dict:
-    """自检修复环主入口：机检 → LLM 最小修复 → 重跑，直至无硬伤或轮次耗尽。"""
+    """自检修复环主入口：机检 → LLM 最小修复 → 重跑，直至无问题或轮次耗尽。"""
     own = db is None
     if own:
         from app.infrastructure.database import SessionLocal
@@ -339,7 +339,7 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
             if _cancelled():
                 break
             used_rounds += 1
-            _prog(f"第 {r + 1} 轮修复中（{len(errors)} 处硬伤）…", r / max(rounds, 1))
+            _prog(f"第 {r + 1} 轮修复中（{len(errors)} 处结构问题）…", r / max(rounds, 1))
             actions: list[dict] = []
             if llm is not None:
                 try:

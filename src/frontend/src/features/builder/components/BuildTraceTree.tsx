@@ -135,18 +135,30 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                 <span className="absolute left-[6px] top-[6px] bottom-[6px] w-px bg-[rgba(91,141,239,0.18)]" />
                 {steps.map((sp, i) => {
                     const stepActions = actionsByStep[sp.key] || [];
+                    // 旧构建存的步骤文案仍是「跨资料」：缝合实际发生在同一份资料的不同段落之间，
+                    // 展示层统一纠偏，避免单文档项目看起来像串了别的资料。
+                    const stepLabel = sp.key === 'stitch' ? '补全跨段落关系'
+                        : sp.key === 'structure' ? '识别数据表'
+                            : sp.label;
+                    const stepResult = sp.key === 'stitch' && sp.result
+                        ? sp.result.replace('跨资料关联', '跨段落关系')
+                        : sp.result;
+                    // 旧构建里这几类步骤的详情入口被统计阈值挡掉，但明细接口其实有内容
+                    // （复核通过 / 复核结果 / 跨段落关系），这里补回入口。
+                    const hasDetail = !!sp.detail_available
+                        || (sp.state === 'done' && ['stitch', 'verify'].includes(sp.key));
                     const row = (
                         <>
                             <span className={sp.state === 'running' ? 'font-medium text-[#2A57C6]' : 'text-[#52607A]'}>
-                                {sp.label}
+                                {stepLabel}
                             </span>
-                            {sp.result && (
-                                <span className="text-[#8A94AB]">· {sp.result}</span>
+                            {stepResult && (
+                                <span className="text-[#8A94AB]">· {stepResult}</span>
                             )}
-                            {sp.detail_available && (
+                            {hasDetail && (
                                 <span className="text-[11px] text-[#2A57C6]">详情</span>
                             )}
-                            {!sp.detail_available && stepActions.length > 0 && (
+                            {!hasDetail && stepActions.length > 0 && (
                                 <span className="text-[11px] text-[#2A57C6]">
                                     查看 {stepActions.length} 条
                                 </span>
@@ -161,7 +173,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                             <span className="absolute -left-[18px] top-[4px] flex h-[13px] w-[13px] items-center justify-center bg-[#FBFDFF]">
                                 <StepDot status={sp.state} />
                             </span>
-                            {sp.detail_available ? (
+                            {hasDetail ? (
                                 <Popover
                                     trigger="click"
                                     placement="bottomLeft"

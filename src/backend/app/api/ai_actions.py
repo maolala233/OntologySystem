@@ -518,23 +518,58 @@ def build_step_details(project_id: int, stage: str, step: str,
         title = "识别出的数据表"
         for m in maps[:limit]:
             cols = [c for c in (m.get("columns") or []) if isinstance(c, dict)]
+            subject = str(m.get("subject_class") or m.get("subject") or "记录")
+            rel_n = sum(1 for c in cols if c.get("kind") == "relation")
+            attr_n = len(cols) - rel_n
             rows = []
             for c in cols[:24]:
+                col = str(c.get("column") or "")
                 if c.get("kind") == "relation":
-                    rows.append([str(c.get("column") or ""), "关系",
-                                 f"{c.get('predicate') or '关联'} → {c.get('target_class') or '—'}"])
+                    rows.append([col, f"关联到「{c.get('target_class') or '—'}」"
+                                       f"（关系：{c.get('predicate') or '关联'}）"])
                 else:
-                    rows.append([str(c.get("column") or ""), "属性",
-                                 str(c.get("attribute_name") or c.get("column") or "")])
-            push(str(m.get("signature") or m.get("table") or "数据表"),
-                 f"行主体：{m.get('subject_class') or m.get('subject') or '—'}"
-                 + (f" · 主键列：{m.get('key_column')}" if m.get("key_column") else ""),
+                    mapped = str(c.get("attribute_name") or col)
+                    rows.append([col, ("作为属性直接使用" if mapped == col
+                                       else f"作为属性「{mapped}」")])
+            # 不再用“签名=所有列名拼接”当标题（又长又看不懂），直接说清这张表描述什么
+            key_col = str(m.get("key_column") or "")
+            push(f"「{subject}」数据表",
+                 f"这张表每一行是一条「{subject}」记录，共 {len(cols)} 列："
+                 f"{attr_n} 列作为属性"
+                 + (f"、{rel_n} 列映射为关系" if rel_n else "")
+                 + (f"；第一列「{key_col}」用作识别这行记录的名称" if key_col else ""),
                  badge="数据表",
-                 table=({"columns": ["列名", "用途", "映射"], "rows": rows[:20]}
+                 table=({"columns": ["表头列名", "整理结果"], "rows": rows[:20]}
                         if rows else None))
     elif stage == "schema" and step == "stitch":
-        # 跨资料串联：同一实例在多份资料中被提及 → 展示资料、切片与证据原文
+        # 缝合分两种：同一份资料不同切片/段落之间的「跨段落关系」，
+        # 以及同一对象在多份资料中出现。单文档项目只有前者，不能叫「跨资料」。
         from app.infrastructure.database import ProvenanceRecord
+
+        ops = [o for o in (schema.get("object_properties") or []) if isinstance(o, dict)]
+        class_names = {str(c.get("label")) for c in (schema.get("classes") or [])
+                       if isinstance(c, dict)}
+        # 只看两端都是类的真关系：表格列伪关系会出现 domain/range 为空的行，别混进明细
+        ops = [o for o in ops
+               if str(o.get("domain") or "") in class_names
+               and str(o.get("range") or "") in class_names]
+        stitched = [o for o in ops if o.get("_stitched")]
+        if not stitched:
+            # 旧构建没有 _stitched 标记：退化为带切片锚点/证据的类间关系
+            stitched = [o for o in ops
+                        if str(o.get("evidence") or "").strip()
+                        and (o.get("_source_chunk_index") is not None
+                             or o.get("source_chunk_no") is not None)]
+        for o in stitched[:limit]:
+            chunk = o.get("_source_chunk_index")
+            if chunk is None:
+                chunk = o.get("source_chunk_no")
+            section = (f"来源：第 {int(chunk) + 1} 段" if chunk is not None
+                       else "来源：跨切片缝合")
+            push(f"{o.get('domain') or '?'} —[{o.get('label') or '?'}]→ {o.get('range') or '?'}",
+                 str(o.get("evidence") or "").strip().replace("\n", " ")[:300]
+                 or f"由跨段落缝合补上，置信度 {o.get('confidence', '—')}",
+                 badge="跨段落", section=section)
 
         provs = (db.query(ProvenanceRecord)
                  .filter(ProvenanceRecord.project_id == project_id,
@@ -551,8 +586,6 @@ def build_step_details(project_id: int, stage: str, step: str,
             docs = {int(x.source_document_id) for x in rows if x.source_document_id}
             if len(docs) >= 2:
                 multi.append((eid, rows, docs))
-        total = len(multi)
-        title = "在多份资料中出现的同一对象"
         ents = {int(e.id): e for e in (db.query(Entity)
                 .filter(Entity.id.in_([x[0] for x in multi[:limit]] or [-1])).all())}
         for eid, rows, docs in multi[:limit]:
@@ -572,6 +605,26 @@ def build_step_details(project_id: int, stage: str, step: str,
             push(label, f"在 {len(docs)} 份资料中出现，按名称/属性归并为同一对象",
                  badge="跨资料", section="提及该对象的资料",
                  table={"columns": ["资料", "位置", "证据原文"], "rows": tbl_rows[:12]})
+
+        total = len(stitched) + len(multi)
+        if stitched and multi:
+            title = "补全的跨段落关系与跨资料对象"
+        elif stitched:
+            title = "补全的跨段落关系"
+        else:
+            title = "在多份资料中出现的同一对象"
+        # 旧构建没有 _stitched 标记，只能按证据/切片锚点追溯一部分；把两个数字
+        # 都写出来，避免“步骤说 33 条、点开只有 12 条”被当成数据丢失。
+        try:
+            from app.tasks.pipeline_tasks import get_task_progress
+
+            _tid = _current_pipeline_task_id(proj)
+            _sub = get_task_progress(f"{_tid}:schema") if _tid else {}
+            _reported = int((( _sub or {}).get("stats") or {}).get("stitched_relations") or 0)
+        except Exception:  # noqa: BLE001
+            _reported = 0
+        if _reported and stitched and _reported != len(stitched):
+            title += f"（本轮 {_reported} 条，可逐条追溯 {len(stitched)} 条）"
     elif stage == "instances" and step in ("extract", "enrich"):
         exp_labels: list[str] = []
         if step == "enrich":
@@ -866,8 +919,8 @@ def build_step_details(project_id: int, stage: str, step: str,
                 total = 1
                 push("结构复核通过",
                      f"AI 修正了 {fixed} 处问题后，由同一修复流程重新执行结构机检"
-                     "（确定性校验，不是另一个模型），未发现硬伤"
-                     if fixed else "结构机检未发现硬伤", badge="通过")
+                     "（确定性校验，不是另一个模型），未发现问题"
+                     if fixed else "结构检查未发现问题", badge="通过")
             else:
                 total = n_rem
                 push(f"仍有 {n_rem} 处需要人工确认",

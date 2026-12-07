@@ -4,10 +4,12 @@
 # GET /pipeline/status 只能回 idle，详情页就显示成「没有进行中的构建」——
 # 项目明明刚构建过，用户看到的却是「从没构建过」。
 #
-# 方案（最小留痕）：每次构建落终态时，把「8 个阶段的状态 / 起止时间 / 耗时」
-# 压成一份约 1KB 的 JSON 写进 projects.build_progress（该列随迁移 b2c3d4e5f6a7
-# 已存在，全仓此前无消费者），status 在 Redis 冷路径上回退读取。
-# 只保留**最后一次**构建；不存子步骤、不存 summary/build_report 等大对象。
+# 方案（留痕）：每次构建落终态时，把「8 个阶段的状态 / 起止时间 / 耗时」
+# 以及各阶段小步（含结果与详情入口标记）压成一份 JSON 写进 projects.build_progress
+# （该列随迁移 b2c3d4e5f6a7 已存在，全仓此前无消费者），status 在 Redis 冷路径上
+# 回退读取。v1 只存阶段时间线，Redis 24h 过期后「构建过程」会退化成默认小步、
+# 所有详情入口消失（2026-12-07 用户反馈），v2 起补存 stage_subs。
+# 只保留**最后一次**构建；不存 summary/build_report 等大对象。
 #
 # 成本：一次构建 1 次 UPDATE、冷路径 1 次按列查询（不加载 graph_data 等大列）；
 # 不改 Redis 热路径、不新增表、不新增迁移。
@@ -17,12 +19,15 @@ import json
 import time
 from typing import Any
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
 MAX_MESSAGE = 1000
+MAX_STEP_RESULT = 240
+# 小步快照只留前端渲染需要的字段（stats/meta 等不落库）
+_STEP_FIELDS = ("key", "label", "state", "percent", "detail_available")
 
 _TERMINAL = ("completed", "failed", "cancelled")
 # 每阶段只留时间线需要的字段（前端按 key/label/status 渲染、按耗时汇总）
-_STAGE_FIELDS = ("key", "label", "status", "started_at", "finished_at",
+_STAGE_FIELDS = ("key", "label", "status", "detail", "started_at", "finished_at",
                  "duration_seconds")
 
 
@@ -31,9 +36,38 @@ def _clip(value: Any, limit: int = MAX_MESSAGE) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _compact_stage_subs(stage_subs: Any) -> dict:
+    """阶段小步 → 可入库的精简结构（步骤结果截断，去掉 stats 等大字段）。"""
+    if not isinstance(stage_subs, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for stage, sub in stage_subs.items():
+        if not isinstance(sub, dict):
+            continue
+        steps_out = []
+        for sp in sub.get("steps") or []:
+            if not isinstance(sp, dict):
+                continue
+            item = {k: sp.get(k) for k in _STEP_FIELDS}
+            result = sp.get("result")
+            if result:
+                item["result"] = _clip(result, MAX_STEP_RESULT)
+            steps_out.append(item)
+        if not steps_out:
+            continue
+        out[str(stage)] = {
+            "percent": sub.get("percent"),
+            "status": sub.get("status"),
+            "message": _clip(sub.get("message"), MAX_STEP_RESULT),
+            "steps": steps_out,
+        }
+    return out
+
+
 def build_snapshot_payload(*, task_id: str, status: str, message: str = "",
                            stats: Any = None, stage: str = "",
-                           percent: int | None = None) -> dict | None:
+                           percent: int | None = None,
+                           stage_subs: Any = None) -> dict | None:
     """从终态进度 stats 提取 8 阶段时间线；非管线进度/非终态返回 None。"""
     if status not in _TERMINAL or not isinstance(stats, dict):
         return None
@@ -65,6 +99,7 @@ def build_snapshot_payload(*, task_id: str, status: str, message: str = "",
                        else (100 if status == "completed" else 0)),
         "message": _clip(message),
         "stages": stages_out,
+        "stage_subs": _compact_stage_subs(stage_subs),
         "depth": stats.get("depth"),
         "need_human": stats.get("need_human"),
         "saved_at": int(time.time()),
@@ -73,10 +108,12 @@ def build_snapshot_payload(*, task_id: str, status: str, message: str = "",
 
 def save_pipeline_snapshot(*, task_id: str, status: str, message: str = "",
                            stats: Any = None, stage: str = "",
-                           percent: int | None = None) -> None:
+                           percent: int | None = None,
+                           stage_subs: Any = None) -> None:
     """终态构建写一份快照；任何失败只告警（展示数据不能影响构建）。"""
     payload = build_snapshot_payload(task_id=task_id, status=status, message=message,
-                                     stats=stats, stage=stage, percent=percent)
+                                     stats=stats, stage=stage, percent=percent,
+                                     stage_subs=stage_subs)
     if payload is None:
         return
     project_id = payload["project_id"]

@@ -25,7 +25,7 @@ import {
 } from '@ant-design/icons';
 import { fmtSchedule } from '../../../shared/schedule';
 import BuildTraceTree from './BuildTraceTree';
-import { resolveStageSteps } from './traceSteps';
+import { conciseStageDetail, resolveStageSteps } from './traceSteps';
 
 import { PipelineStageState, PipelineSubStep, PipelineStatus, pipelineApi,
     type AiActionsPayload } from '../../../api/pipeline';
@@ -890,7 +890,8 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         if (shown === 'failed') return st.detail || s?.message || '';
         if (shown === 'cancelled') return st.detail || '';
         if (shown === 'skipped' || shown === 'pending') return '';
-        return st.detail || '';
+        // 已完成阶段只保留关键产出（统一风格，兼容旧构建的冗长消息）
+        return conciseStageDetail(st.key, st.detail);
     };
 
     const summaryTagState = s?.status === 'completed' ? 'done'

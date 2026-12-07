@@ -59,7 +59,7 @@ const PublishDialog: React.FC<Props> = ({ projectId, open, onClose, onPublished 
                 const d = err.detail || {};
                 setPublishError(
                     `发布门控未通过：胜 ${d.wins ?? '—'} / 平 ${d.ties ?? '—'} / 负 ${d.losses ?? '—'}，`
-                    + `硬伤 ${d.hard_failures ?? '—'}。旧版本保持生效；修复图谱并重新落版后可重试。`);
+                    + `结构问题 ${d.hard_failures ?? '—'}。旧版本保持生效；修复图谱并重新落版后可重试。`);
             } else {
                 // 发布门禁人话化：高优先级审核项未清 → 给出确认入口直跳
                 const blockers = err?.detail?.blockers || [];

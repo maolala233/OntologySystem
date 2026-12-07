@@ -30,7 +30,7 @@ const METRIC_HELP: Record<string, React.ReactNode> = {
         </>
     ),
     cycles: (
-        <>类继承层次中出现的环（A 是 B 的子类、B 又是 A 的子类）。环会让推理陷入循环，属硬伤，阻断发布。</>
+        <>类继承层次中出现的环（A 是 B 的子类、B 又是 A 的子类）。环会让推理陷入循环，属结构问题，阻断发布。</>
     ),
     dangling: (
         <>
@@ -211,8 +211,8 @@ const ScorecardPage: React.FC = () => {
                    showIcon
                    icon={sc.passed ? <CheckCircleOutlined /> : <CloseCircleOutlined />}
                    message={sc.passed
-                       ? <>类层次机检通过，无阻断性硬伤{sc.warning_count > 0 ? `（另有 ${sc.warning_count} 条改进建议）` : ''}</>
-                       : <>类层次机检存在 {sc.error_count} 处硬伤（环 / 悬空父类 / 自父类），修复前无法发布</>} />
+                       ? <>类层次机检通过，无阻断性结构问题{sc.warning_count > 0 ? `（另有 ${sc.warning_count} 条改进建议）` : ''}</>
+                       : <>类层次机检存在 {sc.error_count} 处结构问题（环 / 悬空父类 / 自父类），修复前无法发布</>} />
 
             <Card size="small" title="发布阻断检查"
                   extra={<span className="text-xs text-gray-400">以下任一项未达标都会阻止发布</span>}>

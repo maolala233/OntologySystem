@@ -3343,7 +3343,7 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                                 <div className="mt-2 text-xs" style={{ color: '#3D4663' }}>
                                     预览：{skeletonPreview.classes} 类 / {skeletonPreview.relations} 关系 /
                                     {' '}{skeletonPreview.datatype_properties} 数据类型属性；机检
-                                    {' '}{skeletonPreview.checks?.error_count ?? 0} 硬伤 /
+                                    {' '}{skeletonPreview.checks?.error_count ?? 0} 个结构问题 /
                                     {' '}{skeletonPreview.checks?.warning_count ?? 0} 提醒
                                 </div>
                             )}

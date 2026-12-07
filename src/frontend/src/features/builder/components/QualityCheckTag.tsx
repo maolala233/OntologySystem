@@ -19,7 +19,7 @@ const QualityCheckTag: React.FC<{ checks?: ChecksSummary | null }> = ({ checks }
     const passed = checks.error_count === 0;
     return (
         <Tag color={passed ? 'green' : 'red'} className="cursor-default">
-            {passed ? '✓ 质量自检通过' : `机检 ${checks.error_count} 处硬伤`}
+            {passed ? '✓ 质量自检通过' : `机检 ${checks.error_count} 处结构问题`}
         </Tag>
     );
 };

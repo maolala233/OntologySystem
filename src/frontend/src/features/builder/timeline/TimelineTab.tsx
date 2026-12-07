@@ -492,7 +492,7 @@ const TimelineTab: React.FC<Props> = ({ projectId, onChanged }) => {
                 <Spin spinning={gateLoading}>
                     <Alert
                         type="info" showIcon className="mb-4"
-                        message="发布前系统会拿「评测问题（CQ）」给新旧版本匿名对答：新版本出现硬伤或负场多于胜场时拒绝发布，旧版本继续生效。"
+                        message="发布前系统会拿「评测问题（CQ）」给新旧版本匿名对答：新版本出现结构问题或负场多于胜场时拒绝发布，旧版本继续生效。"
                         description="维护 CQ 请前往「骨架编辑 → 评测问题」；发布时的影响分析也会在这里留痕。"
                     />
 
@@ -544,7 +544,7 @@ const TimelineTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                         <Tag color="geekblue">{g.mode === 'gt' ? '绝对评分' : '匿名 A/B'}</Tag>
                                         <span className="text-sm">胜 <b className="text-green-600">{g.wins}</b> ·
                                             平 <b>{g.ties}</b> · 负 <b className="text-red-600">{g.losses}</b> ·
-                                            硬伤 <b className={g.hard_failures > 0 ? 'text-red-600' : ''}>{g.hard_failures}</b>
+                                            结构问题 <b className={g.hard_failures > 0 ? 'text-red-600' : ''}>{g.hard_failures}</b>
                                         </span>
                                         {g.unacceptable_regressions && <Tag color="red">零容忍模式</Tag>}
                                         {g.candidate_version_id && <Tag>候选 #{g.candidate_version_id}</Tag>}
@@ -573,7 +573,7 @@ const TimelineTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                                                         <Tag color={RESULT_VERDICT[v]?.color || 'default'}>
                                                                             {RESULT_VERDICT[v]?.text || v || '—'}
                                                                         </Tag>
-                                                                        {r.hard_failure && <Tag color="red">硬伤</Tag>}
+                                                                        {r.hard_failure && <Tag color="red">结构问题</Tag>}
                                                                     </Space>
                                                                 ),
                                                             },

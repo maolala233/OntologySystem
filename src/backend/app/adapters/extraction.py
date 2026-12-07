@@ -1104,6 +1104,8 @@ def extract_schema(chunks: list, base_uri: str,
                     "label": label, "domain": norm2label[d], "range": norm2label[g],
                     "confidence": _coerce_confidence(r.get("confidence")),
                     "evidence": ev,
+                    # 标记来源：这条关系是跨切片缝合补上的，明细页据此单独列出
+                    "_stitched": True,
                     **({"_source_chunk_index": src_idx} if src_idx is not None else {})}
                 stitched += 1
     result.stitched_relations = stitched

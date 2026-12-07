@@ -63,7 +63,7 @@ _JSON_SCHEMA = {
 }
 
 SYSTEM_PROMPT = (
-    "你是本体结构整理器。给定 TBox 机检产生的**建议级警告**（不是硬伤）和类清单，"
+    "你是本体结构整理器。给定 TBox 机检产生的**建议级警告**（不是硬伤问题）和类清单，"
     "请判断哪些可以安全地自动修正。允许动作只有四种：\n"
     "1. set_parent：给类补一个已存在的父类（用于孤岛类、层次缺失）；\n"
     "2. merge_alias：把一个类并入更通用的已有类作别名（用于零实例子类收敛）；\n"
@@ -453,7 +453,7 @@ def run_warning_repair(project_id: int, db: Session, *,
         # 悬空引用，所以按"新增硬伤"判定，而不是要求错误数归零）
         gd["schema"] = snapshot
         _stamp(gd["schema"], [
-            {**a, "applied": False, "skipped_reason": "回滚：落地后出现硬伤"}
+            {**a, "applied": False, "skipped_reason": "回滚：落地后出现硬伤问题"}
             for a in applied if a.get("applied")])
         db.execute(update(Project).where(Project.id == project_id)
                    .values(graph_data=gd))

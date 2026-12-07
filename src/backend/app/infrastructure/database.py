@@ -1062,7 +1062,7 @@ class CqEvaluation(Base):
 class GateEvaluation(Base):
     """发布门控配对评估记录（O3-B14）：候选 vN-cK vs 正式版本的 CQ 配对结论。
 
-    接受条件 = 零硬伤 + 非平局胜场严格更多；记录持久化可审计，幂等重试安全。
+    接受条件 = 零硬伤问题 + 非平局胜场严格更多；记录持久化可审计，幂等重试安全。
     unacceptable_regressions 由门控输入显式声明（发布请求体，缺省 False）。
     """
     __tablename__ = "gate_evaluations"
