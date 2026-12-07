@@ -776,10 +776,13 @@ def extract_schema(chunks: list, base_uri: str,
     if not prepared:
         return result
 
-    def _notify_phase(phase: str, done: int, total: int) -> None:
+    def _notify_phase(phase: str, done: int, total: int,
+                      extra: Optional[dict] = None) -> None:
         # 不吞异常：phase_cb 里的取消检查（_TaskCancelled）必须向上传播
+        # extra：该里程碑已经能确定的统计量（类/关系/表结构数），任务侧折进进度键，
+        # 让已完成的小步尽早显示灰色结论（2026-12-07 用户反馈）
         if phase_cb is not None:
-            phase_cb(phase, done, total)
+            phase_cb(phase, done, total, extra)
 
     if llm_call is None:
         model_name, llm_call = _default_llm_call(model_override, model_config_id)
@@ -942,7 +945,8 @@ def extract_schema(chunks: list, base_uri: str,
     # 顺序刻意放在缝合之前：伪类剔除后缝合面对的类清单更干净，不会白连已删类；
     # 严格白名单模式跳过组装（白名单即唯一范围，不许删也不许挂）
     result.consumed_parents = _consume_parents(merged)
-    _notify_phase("assemble", 0, 1)
+    _notify_phase("assemble", 0, 1,
+                  {"classes": len(merged), "object_properties": len(obj_props)})
     if wl is None:
         try:
             result.pruned_classes, result.assembled_parents = _assemble_taxonomy(
@@ -950,7 +954,8 @@ def extract_schema(chunks: list, base_uri: str,
                 use_cache=use_cache, cancel_cb=cancel_cb, prepared=prepared)
         except Exception as e:  # noqa: BLE001 —— 组装是增强不是闸门，失败退回原形态
             result.warnings.append(f"骨架组装跳过: {e}")
-    _notify_phase("assemble", 1, 1)
+    _notify_phase("assemble", 1, 1,
+                  {"classes": len(merged), "object_properties": len(obj_props)})
     _phases["assemble_seconds"] = round(time.perf_counter() - _t_assemble, 6)
     _t_structure = time.perf_counter()
     classes = sorted(merged.values(),
@@ -971,6 +976,8 @@ def extract_schema(chunks: list, base_uri: str,
                          if phase_cb is not None else None))
         result.structure_maps = maps
         result.structure_map_calls = map_calls
+        # 结构映射收尾：此时才知道表结构数量，补报一次让小步「识别数据表」有结论
+        _notify_phase("structure", 1, 1, {"structure_maps": len(maps)})
         # R27：结构映射关系锚定到首个出现该表头的切片（证据=表格列引用，闭合率可核）
         from app.adapters.structure_expand import _norm_signature as _nsig
         from app.adapters.structure_expand import parse_md_tables as _pmt
@@ -1110,6 +1117,10 @@ def extract_schema(chunks: list, base_uri: str,
                 stitched += 1
     result.stitched_relations = stitched
     result.stitch_segments = len(segs) if len(classes) >= 2 and len(prepared) >= 2 else 0
+    # 缝合完成后补报最终条数：进度到 92% 时小步已完成，但去重后的条数这时才拿到
+    if stitch_progress_cb is not None and result.stitch_segments:
+        stitch_progress_cb(result.stitch_segments, result.stitch_segments,
+                           {"stitched_relations": result.stitched_relations})
     _phases["stitch_seconds"] = round(time.perf_counter() - _t_stitch, 6)
 
     # R27：TBox 覆盖守卫（必须在悬空引用补占位类之前，否则悬空问题会被"洗掉"）

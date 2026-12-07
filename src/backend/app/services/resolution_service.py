@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
@@ -317,7 +317,8 @@ def _label_prop_bridge_merge(db: Session, project_id: int, ents: list) -> tuple[
 def run_resolution(project_id: int, scope: str = "all",
                    thresholds: Optional[dict] = None,
                    blocking: str = "pinyin",
-                   db: Optional[Session] = None) -> dict:
+                   db: Optional[Session] = None,
+                   progress_cb: Optional[Any] = None) -> dict:
     """三层消解执行：自动合并 + 待审聚类（review_items entity_merge）。
 
     可同步调用（API merge 的小规模场景）或由 Celery 任务调用。
@@ -330,6 +331,8 @@ def run_resolution(project_id: int, scope: str = "all",
     try:
         auto_th = float((thresholds or {}).get("auto", AUTO_MERGE_THRESHOLD))
         review_th = float((thresholds or {}).get("manual", MANUAL_REVIEW_THRESHOLD))
+        # 阶段内三段进度（收集/判断/合并）：任务侧据此让每个小步完成即出结论
+        _prog = progress_cb or (lambda phase, payload: None)
         ents = load_active_entities(db, project_id, scope)
         prop_key_merged, prop_key_migrated = (0, 0)
         bridge_merged, bridge_migrated = (0, 0)
@@ -343,7 +346,10 @@ def run_resolution(project_id: int, scope: str = "all",
             # 跨形态桥接层已退役（双形态源头已根除：确定性展开唯一来源 + 谓词分离
             # 护栏后无合法桥接场景；混合文档误配 C250405Y→信用保障措施 事故层），
             # 不再调用 _label_prop_bridge_merge
+        _prog("load", {"entities_scanned": len(ents)})
         if len(ents) < 2:
+            _prog("detect", {"clusters_total": 0})
+            _prog("merge", {"auto_merged": 0, "review_created": 0})
             return {"clusters_total": 0, "auto_merged": 0, "review_created": 0,
                     "prop_key_merged": prop_key_merged,
                     "relations_migrated": prop_key_migrated,
@@ -352,6 +358,7 @@ def run_resolution(project_id: int, scope: str = "all",
             ents, blocking=blocking, embeddings_fn=_embeddings_fn(project_id),
             auto_threshold=auto_th, review_threshold=review_th)
 
+        _prog("detect", {"clusters_total": len(clusters)})
         relations_migrated = 0
         auto_merged = 0
         review_created = 0
@@ -391,6 +398,9 @@ def run_resolution(project_id: int, scope: str = "all",
                                                     if i != c.canonical_id]},
             ))
             review_created += 1
+        _prog("merge", {"auto_merged": auto_merged,
+                        "review_created": review_created,
+                        "relations_migrated": relations_migrated})
         subclass_added, subclass_pairs = _class_family_subclass_edges(db, project_id)
         db.commit()
         # M4 blob 收敛（346 修复）：合并/类边回写 graph_data——行表是 blob 的投影，
@@ -458,7 +468,8 @@ def _pending_merge_item_exists(db: Session, project_id: int, cluster: DuplicateC
 
 
 def run_conflict_detection(project_id: int, db: Optional[Session] = None,
-                           types: Optional[list[str]] = None) -> dict:
+                           types: Optional[list[str]] = None,
+                           progress_cb: Optional[Any] = None) -> dict:
     """冲突检测 + review_items 物化（04 §6：消解之后运行，减少假冲突）。"""
     own = db is None
     if own:
@@ -494,10 +505,12 @@ def run_conflict_detection(project_id: int, db: Optional[Session] = None,
         want_types = tuple(
             t for t in (ConflictType(x) for x in
                         (types or ["value", "type", "relationship", "axiom", "logical"])))
+        _prog = progress_cb or (lambda phase, payload: None)
         records = detect_conflicts(ents, rel_dicts, types=want_types,
                                    object_properties=object_properties, schema=schema,
                                    entity_index=entity_index)
 
+        _prog("scan", {"detected": len(records)})
         # 物化去重：同 entity_uri+property+values 的待审冲突项不重复生成
         existing = db.query(ReviewItem).filter(
             ReviewItem.project_id == project_id,
@@ -538,6 +551,7 @@ def run_conflict_detection(project_id: int, db: Optional[Session] = None,
             seen_keys.add(key)
             created += 1
         db.commit()
+        _prog("materialize", {"detected": len(records), "review_created": created})
         return {"detected": len(records), "review_created": created, "deduped": skipped,
                 "entities_scanned": len(ents), "relations_scanned": len(rels)}
     except Exception:

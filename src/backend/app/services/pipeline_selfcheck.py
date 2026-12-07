@@ -249,7 +249,7 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
         from app.adapters.schema_checks import run_schema_checks
         from app.infrastructure.database import Project
 
-        _prog = progress_cb or (lambda m, f: None)
+        _prog = progress_cb or (lambda m, f, s=None: None)
 
         def _cancelled() -> bool:
             try:
@@ -327,6 +327,7 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
         report = run_schema_checks(_schema())
         errors = [i.model_dump() for i in report.issues if i.severity == "error"]
         initial_errors = list(errors)
+        _prog("检查完成", 0.30, {"selfcheck_initial": len(initial_errors)})
         if not errors:
             return {"rounds": 0, "fixed": 0, "remaining": 0,
                     "initial_errors": [], "fixed_actions": []}
@@ -339,7 +340,10 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
             if _cancelled():
                 break
             used_rounds += 1
-            _prog(f"第 {r + 1} 轮修复中（{len(errors)} 处结构问题）…", r / max(rounds, 1))
+            _prog(f"第 {r + 1} 轮修复中（{len(errors)} 处结构问题）…",
+                  r / max(rounds, 1),
+                  {"selfcheck_initial": len(initial_errors),
+                   "selfcheck_fixed": fixed_total})
             actions: list[dict] = []
             if llm is not None:
                 try:
@@ -385,9 +389,14 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
             if not errors:
                 break
 
+        _prog("修复完成", 0.90, {"selfcheck_initial": len(initial_errors),
+                                 "selfcheck_fixed": fixed_total})
         if errors:
             _materialize_remaining_errors(db, project_id, errors)
             db.commit()
+        _prog("复核完成", 1.0, {"selfcheck_initial": len(initial_errors),
+                                "selfcheck_fixed": fixed_total,
+                                "selfcheck_remaining": len(errors)})
         return {"rounds": used_rounds, "fixed": fixed_total, "remaining": len(errors),
                 "initial_errors": initial_errors[:50],
                 "fixed_actions": fixed_actions[:50],

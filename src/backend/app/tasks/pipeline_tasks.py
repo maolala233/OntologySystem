@@ -300,8 +300,12 @@ def _sub_step_result(stage_key: str, step_key: str,
             return (f"找到 {e} 条具体数据 / {r} 条关联" if e
                     else "没有找到可归位的具体数据")
         if step_key == "enrich":
-            exp = stats.get("expansion") or {}
-            added = exp.get("entities_added") if isinstance(exp, dict) else None
+            # 统计未写入时不下结论（2026-12-07）：以前 stats 里还没有 expansion 就
+            # 直接返回「不需要补充数据」，小步刚到 85% 就挂上去、阶段收尾还可能翻转
+            if "expansion" not in stats:
+                return None
+            exp = stats.get("expansion")
+            added = int((exp or {}).get("entities_added") or 0) if isinstance(exp, dict) else 0
             return f"补充了 {added} 条数据" if added else "不需要补充数据"
         if step_key == "write":
             return "已保存业务数据"
@@ -1241,6 +1245,10 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             st["status"] = "running"
             profile_stage_begin("parse", "读取文档")
 
+            # 小步结论（2026-12-07）：判定完成 / 补写向量完成时分别记下文案，
+            # 后续每次写 steps 都带上，不再等整个解析阶段收尾才出现
+            _parse_notes: dict = {"inspect": "", "resync": ""}
+
             def _parse_steps(inspect_state: str = "running",
                              resync_state: str = "pending", resync_pct: int = 0,
                              parse_state: str = "pending", parse_pct: int = 0) -> list[dict]:
@@ -1249,12 +1257,17 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 前端时间线详情区按 steps 逐条渲染；没有这一步时，解析阶段整个
                 期间子区为空，会表现为「从 0 直接跳到骨架抽取」（2026-11-16）。
                 """
-                return [
+                _steps = [
                     _step("inspect", "检查已解析文档", inspect_state,
                           100 if inspect_state == "done" else 0),
                     _step("resync", "补写向量", resync_state, resync_pct),
                     _step("parse", "逐份解析", parse_state, parse_pct),
                 ]
+                for _sp in _steps:
+                    _note = _parse_notes.get(str(_sp.get("key")))
+                    if _note and _sp.get("state") == "done":
+                        _sp["result"] = _note
+                return _steps
 
             _sub_stage_progress(
                 task_id, "parse", 0, "检查已解析文档与切片…",
@@ -1357,6 +1370,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
 
             _parse_judge_msg = (f"判定完成：待解析 {len(todo)} 个、"
                                 f"补写向量 {len(resync)} 个、复用 {reused} 个")
+            _parse_notes["inspect"] = _parse_judge_msg
             _sub_stage_progress(
                 task_id, "parse", 5, _parse_judge_msg,
                 steps=_parse_steps(
@@ -1427,6 +1441,17 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     })
                     done_idx += 1
                 profile_metric("parse_vector_resync", resync_times)
+                if resync:
+                    _rs_ok_n = sum(1 for x in resync_times if x.get("ok"))
+                    _parse_notes["resync"] = (f"为 {len(resync)} 份资料补写向量"
+                                              f"（成功 {_rs_ok_n}）")
+                    _sub_stage_progress(
+                        task_id, "parse",
+                        min(99, math.ceil(100 * (0.05 + 0.95 * (done_idx / total_work)))),
+                        f"补写向量完成 {_rs_ok_n}/{len(resync)}",
+                        steps=_parse_steps(
+                            inspect_state="done", resync_state="done", resync_pct=100,
+                            parse_state="running" if todo else "skipped"))
                 for i, d in enumerate(todo):
                     _cancel_check()
                     sub_id = f"{task_id}:parse:{d.id}"
@@ -1906,14 +1931,23 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             try:
                 from app.services.pipeline_selfcheck import run_selfcheck_repair
 
-                def _sc_prog(msg: str, frac: float) -> None:
+                # 小步统计累计下发（2026-12-07）：机检/修复/复检各自完成即可出结论
+                _sc_acc: dict = {"project_id": project_id}
+
+                def _sc_prog(msg: str, frac: float,
+                             stats: Optional[dict] = None) -> None:
                     _prog("selfcheck", msg, frac)
+                    if stats:
+                        _sc_acc.update(stats)
                     # 自检不走子任务，但详情区同样需要分步明细（机检/修复/复检）
-                    pct = max(0, min(99, int(frac * 100)))
-                    _sub_stage_progress(
+                    pct = max(1, min(99, int(round(frac * 100))))
+                    set_task_progress(
                         task_id, "selfcheck", pct, msg,
-                        steps=build_sub_steps(
-                            "selfcheck", {"percent": pct, "status": "running"}))
+                        {**_sc_acc,
+                         "steps": build_sub_steps(
+                             "selfcheck",
+                             {"percent": pct, "status": "running", "stats": _sc_acc})},
+                        queue="extract")
 
                 sc = run_selfcheck_repair(project_id, db=db,
                                           rounds=profile["selfcheck_rounds"],

@@ -118,7 +118,7 @@ def run_axiom_suggestions(db: Session, project_id: int,
     if channel not in CHANNELS:
         return {"candidates": 0, "review_created": 0, "deduped": 0,
                 "skipped": f"未知 channel: {channel}"}
-    _prog = progress_cb or (lambda pct, msg: None)
+    _prog = progress_cb or (lambda pct, msg, extra=None: None)
     _cancelled = is_cancelled_fn or (lambda: False)
 
     ents = db.query(Entity).filter(
@@ -201,7 +201,8 @@ def run_axiom_suggestions(db: Session, project_id: int,
             _llm_stop.set()
             if _llm_thread is not None:
                 _llm_thread.join(timeout=1)
-        _prog(70, f"AI 通道返回 {len(llm_candidates)} 条候选；合并与机检守门中…")
+        _prog(70, f"AI 通道返回 {len(llm_candidates)} 条候选；合并与机检守门中…",
+              {"candidates": len(stat_candidates) + len(llm_candidates)})
         if _cancelled():
             return {"candidates": 0, "review_created": 0, "deduped": 0,
                     "cancelled": True}
@@ -211,7 +212,7 @@ def run_axiom_suggestions(db: Session, project_id: int,
 
     # 文档证据锚定：候选涉及的类/关系名回到文档切片找原文共现语句，
     # 挂 evidence.doc_evidence（审核员在卡片上直接看到业务原文表述）
-    _prog(80, "公理候选文档证据锚定中…")
+    _prog(80, "公理候选文档证据锚定中…", {"candidates": len(candidates)})
     doc_evidence_attached = _attach_doc_evidence(db, project_id, candidates)
 
     existing = db.query(ReviewItem).filter(

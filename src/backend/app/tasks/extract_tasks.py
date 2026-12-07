@@ -284,10 +284,22 @@ def run_schema_extraction(self, project_id: int,
                       for i, (r, fname) in enumerate(rows)]
             plan = _batch_plan(len(chunks), chunk_limit)
             t0 = time.monotonic()
-            set_task_progress(task_id, "extracting", 5,
-                              f"读取到 {len(chunks)} 个切片，分 {plan['batches_total']} 批开始抽取",
-                              {"project_id": project_id, **plan},
-                              queue="extract")
+            # 小步统计随进度键累计下发（2026-12-07）：每个小步一完成就能显示灰色
+            # 结论，不再等整个阶段收尾。set_task_progress 会整体替换 stats，所以这里
+            # 维护一份累计字典，之后每次上报都带上，避免被后续写入冲掉。
+            acc_stats: dict = {"project_id": project_id,
+                               "chunks_processed": len(chunks)}
+
+            def _report(stage: str, pct: int, msg: str,
+                        extra: Optional[dict] = None) -> None:
+                if extra:
+                    acc_stats.update(extra)
+                set_task_progress(task_id, stage, pct, msg, dict(acc_stats),
+                                  queue="extract")
+
+            _report("extracting", 5,
+                    f"读取到 {len(chunks)} 个切片，分 {plan['batches_total']} 批开始抽取",
+                    dict(plan))
 
             # R27：映射模板种子（表头签名 → 结构映射资产；命中零 LLM）
             from app.adapters.extraction import _chunk_iter
@@ -308,19 +320,19 @@ def run_schema_extraction(self, project_id: int,
                 _cancel_check()
                 eta_s = _eta_seconds(done, total, time.monotonic() - t0)
                 eta = _humanize_seconds(eta_s)
-                set_task_progress(
-                    task_id, "extracting", 5 + int(50 * done / max(total, 1)),
+                _report(
+                    "extracting", 5 + int(50 * done / max(total, 1)),
                     f"骨架抽取中 {done}/{total}"
                     f"（批次 {_batch_no(done, plan['batch_size'], plan['batches_total'])}"
                     f"/{plan['batches_total']}）{('，剩余' + eta) if eta else ''}",
-                    {"project_id": project_id, "chunks_done": done,
-                     "chunks_total": total, "cache_hits": cache_hits,
+                    {"chunks_done": done, "chunks_total": total,
+                     "cache_hits": cache_hits,
                      "batch_no": _batch_no(done, plan['batch_size'], plan['batches_total']),
                      "batches_total": plan['batches_total'],
-                     "eta_seconds": eta_s},
-                    queue="extract")
+                     "eta_seconds": eta_s})
 
-            def _phase_progress(phase: str, done: int, total: int) -> None:
+            def _phase_progress(phase: str, done: int, total: int,
+                                extra: Optional[dict] = None) -> None:
                 """切片抽取后的子阶段进度：55–65 装配 / 65–82 结构映射。
 
                 以前这些阶段没有回调，界面会停在“骨架抽取中 N/N”看起来像卡死。
@@ -336,20 +348,18 @@ def run_schema_extraction(self, project_id: int,
                     pct = 65
                     label = "骨架整理"
                 msg = f"{label}中 {done}/{total}" if total > 0 else f"{label}：正在准备…"
-                set_task_progress(
-                    task_id, "extracting", pct, msg,
-                    {"project_id": project_id, "phase": phase,
-                     "phase_done": done, "phase_total": total},
-                    queue="extract")
+                _report("extracting", pct, msg,
+                        {"phase": phase, "phase_done": done, "phase_total": total,
+                         **(extra or {})})
 
-            def _stitch_progress(si: int, segs: int) -> None:
+            def _stitch_progress(si: int, segs: int,
+                                 extra: Optional[dict] = None) -> None:
                 _cancel_check()
-                set_task_progress(
-                    task_id, "stitching", 82 + int(10 * si / max(segs, 1)),
+                _report(
+                    "stitching", 82 + int(10 * si / max(segs, 1)),
                     f"跨切片关系缝合 {si}/{segs}" if segs > 0 else "跨切片关系缝合：正在准备…",
-                    {"project_id": project_id, "phase": "stitch",
-                     "stitch_segment": si, "stitch_segments": segs},
-                    queue="extract")
+                    {"phase": "stitch", "stitch_segment": si,
+                     "stitch_segments": segs, **(extra or {})})
 
             result = extract_schema(chunks, base_uri=f"urn:onto:{project_id}",
                                     request_interval=request_interval,
@@ -467,8 +477,22 @@ def run_schema_extraction(self, project_id: int,
                     pass
 
             # 3) 产物写 graph_data（画布兼容节点/边 + "schema" 权威 TBox 键）
-            set_task_progress(task_id, "writing", 92, "写入画布与行表",
-                              {"project_id": project_id}, queue="extract")
+            # 用 _report 带累计统计：否则写入阶段一开始就把小步结果冲掉，
+            # 「保存结果」期间前面已完成的小步会集体失去灰色结论（2026-12-07）
+            # 同时把「收尾后才确定」的最终口径补进去：装配/结构映射阶段上报的
+            # 是过程计数（伪类/悬空关系还没剔除），到这里统一纠正成最终数字，
+            # 避免小步结论在阶段结束时从 97 种关系跳成 66 种
+            _stitched_pre = sum(1 for o in result.object_properties
+                                if isinstance(o, dict) and o.get("_stitched"))
+            _has_stitched = any(isinstance(o, dict) and o.get("_stitched")
+                                for o in result.object_properties)
+            _report("writing", 92, "写入画布与行表", {
+                "classes": len(result.classes),
+                "object_properties": len(result.object_properties),
+                "structure_maps": len(result.structure_maps),
+                "stitched_relations": (_stitched_pre if _has_stitched
+                                       else result.stitched_relations),
+            })
             nodes, id_by_class = _build_nodes(result.classes, chunks, [r[0] for r in rows])
             # R28：把节点上的文档锚点回填到 schema.classes（节点带定位、schema 键此前不带；
             # 增量合并/删档检测都以 schema 元素为准，缺锚点则类永远无法进入待移除）
@@ -828,11 +852,21 @@ def run_instance_extraction(self, project_id: int,
                 return {"status": "failed", "reason": "no_schema"}
             plan = _batch_plan(len(chunks), chunk_limit)
             t0 = time.monotonic()
-            set_task_progress(task_id, "extracting", 5,
-                              f"读取到 {len(chunks)} 个切片，分 {plan['batches_total']} 批开始实例抽取（{schema_source}）",
-                              {"project_id": project_id, **plan,
-                               "schema_version_no": schema_version_no},
-                              queue="extract")
+            # 同语义提炼：小步统计累计上报，小步完成即可展示灰色结论（2026-12-07）
+            acc_stats: dict = {"project_id": project_id,
+                               "chunks_processed": len(chunks),
+                               "schema_version_no": schema_version_no}
+
+            def _report(stage: str, pct: int, msg: str,
+                        extra: Optional[dict] = None) -> None:
+                if extra:
+                    acc_stats.update(extra)
+                set_task_progress(task_id, stage, pct, msg, dict(acc_stats),
+                                  queue="extract")
+
+            _report("extracting", 5,
+                    f"读取到 {len(chunks)} 个切片，分 {plan['batches_total']} 批开始实例抽取（{schema_source}）",
+                    dict(plan))
 
             from app.adapters.extraction import ExtractedEntity, ExtractedRelation, extract_instances
 
@@ -840,19 +874,19 @@ def run_instance_extraction(self, project_id: int,
                 _cancel_check()
                 eta_s = _eta_seconds(done, total, time.monotonic() - t0)
                 eta = _humanize_seconds(eta_s)
-                set_task_progress(
-                    task_id, "extracting", 5 + int(75 * done / max(total, 1)),
+                _report(
+                    "extracting", 5 + int(75 * done / max(total, 1)),
                     f"实例抽取中 {done}/{total}"
                     f"（批次 {_batch_no(done, plan['batch_size'], plan['batches_total'])}"
                     f"/{plan['batches_total']}）{('，剩余' + eta) if eta else ''}",
-                    {"project_id": project_id, "chunks_done": done,
-                     "chunks_total": total, "cache_hits": cache_hits,
+                    {"chunks_done": done, "chunks_total": total,
+                     "cache_hits": cache_hits,
                      "batch_no": _batch_no(done, plan['batch_size'], plan['batches_total']),
                      "batches_total": plan['batches_total'],
-                     "eta_seconds": eta_s},
-                    queue="extract")
+                     "eta_seconds": eta_s})
 
-            def _phase_progress(phase: str, done: int, total: int) -> None:
+            def _phase_progress(phase: str, done: int, total: int,
+                                extra: Optional[dict] = None) -> None:
                 """批次抽取之后的安静期（2026-11-16）：coref 逐切片报 x/y，
                 闸门/结构整理报一次——否则最后一片就显示「16/16」，看起来像卡死。"""
                 _cancel_check()
@@ -863,11 +897,8 @@ def run_instance_extraction(self, project_id: int,
                 else:
                     pct = 84
                     msg = "整理抽取结果…"
-                set_task_progress(
-                    task_id, phase, pct, msg,
-                    {"project_id": project_id, "phase": phase,
-                     "phase_done": done, "phase_total": total},
-                    queue="extract")
+                _report(phase, pct, msg,
+                        {"phase": phase, "phase_done": done, "phase_total": total})
 
             from app.core.config import settings as app_settings
 
@@ -1055,8 +1086,12 @@ def run_instance_extraction(self, project_id: int,
                 pass
 
             # ABox 节点/边并入画布（幂等：实例节点全量替换，类节点保留）
-            set_task_progress(task_id, "writing", 85, "写入画布与行表",
-                              {"project_id": project_id}, queue="extract")
+            # 落库前把最终统计补进进度键：抽取小步（80%）和整理归属小步（85%）
+            # 到这里就都完成了，灰色结论可以直接展示（2026-12-07）
+            _report("writing", 85, "写入画布与行表",
+                    {"instances": len(result.entities),
+                     "relations": len(result.relations),
+                     "expansion": expansion_stats})
             _dbg_call = sum(1 for _r in result.relations if getattr(_r, "predicate", "") in ("调用", "联动交互接口"))
             _dbg_hz = sum(1 for _r in result.relations if getattr(_r, "subject_label", "") == "合同签订")
             print(f"[ABox-debug] result.relations={len(result.relations)} 调用类={_dbg_call} "
@@ -1846,12 +1881,29 @@ def run_resolution_task(self, project_id: int, scope: str = "all",
     set_task_progress(task_id, "queued", 1, "消解任务已入队", {"project_id": project_id},
                       queue="extract")
     try:
-        set_task_progress(task_id, "resolving", 20, "三层流水线执行中",
-                          {"project_id": project_id}, queue="extract")
+        # 统计随进度键累计下发（2026-12-07）：收集/判断/合并三个小步一完成
+        # 就能显示灰色结论，不用等整个阶段收尾
+        _acc = {"project_id": project_id}
+
+        def _report(pct: int, msg: str, extra: Optional[dict] = None) -> None:
+            if extra:
+                _acc.update(extra)
+            set_task_progress(task_id, "resolving", pct, msg, dict(_acc),
+                              queue="extract")
+
+        def _phase(phase: str, payload: dict) -> None:
+            if phase == "load":
+                _report(20, "已收集对象与属性", payload)
+            elif phase == "detect":
+                _report(70, "已判断相似叫法", payload)
+            else:
+                _report(100, "合并重复叫法完成", payload)
+
+        _report(20, "三层流水线执行中")
         from app.services.resolution_service import run_resolution
 
         stats = run_resolution(project_id, scope=scope, thresholds=thresholds,
-                               blocking=blocking)
+                               blocking=blocking, progress_cb=_phase)
         stats["project_id"] = project_id
         # "待审"字样已去掉（2026-11-08 用户反馈）：简单模式低风险项随后由 AI 自动初审，
         # 中途报"X 待审"只会让用户以为要自己一条条处理；需人工的数量由完成消息统一说
@@ -1881,7 +1933,24 @@ def run_conflict_detection_task(self, project_id: int,
     try:
         from app.services.resolution_service import run_conflict_detection
 
-        stats = run_conflict_detection(project_id, types=types)
+        # 统计随进度键累计下发：扫描完成即可显示「发现 N 处说法不一致」
+        _c_acc = {"project_id": project_id}
+
+        def _c_report(pct: int, msg: str, extra: Optional[dict] = None) -> None:
+            if extra:
+                _c_acc.update(extra)
+            set_task_progress(task_id, "detecting", pct, msg, dict(_c_acc),
+                              queue="extract")
+
+        def _c_phase(phase: str, payload: dict) -> None:
+            if phase == "scan":
+                _c_report(55, "已检查资料间矛盾", payload)
+            else:
+                _c_report(100, "判定处理完成", payload)
+
+        _c_report(5, "冲突检测中…")
+        stats = run_conflict_detection(project_id, types=types,
+                                       progress_cb=_c_phase)
         stats["project_id"] = project_id
         # 措辞（2026-11-08 用户反馈）：冲突是"结果之间的不一致"，去处是审核确认，
         # 不是"检出问题等着修"——和下一阶段"结构自检：通过，无需修复"区分开
@@ -1918,11 +1987,15 @@ def run_axiom_suggestion_task(self, project_id: int, channel: str = "all") -> di
 
         db = SessionLocal()
 
-        def _prog(pct: int, msg: str) -> None:
+        _acc = {"project_id": project_id}
+
+        def _prog(pct: int, msg: str, extra: Optional[dict] = None) -> None:
             if is_cancelled(task_id):
                 return
-            set_task_progress(task_id, "extracting", pct, msg,
-                              {"project_id": project_id}, queue="extract")
+            if extra:
+                _acc.update(extra)
+            set_task_progress(task_id, "extracting", pct, msg, dict(_acc),
+                              queue="extract")
 
         stats = run_axiom_suggestions(
             db, project_id, channel=channel,
