@@ -360,8 +360,10 @@ const EnvConfigPage: React.FC = () => {
                             }
                             extra={
                                 <div className="flex items-center gap-2">
+                                    {/* 成功时可见字已是「连通 Xms」，悬停不重复；失败时可见只有
+                                        「失败」，提示里补具体原因（2026-12-07） */}
                                     {tr && (
-                                        <Tooltip title={tr.status === 'ok' ? `连通正常，延迟 ${tr.latency_ms}ms` : (tr.error || '连接失败')}>
+                                        <Tooltip title={tr.status === 'ok' ? undefined : (tr.error || '连接失败')}>
                                             <span className="inline-flex items-center gap-1.5 text-[11.5px]">
                                                 <Dot tone={tr.status === 'ok' ? 'cyan' : 'danger'} />
                                                 <span className={tr.status === 'ok' ? 'text-[#1B87AD]' : 'text-[#B42318]'}>

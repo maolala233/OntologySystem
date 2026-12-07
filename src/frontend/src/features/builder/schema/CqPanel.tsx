@@ -12,6 +12,7 @@ import {
 } from '@ant-design/icons';
 
 import { CqCoverageReport, CqEvaluationRow, CqRow, cqApi } from '../../../api/cqs';
+import EllipsisTip from '../../../shared/EllipsisTip';
 
 const SOURCE_META: Record<string, { color: string; text: string }> = {
     manual: { color: 'blue', text: '人工' },
@@ -181,10 +182,16 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
             title: '问题',
             dataIndex: 'question',
             ellipsis: true,
+            // 没填判定标准时不再挂悬停（2026-12-07）：弹出来的就是这一行问题本身；
+            // 问题超长被截断时仍可看全文
             render: (q: string, row: CqRow) => (
-                <Tooltip title={row.answer_criteria ? `判定标准：${row.answer_criteria}` : q}>
-                    <span>{q}</span>
-                </Tooltip>
+                row.answer_criteria
+                    ? (
+                        <Tooltip title={`判定标准：${row.answer_criteria}`}>
+                            <span>{q}</span>
+                        </Tooltip>
+                    )
+                    : <EllipsisTip text={q} />
             ),
         },
         {

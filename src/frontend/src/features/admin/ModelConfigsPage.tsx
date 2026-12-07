@@ -571,8 +571,9 @@ const ModelConfigsPage: React.FC = () => {
                                         disabled={saving} onClick={() => handleTest()}>
                                     测试连接
                                 </Button>
+                                {/* 成功时可见字已是「连通 Xms」，悬停不重复；失败时提示里给原因（2026-12-07） */}
                                 {formTest && (
-                                    <Tooltip title={formTest.message}>
+                                    <Tooltip title={formTest.ok ? undefined : formTest.message}>
                                         <span className="flex min-w-0 items-center gap-1.5 text-[11.5px]">
                                             <Dot tone={formTest.ok ? 'cyan' : 'danger'} />
                                             <span className={`max-w-[160px] truncate ${formTest.ok ? 'text-[#1B87AD]' : 'text-[#B42318]'}`}>

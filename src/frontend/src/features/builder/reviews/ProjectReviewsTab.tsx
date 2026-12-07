@@ -7,12 +7,13 @@
  * 详情能力与审核工作台对齐（FriendlyPayload、conflict_type 选类、编辑后通过）。
  */
 import React, { useCallback, useEffect, useState } from 'react';
-import { Button, Drawer, Empty, Input, Modal, Popconfirm, Segmented, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Drawer, Empty, Input, Modal, Popconfirm, Segmented, Select, Space, Table, Tag, Typography } from 'antd';
 import { message, confirmModal, notifyError } from '../../../shared/feedback';
 import {
     CheckOutlined, CloseOutlined, EditOutlined, ReloadOutlined, UndoOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
+import EllipsisTip from '../../../shared/EllipsisTip';
 
 import { ReviewItem, reviewsApi } from '../../../api/governance';
 import { reasoningApi } from '../../../api/reasoning';
@@ -248,10 +249,10 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
             render: (_, r) => {
                 const s = humanSummary(r);
                 const friendly = r.item_type !== 'entity_merge' || (r.payload || {}).cluster;
+                // 摘要列宽有限，只有真的截断时才弹全文（2026-12-07）：短摘要悬停弹出来的
+                // 就是眼前这句话，纯干扰
                 return (
-                    <Tooltip title={s}>
-                        <span style={{ color: friendly ? undefined : '#8B94AB' }}>{s}</span>
-                    </Tooltip>
+                    <EllipsisTip text={s} className={friendly ? '' : 'text-[#8B94AB]'} />
                 );
             },
         },

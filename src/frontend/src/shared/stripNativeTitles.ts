@@ -9,8 +9,9 @@
  * antd 没有统一开关（Pagination 的 showTitle 只覆盖一部分，ConfigProvider 也不透传），
  * 所以在鼠标进入时按需摘掉：只影响 hover，键盘/读屏仍能读到原有的 title。
  *
- * 范围：分页、树、下拉已选项与展开后的选项列表。其它 antd 原生 title
- * （如 Table ellipsis 单元格）不在这里动，需要时再扩。
+ * 范围：分页、树、下拉已选项与展开后的选项列表。
+ * 另有表格单元格：antd 给 ellipsis 列挂的 title 就是单元格文字本身，短内容悬停
+ * 等于把同一句话再念一遍；只有真的被截断时才留着（那时提示能看到被省略的部分）。
  */
 const STRIP_SCOPE = '.ant-pagination, .ant-tree, .ant-select-selection-item, .ant-select-dropdown';
 
@@ -22,7 +23,14 @@ export function installNativeTitleStripper() {
             const target = e.target as HTMLElement | null;
             if (!target || typeof target.closest !== 'function') return;
             const withTitle = target.closest('[title]');
-            if (withTitle && withTitle.closest(STRIP_SCOPE)) {
+            if (!withTitle) return;
+            if (withTitle.closest(STRIP_SCOPE)) {
+                withTitle.removeAttribute('title');
+                return;
+            }
+            // 表头 th 与单元格 td 都可能挂 title（列宽固定时同样会被省略）
+            const cell = withTitle.closest('th, td');
+            if (cell && cell.scrollWidth <= cell.clientWidth + 1) {
                 withTitle.removeAttribute('title');
             }
         },

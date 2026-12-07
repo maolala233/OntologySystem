@@ -1,6 +1,6 @@
 import React from 'react';
+import { Tooltip } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ExclamationCircleOutlined, InfoCircleOutlined } from '@ant-design/icons';
-import Tip from '../shared/Tip';
 
 type Tone = 'info' | 'warning' | 'error' | 'success';
 
@@ -40,8 +40,8 @@ interface InlineNoticeProps {
     /** 行尾操作（链接按钮等） */
     action?: React.ReactNode;
     className?: string;
-    /** 是否给可能的截断文本挂「悬停看全文」（默认开）；
-       内容本身完整可读、Tooltip 只是重复同一句话时可关掉 */
+    /** 是否允许「悬停看全文」（默认开，且只在文本真的被截断时才弹）；
+       内容本身完整可读、Tooltip 只会重复同一句话时可整体关掉 */
     tip?: boolean;
 }
 
@@ -56,11 +56,27 @@ const InlineNotice: React.FC<InlineNoticeProps> = ({
     tone = 'info', icon, children, action, className = '', tip = true,
 }) => {
     const t = TONE[tone];
+    // 只有真的被截断时才弹全文（2026-12-07 用户反馈）：提示条里的文案基本一行就放得下，
+    // 悬停再把同一句话弹一遍纯属干扰（「构建已停止，点击重新构建…」就是典型）。
+    // 判断方式和 shared/EllipsisTip 一致：进入时量一下 scrollWidth，溢出才弹。
+    const bodyRef = React.useRef<HTMLSpanElement>(null);
+    const [hovered, setHovered] = React.useState(false);
+    const [overflow, setOverflow] = React.useState(false);
     const body = (
-        <span className="min-w-0 flex-1 truncate">
+        <span
+            ref={bodyRef}
+            className="min-w-0 flex-1 truncate"
+            onMouseEnter={() => {
+                const el = bodyRef.current;
+                setOverflow(!!el && el.scrollWidth > el.clientWidth + 1);
+                setHovered(true);
+            }}
+            onMouseLeave={() => setHovered(false)}
+        >
             {children}
         </span>
     );
+    const tipText = typeof children === 'string' ? children : undefined;
     return (
         <div
             className={`flex items-center gap-2 rounded-lg border px-3 py-[7px] text-[12.5px] leading-5 ${className}`}
@@ -68,8 +84,12 @@ const InlineNotice: React.FC<InlineNoticeProps> = ({
         >
             <span className="shrink-0 text-[13px]">{icon ?? t.icon}</span>
             {/* 截断时悬停看全文：走全站统一的深色 Tooltip，不用浏览器原生白框；
-                tip={false} 时直接渲染文本（例如构建失败提示本身就一句话，再弹一遍是重复） */}
-            {tip ? <Tip text={typeof children === 'string' ? children : undefined}>{body}</Tip> : body}
+                tip={false} 或文本本身完整可见时直接渲染，不挂提示 */}
+            {tip && tipText ? (
+                <Tooltip title={tipText} placement="top" mouseEnterDelay={0.25} open={hovered && overflow}>
+                    {body}
+                </Tooltip>
+            ) : body}
             {action && <span className="shrink-0">{action}</span>}
         </div>
     );

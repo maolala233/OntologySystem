@@ -2,7 +2,7 @@
 // 诊断来源徽标 + LLM 理由 + 证据展开 + 转审核项/忽略；applied/rejected 后展示终态。
 import { useState } from 'react';
 import { message, notifyError } from '../../shared/feedback';
-import { Button, Tag, Tooltip } from 'antd';
+import { Button, Tag } from 'antd';
 import {
     AuditOutlined,
     BulbOutlined,
@@ -80,11 +80,10 @@ export default function SuggestionCard({ projectId, item, onChanged }: Props) {
                 <Tag color={pStyle.color} className="!m-0">{pStyle.text}</Tag>
             </div>
             <div className="flex items-center gap-1 mt-1">
-                <Tooltip title={trigger ? `诊断来源：${TRIGGER_TEXT[trigger] ?? trigger}` : '诊断来源：AI 首轮诊断'}>
-                    <Tag icon={<AuditOutlined />} color="purple" className="!m-0 !text-[10px]">
-                        {TRIGGER_TEXT[trigger] ?? 'AI 首轮诊断'}
-                    </Tag>
-                </Tooltip>
+                {/* 标签文字本身就是来源，悬停再弹「诊断来源：同一句话」是重复（2026-12-07） */}
+                <Tag icon={<AuditOutlined />} color="purple" className="!m-0 !text-[10px]">
+                    {TRIGGER_TEXT[trigger] ?? 'AI 首轮诊断'}
+                </Tag>
                 {reviewKind !== 'none' && reviewKind !== '' && (
                     <Tag className="!m-0 !text-[10px]">建议动作：{reviewKind}</Tag>
                 )}

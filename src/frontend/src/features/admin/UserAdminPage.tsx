@@ -21,7 +21,7 @@ import Navbar from '../../components/Layout/Navbar';
 import PageScroll from '../../components/Layout/PageScroll';
 import TechHero from '../../components/TechHero';
 import { Dot, StatBand, TkTag, PageLoading } from '../../shared/consoleUi';
-import Tip from '../../shared/Tip';
+import EllipsisTip from '../../shared/EllipsisTip';
 
 interface UserProject {
     id: number;
@@ -277,10 +277,9 @@ const UserAdminPage: React.FC = () => {
         },
         {
             title: '显示名', dataIndex: 'display_name', width: 140,
+            // 显示名列窄，只有截断时才弹全文（2026-12-07）
             render: (v: string | null) => (
-                <Tip text={v || undefined}>
-                    <span className="block truncate text-[12.5px] text-[#66738F]">{v || '—'}</span>
-                </Tip>
+                <EllipsisTip text={v} className="text-[12.5px] text-[#66738F]" />
             ),
         },
         {

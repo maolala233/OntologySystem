@@ -9,7 +9,7 @@ import { authAPI } from '../../api/auth';
 import { useAuthStore, readCachedUser } from '../../shared/auth/authStore';
 import { clearReturnPath } from '../../shared/auth/returnPath';
 import SiderToggle from './SiderToggle';
-import Tip from '../../shared/Tip';
+import EllipsisTip from '../../shared/EllipsisTip';
 
 interface NavbarProps {
     /** path = 站内路由；onClick = 同一路由内的层级跳转（如资产中心二级 → 一级） */
@@ -175,11 +175,9 @@ const Navbar: React.FC<NavbarProps> = ({ breadcrumbs = [] }) => {
                                 </Tag>
                             </div>
                             {user.email && (
-                                <Tip text={user.email}>
-                                    <div className="text-[11px] text-gray-400 truncate max-w-[180px]">
-                                        {user.email}
-                                    </div>
-                                </Tip>
+                                /* 邮箱只有被截断时才弹全文（2026-12-07）：没截断时提示就是同一串 */
+                                <EllipsisTip text={user.email}
+                                             className="text-[11px] text-gray-400 max-w-[180px]" />
                             )}
                         </div>
                         <DownOutlined className="text-gray-400 text-[10px]" />
