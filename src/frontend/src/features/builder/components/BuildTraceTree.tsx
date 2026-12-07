@@ -111,6 +111,10 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
         cachedSteps: stepsByStage[stage.key] || [],
     });
 
+    // 备注（result）由任务内统计随进度键累计下发，小步完成即可展示（2026-12-07）；
+    // 详情入口读的是已落库数据，阶段收尾前可能还是上一轮的内容，所以详情仍等
+    // 阶段落定（完成/失败/中止）后再挂
+    const stageSettled = stage.status !== 'running';
     const actions = (aiActions?.items || []).filter(
         (a) => ACTION_STAGE[a.kind] === stage.key);
     // 处理结果按「小步」归组：点小步浮窗看这一步到底做了什么（如 11 条结构规则）
@@ -148,11 +152,12 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     // 如果沿用旧帧/缓存里的 detail_available，会出现灰点还能点开、
                     // 甚至看到上一轮构建留下的明细
                     const isDone = sp.state === 'done';
-                    const hasDetail = isDone
+                    const hasDetail = stageSettled && isDone
                         && (!!sp.detail_available || ['stitch', 'verify'].includes(sp.key));
                     // AI 处理记录是按项目拉的、构建结束后才刷新；构建进行中拿到的都是
                     // 上一轮的记录，挂到本轮小步上会串数据，运行期间一律不挂
-                    const showActions = isDone && !running && stepActions.length > 0;
+                    const showActions = stageSettled && isDone && !running
+                        && stepActions.length > 0;
                     // 行间连接线逐行画（2026-12-07）：原来是一条贯穿整个列表的线 + 每枚图标
                     // 一块 13×13 冷白遮罩，遮罩压在浅蓝渐变底上会露出一枚「灰白方块」。
                     // 现在线只画在「本行图标下方 → 下一行图标上方」，图标本身不再需要底色
