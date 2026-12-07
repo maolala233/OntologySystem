@@ -323,6 +323,14 @@ const ProjectOverviewPage: React.FC = () => {
         });
     }, [pid, load, loadProject]);
 
+    // 构建中禁用的骨架按钮：disabled 的 antd 按钮收不到鼠标事件，必须在外面套一层
+    // span 才接得到 hover（和文档卡「继续上传 / 删除」同一个做法）。不再在行内挂
+    // 一句灰字说明——左边一条字、右边一排按钮，会让人分不清说的是哪一个按钮；
+    // 提示语也按按钮各自的动作写，不用一句「更换骨架」套所有按钮（2026-12-07）
+    const lockTip = (btn: React.ReactNode, tip: string) => (skelLocked
+        ? <Tooltip title={tip}><span>{btn}</span></Tooltip>
+        : btn);
+
     return (
         <div className="h-full flex flex-col app-canvas">
             <style>{`
@@ -404,10 +412,16 @@ const ProjectOverviewPage: React.FC = () => {
                     font-size: 12px;
                     line-height: 16px;
                 }
-                .ov-skel-actions .ant-btn-link:first-of-type { padding-left: 0; }
-                .ov-skel-actions .ant-btn-link:last-of-type { padding-right: 0; }
-                .ov-skel-actions .ant-btn-link + .ant-btn-link { position: relative; }
-                .ov-skel-actions .ant-btn-link + .ant-btn-link::before {
+                /* 构建中禁用的按钮外面多包了一层 span（hover 提示要接事件），
+                   首末边距和竖线分隔两套写法都要照顾：直接子按钮 / span 里的按钮 */
+                .ov-skel-actions > :first-child .ant-btn-link,
+                .ov-skel-actions > .ant-btn-link:first-child { padding-left: 0; }
+                .ov-skel-actions > :last-child .ant-btn-link,
+                .ov-skel-actions > .ant-btn-link:last-child { padding-right: 0; }
+                .ov-skel-actions > :not(:first-child) .ant-btn-link,
+                .ov-skel-actions > .ant-btn-link:not(:first-child) { position: relative; }
+                .ov-skel-actions > :not(:first-child) .ant-btn-link::before,
+                .ov-skel-actions > .ant-btn-link:not(:first-child)::before {
                     content: '';
                     position: absolute;
                     left: 0;
@@ -643,17 +657,13 @@ const ProjectOverviewPage: React.FC = () => {
                                         <Tag color="gold" style={{ marginInlineEnd: 0 }}>骨架有更新</Tag>
                                     )}
                                     <div className="ov-skel-actions ml-auto">
-                                        {skelLocked && (
-                                            <span className="shrink-0 text-[11.5px] text-[#A3ADC2]">
-                                                构建进行中，结束后可更换骨架
-                                            </span>
-                                        )}
-                                        {summary.skeleton.stale && (
+                                        {summary.skeleton.stale && lockTip(
                                             <Button type="link" size="small" loading={skelBusy}
                                                     disabled={skelLocked}
                                                     onClick={() => void reapplyCurrentSkeleton()}>
                                                 重新应用
-                                            </Button>
+                                            </Button>,
+                                            '构建进行中，结束后可重新应用',
                                         )}
                                         {summary.skeleton.exists && (
                                             <Button type="link" size="small"
@@ -661,65 +671,76 @@ const ProjectOverviewPage: React.FC = () => {
                                                 编辑骨架
                                             </Button>
                                         )}
-                                        <Button type="link" size="small" disabled={skelLocked}
-                                                onClick={() => void openSkeletonPicker()}>
-                                            重新选择骨架
-                                        </Button>
-                                        <Button type="link" size="small" className="ov-skel-danger"
-                                                disabled={skelLocked} onClick={clearSkeleton}>
-                                            改用 AI 抽取
-                                        </Button>
+                                        {lockTip(
+                                            <Button type="link" size="small" disabled={skelLocked}
+                                                    onClick={() => void openSkeletonPicker()}>
+                                                重新选择骨架
+                                            </Button>,
+                                            '构建进行中，结束后可更换骨架',
+                                        )}
+                                        {lockTip(
+                                            <Button type="link" size="small" className="ov-skel-danger"
+                                                    disabled={skelLocked} onClick={clearSkeleton}>
+                                                改用 AI 抽取
+                                            </Button>,
+                                            '构建进行中，结束后可改回 AI 抽取',
+                                        )}
                                     </div>
                                 </>
                             ) : summary.schema_locked ? (
                                 <>
                                     <span className="text-[#66738F]">已锁定骨架（自定义/导入，未登记为资产）</span>
                                     <div className="ov-skel-actions ml-auto">
-                                        {skelLocked && (
-                                            <span className="shrink-0 text-[11.5px] text-[#A3ADC2]">
-                                                构建进行中，结束后可更换骨架
-                                            </span>
+                                        {lockTip(
+                                            <Button type="link" size="small"
+                                                    disabled={skelLocked || (summary?.schema.classes_total ?? 0) === 0}
+                                                    onClick={() => {
+                                                        setSaveSkelName(`${projectName || '项目'}骨架`);
+                                                        setSaveSkelOpen(true);
+                                                    }}>
+                                                存为骨架资产
+                                            </Button>,
+                                            '构建进行中，结束后可存为骨架资产',
                                         )}
-                                        <Button type="link" size="small"
-                                                disabled={skelLocked || (summary?.schema.classes_total ?? 0) === 0}
-                                                onClick={() => {
-                                                    setSaveSkelName(`${projectName || '项目'}骨架`);
-                                                    setSaveSkelOpen(true);
-                                                }}>
-                                            存为骨架资产
-                                        </Button>
-                                        <Button type="link" size="small" disabled={skelLocked}
-                                                onClick={() => void openSkeletonPicker()}>
-                                            重新选择骨架
-                                        </Button>
-                                        <Button type="link" size="small" className="ov-skel-danger"
-                                                disabled={skelLocked} onClick={clearSkeleton}>
-                                            改用 AI 抽取
-                                        </Button>
+                                        {lockTip(
+                                            <Button type="link" size="small" disabled={skelLocked}
+                                                    onClick={() => void openSkeletonPicker()}>
+                                                重新选择骨架
+                                            </Button>,
+                                            '构建进行中，结束后可更换骨架',
+                                        )}
+                                        {lockTip(
+                                            <Button type="link" size="small" className="ov-skel-danger"
+                                                    disabled={skelLocked} onClick={clearSkeleton}>
+                                                改用 AI 抽取
+                                            </Button>,
+                                            '构建进行中，结束后可改回 AI 抽取',
+                                        )}
                                     </div>
                                 </>
                             ) : (
                                 <>
                                     <span className="text-[#66738F]">AI 自动抽取（从文档提炼）</span>
                                     <div className="ov-skel-actions ml-auto">
-                                        {skelLocked && (
-                                            <span className="shrink-0 text-[11.5px] text-[#A3ADC2]">
-                                                构建进行中，结束后可更换骨架
-                                            </span>
+                                        {lockTip(
+                                            <Button type="link" size="small"
+                                                    disabled={skelLocked || (summary?.schema.classes_total ?? 0) === 0}
+                                                    onClick={() => {
+                                                        setSaveSkelName(`${projectName || '项目'}骨架`);
+                                                        setSaveSkelOpen(true);
+                                                    }}>
+                                                存为骨架资产
+                                            </Button>,
+                                            '构建进行中，结束后可存为骨架资产',
                                         )}
-                                        <Button type="link" size="small"
-                                                disabled={skelLocked || (summary?.schema.classes_total ?? 0) === 0}
-                                                onClick={() => {
-                                                    setSaveSkelName(`${projectName || '项目'}骨架`);
-                                                    setSaveSkelOpen(true);
-                                                }}>
-                                            存为骨架资产
-                                        </Button>
-                                        <Button type="link" size="small"
-                                                disabled={skelLocked}
-                                                onClick={() => void openSkeletonPicker()}>
-                                            选择骨架
-                                        </Button>
+                                        {lockTip(
+                                            <Button type="link" size="small"
+                                                    disabled={skelLocked}
+                                                    onClick={() => void openSkeletonPicker()}>
+                                                选择骨架
+                                            </Button>,
+                                            '构建进行中，结束后可选择骨架',
+                                        )}
                                         <Button type="link" size="small" onClick={() => navigate('/skeletons')}>
                                             骨架管理
                                         </Button>

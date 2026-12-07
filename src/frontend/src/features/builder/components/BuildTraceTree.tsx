@@ -31,6 +31,11 @@ const ACTION_STEP_FALLBACK: Record<string, string> = {
     conflict: 'materialize',
 };
 
+// 步骤行尾的小链接按钮（详情 / 查看 N 条）：整行不再是按钮，只有它本身可点
+const LINK_CLS = 'inline-flex items-center rounded-[4px] px-1 text-[11px] text-[#2A57C6] '
+    + 'hover:bg-[rgba(91,141,239,0.10)] hover:text-[#1F4FB8] '
+    + 'focus-visible:outline focus-visible:outline-1 focus-visible:outline-[#5B8DEF]';
+
 const BADGE_STYLE: Record<string, string> = {
     新增: 'bg-[rgba(27,135,173,0.10)] text-[#1B87AD]',
     调整: 'bg-[rgba(184,121,15,0.10)] text-[#B8790F]',
@@ -162,6 +167,8 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     // 一块 13×13 冷白遮罩，遮罩压在浅蓝渐变底上会露出一枚「灰白方块」。
                     // 现在线只画在「本行图标下方 → 下一行图标上方」，图标本身不再需要底色
                     const hasTail = i < steps.length - 1 || (!running && unmatchedActions.length > 0);
+                    // 整行不再是按钮（2026-12-07 用户反馈）：扫页面时容易误触、弹出浮窗挡住
+                    // 进度，文字也选不中；行文本保持静态，只有「详情 / 查看 N 条」本身可点
                     const row = (
                         <>
                             <span className={sp.state === 'running' ? 'font-medium text-[#2A57C6]' : 'text-[#52607A]'}>
@@ -171,32 +178,6 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                 <span className="text-[#8A94AB]">· {stepResult}</span>
                             )}
                             {hasDetail && (
-                                <span className="text-[11px] text-[#2A57C6]">详情</span>
-                            )}
-                            {!hasDetail && showActions && (
-                                <span className="text-[11px] text-[#2A57C6]">
-                                    查看 {stepActions.length} 条
-                                </span>
-                            )}
-                            {/* 百分比只在真的有进展时展示（2026-12-07）：读资料/保存结果这类
-                                原子步骤没有中间量，后端只能给出 0%，长时间挂着「0%」像是卡死；
-                                0% 不显示，转圈本身已经表示在跑 */}
-                            {sp.state === 'running' && typeof sp.percent === 'number'
-                                && Math.round(sp.percent) > 0 && (
-                                <span className="tk-mono text-[10px] text-[#8A94AB]">{Math.round(sp.percent)}%</span>
-                            )}
-                        </>
-                    );
-                    return (
-                        <div key={`${sp.key}-${i}`} className="relative">
-                            {hasTail && (
-                                <span aria-hidden
-                                      className={`absolute -left-[12px] top-[17px] w-px bg-[rgba(91,141,239,0.18)] ${i === steps.length - 1 ? 'bottom-[-2px]' : 'bottom-[-4px]'}`} />
-                            )}
-                            <span className="absolute -left-[18px] top-[4px] flex h-[13px] w-[13px] items-center justify-center">
-                                <StepDot status={sp.state} />
-                            </span>
-                            {hasDetail ? (
                                 <Popover
                                     trigger="click"
                                     placement="bottomLeft"
@@ -246,12 +227,12 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                         );
                                     })()}
                                 >
-                                    <button type="button"
-                                            className="flex w-full items-center gap-1.5 rounded-[6px] py-[2px] text-left text-[11.5px] hover:bg-[rgba(91,141,239,0.08)]">
-                                        {row}
+                                    <button type="button" className={LINK_CLS}>
+                                        详情
                                     </button>
                                 </Popover>
-                            ) : showActions ? (
+                            )}
+                            {!hasDetail && showActions && (
                                 <Popover
                                     trigger="click"
                                     placement="bottomLeft"
@@ -276,14 +257,30 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                         </div>
                                     )}
                                 >
-                                    <button type="button"
-                                            className="flex w-full items-center gap-1.5 rounded-[6px] py-[2px] text-left text-[11.5px] hover:bg-[rgba(91,141,239,0.08)]">
-                                        {row}
-                                </button>
-                            </Popover>
-                            ) : (
-                                <div className="flex items-center gap-1.5 py-[2px] text-[11.5px]">{row}</div>
+                                    <button type="button" className={LINK_CLS}>
+                                        查看 {stepActions.length} 条
+                                    </button>
+                                </Popover>
                             )}
+                            {/* 百分比只在真的有进展时展示（2026-12-07）：读资料/保存结果这类
+                                原子步骤没有中间量，后端只能给出 0%，长时间挂着「0%」像是卡死；
+                                0% 不显示，转圈本身已经表示在跑 */}
+                            {sp.state === 'running' && typeof sp.percent === 'number'
+                                && Math.round(sp.percent) > 0 && (
+                                <span className="tk-mono text-[10px] text-[#8A94AB]">{Math.round(sp.percent)}%</span>
+                            )}
+                        </>
+                    );
+                    return (
+                        <div key={`${sp.key}-${i}`} className="relative">
+                            {hasTail && (
+                                <span aria-hidden
+                                      className={`absolute -left-[12px] top-[17px] w-px bg-[rgba(91,141,239,0.18)] ${i === steps.length - 1 ? 'bottom-[-2px]' : 'bottom-[-4px]'}`} />
+                            )}
+                            <span className="absolute -left-[18px] top-[4px] flex h-[13px] w-[13px] items-center justify-center">
+                                <StepDot status={sp.state} />
+                            </span>
+                            <div className="flex items-center gap-1.5 py-[2px] text-[11.5px]">{row}</div>
                         </div>
                     );
                 })}
