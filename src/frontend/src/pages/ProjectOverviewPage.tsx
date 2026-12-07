@@ -149,6 +149,10 @@ const ProjectOverviewPage: React.FC = () => {
     // R30：停止中允许继续上传新文档（后端已放行）；删除仍按 docsLocked 置灰
     const pipelineStopping = pipeStatus === 'cancelling'
         || (!pipeStatus && summary?.pipeline?.status === 'cancelling');
+    // 骨架操作和文档集合同一把锁（2026-12-07）：构建中换骨架，后端会 409；
+    // 即便放过去，正在跑的 TBox/实例阶段也会把刚应用的骨架写回覆盖，
+    // 而且「按新骨架重新抽取」不会真的排上队——统一置灰，结束后再操作
+    const skelLocked = docsLocked;
 
     // 管线状态跃迁自动刷新（2026-11-07 SSE 版）：PipelinePanel 订阅后端事件流
     // （运行锁为事实源），状态经 onPipeStatus 上抛——页面不再自建 5s 轮询
@@ -400,8 +404,8 @@ const ProjectOverviewPage: React.FC = () => {
                     font-size: 12px;
                     line-height: 16px;
                 }
-                .ov-skel-actions .ant-btn-link:first-child { padding-left: 0; }
-                .ov-skel-actions .ant-btn-link:last-child { padding-right: 0; }
+                .ov-skel-actions .ant-btn-link:first-of-type { padding-left: 0; }
+                .ov-skel-actions .ant-btn-link:last-of-type { padding-right: 0; }
                 .ov-skel-actions .ant-btn-link + .ant-btn-link { position: relative; }
                 .ov-skel-actions .ant-btn-link + .ant-btn-link::before {
                     content: '';
@@ -639,8 +643,14 @@ const ProjectOverviewPage: React.FC = () => {
                                         <Tag color="gold" style={{ marginInlineEnd: 0 }}>骨架有更新</Tag>
                                     )}
                                     <div className="ov-skel-actions ml-auto">
+                                        {skelLocked && (
+                                            <span className="shrink-0 text-[11.5px] text-[#A3ADC2]">
+                                                构建进行中，结束后可更换骨架
+                                            </span>
+                                        )}
                                         {summary.skeleton.stale && (
                                             <Button type="link" size="small" loading={skelBusy}
+                                                    disabled={skelLocked}
                                                     onClick={() => void reapplyCurrentSkeleton()}>
                                                 重新应用
                                             </Button>
@@ -651,10 +661,12 @@ const ProjectOverviewPage: React.FC = () => {
                                                 编辑骨架
                                             </Button>
                                         )}
-                                        <Button type="link" size="small" onClick={() => void openSkeletonPicker()}>
+                                        <Button type="link" size="small" disabled={skelLocked}
+                                                onClick={() => void openSkeletonPicker()}>
                                             重新选择骨架
                                         </Button>
-                                        <Button type="link" size="small" className="ov-skel-danger" onClick={clearSkeleton}>
+                                        <Button type="link" size="small" className="ov-skel-danger"
+                                                disabled={skelLocked} onClick={clearSkeleton}>
                                             改用 AI 抽取
                                         </Button>
                                     </div>
@@ -663,18 +675,25 @@ const ProjectOverviewPage: React.FC = () => {
                                 <>
                                     <span className="text-[#66738F]">已锁定骨架（自定义/导入，未登记为资产）</span>
                                     <div className="ov-skel-actions ml-auto">
+                                        {skelLocked && (
+                                            <span className="shrink-0 text-[11.5px] text-[#A3ADC2]">
+                                                构建进行中，结束后可更换骨架
+                                            </span>
+                                        )}
                                         <Button type="link" size="small"
-                                                disabled={(summary?.schema.classes_total ?? 0) === 0}
+                                                disabled={skelLocked || (summary?.schema.classes_total ?? 0) === 0}
                                                 onClick={() => {
                                                     setSaveSkelName(`${projectName || '项目'}骨架`);
                                                     setSaveSkelOpen(true);
                                                 }}>
                                             存为骨架资产
                                         </Button>
-                                        <Button type="link" size="small" onClick={() => void openSkeletonPicker()}>
+                                        <Button type="link" size="small" disabled={skelLocked}
+                                                onClick={() => void openSkeletonPicker()}>
                                             重新选择骨架
                                         </Button>
-                                        <Button type="link" size="small" className="ov-skel-danger" onClick={clearSkeleton}>
+                                        <Button type="link" size="small" className="ov-skel-danger"
+                                                disabled={skelLocked} onClick={clearSkeleton}>
                                             改用 AI 抽取
                                         </Button>
                                     </div>
@@ -683,8 +702,13 @@ const ProjectOverviewPage: React.FC = () => {
                                 <>
                                     <span className="text-[#66738F]">AI 自动抽取（从文档提炼）</span>
                                     <div className="ov-skel-actions ml-auto">
+                                        {skelLocked && (
+                                            <span className="shrink-0 text-[11.5px] text-[#A3ADC2]">
+                                                构建进行中，结束后可更换骨架
+                                            </span>
+                                        )}
                                         <Button type="link" size="small"
-                                                disabled={(summary?.schema.classes_total ?? 0) === 0}
+                                                disabled={skelLocked || (summary?.schema.classes_total ?? 0) === 0}
                                                 onClick={() => {
                                                     setSaveSkelName(`${projectName || '项目'}骨架`);
                                                     setSaveSkelOpen(true);
@@ -692,6 +716,7 @@ const ProjectOverviewPage: React.FC = () => {
                                             存为骨架资产
                                         </Button>
                                         <Button type="link" size="small"
+                                                disabled={skelLocked}
                                                 onClick={() => void openSkeletonPicker()}>
                                             选择骨架
                                         </Button>
