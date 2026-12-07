@@ -215,11 +215,15 @@ def _project_for_edit(project_id: int, user: User, db: Session) -> Project:
     if proj is None:
         raise HTTPException(status_code=404, detail="项目不存在")
     require_project_role(project_id, "editor", user, db)
-    # 构建中不允许改骨架（会与正在跑的 TBox/实例阶段打架）
+    # 构建中不允许改骨架（会与正在跑的 TBox/实例阶段打架）。
+    # 2026-12-07 修正：原来写的是 `project_id in pipeline_active_project_ids()`，
+    # 而该函数返回 (running_ids, scheduled_ids) 两个集合的元组，成员判断永远为假，
+    # 这道锁实际上从未生效——构建中换骨架会被静默应用、随后被正在跑的构建覆盖。
+    # 改用与文档接口同一个单项目判定（锁 + 进度新鲜度，停止中仍视为构建中）。
     try:
-        from app.tasks.pipeline_tasks import pipeline_active_project_ids
+        from app.tasks.pipeline_tasks import pipeline_build_active
 
-        if project_id in pipeline_active_project_ids():
+        if pipeline_build_active(project_id):
             raise HTTPException(status_code=409,
                                 detail="项目正在构建，请等待完成后再调整骨架")
     except HTTPException:
