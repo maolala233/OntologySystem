@@ -768,7 +768,11 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                 // 乐观置为运行中（2026-11-19）：让 SSE 立刻订上，省掉一次 status 往返；
                 // 阶段与进度由首帧（stats.stages）和后续帧补齐，不需要先问一次 REST
                 setStatus((prev) => (prev
-                    ? { ...prev, status: 'running', task_id: r.task_id }
+                    // 换了新一轮构建：上一轮的阶段回放/子帧必须一起清掉（2026-12-07）——
+                    // 否则换任务那一刻的任务切换逻辑会把这些旧数据当成新任务的回放
+                    // 补进构建过程缓存，出现上一轮的小步结果/详情入口
+                    ? { ...prev, status: 'running', task_id: r.task_id,
+                        stage_subs: undefined, sub: undefined }
                     : {
                         status: 'running', task_id: r.task_id, stages: [],
                         reviews: {
@@ -1138,10 +1142,11 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                         return (
                             <button type="button" key={st.key}
                                     style={{ '--pl-line': line } as React.CSSProperties}
-                                    /* 还没走到的阶段一律不可点（2026-12-07 用户反馈）：右侧阶段
-                                       尚未进入流程，点开只会看到一个空的「等待前置阶段完成」。
-                                       空窗期临时查看别的阶段后，用头部的「回到实时进度」回实时 */
-                                    disabled={st.status === 'pending'}
+                                    /* 还没走到的阶段不可点（2026-12-07 用户反馈）：右侧阶段尚未
+                                       进入流程，点开只会看到一个空的等待页。但「当前等待中的阶段」
+                                       （fallbackKey 指向它，空窗期就是下一阶段）必须可点：查看了
+                                       之前的阶段后，点它回到实时等待态（2026-12-07 追加反馈） */
+                                    disabled={st.status === 'pending' && st.key !== fallbackKey}
                                     /* 点「当前阶段」＝回到跟随；点别的已完成阶段＝临时查看，
                                        再点一次也收回 */
                                     onClick={() => {
@@ -1206,13 +1211,19 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                                     {stages.map((st) => {
                                         const tone = STAGE_TONE[st.status] || STAGE_TONE.pending;
                                         // 未开始的阶段不可点（2026-12-07）：与上方时间线同一口径，
-                                        // 右侧还没进入流程的阶段不给查看
-                                        const peekable = st.status !== 'pending';
+                                        // 右侧还没进入流程的阶段不给查看；当前等待中的阶段除外
+                                        const peekable = st.status !== 'pending' || st.key === fallbackKey;
                                         return (
                                             <button type="button" key={st.key}
                                                     disabled={!peekable}
                                                     onClick={() => {
-                                                        setPeekKey((prev) => (prev === st.key ? null : st.key));
+                                                        // 与时间线同口径：点当前阶段＝回到实时
+                                                        if (st.key === fallbackKey || peekKey === st.key) {
+                                                            setPeekKey(null);
+                                                            peekLiveKeyRef.current = null;
+                                                            return;
+                                                        }
+                                                        setPeekKey(st.key);
                                                         peekLiveKeyRef.current = status?.stage || null;
                                                     }}
                                                     className={`flex items-center gap-2 bg-[rgba(255,255,255,0.55)] px-3 py-[9px] text-left transition-colors ${

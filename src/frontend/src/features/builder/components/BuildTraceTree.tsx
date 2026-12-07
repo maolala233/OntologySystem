@@ -144,12 +144,19 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                         : sp.result;
                     // 旧构建里这几类步骤的详情入口被统计阈值挡掉，但明细接口其实有内容
                     // （复核通过 / 复核结果 / 跨段落关系），这里补回入口。
-                    const hasDetail = !!sp.detail_available
-                        || (sp.state === 'done' && ['stitch', 'verify'].includes(sp.key));
+                    // 只有已完成的小步才挂入口（2026-12-07 用户反馈）：未开始的小步
+                    // 如果沿用旧帧/缓存里的 detail_available，会出现灰点还能点开、
+                    // 甚至看到上一轮构建留下的明细
+                    const isDone = sp.state === 'done';
+                    const hasDetail = isDone
+                        && (!!sp.detail_available || ['stitch', 'verify'].includes(sp.key));
+                    // AI 处理记录是按项目拉的、构建结束后才刷新；构建进行中拿到的都是
+                    // 上一轮的记录，挂到本轮小步上会串数据，运行期间一律不挂
+                    const showActions = isDone && !running && stepActions.length > 0;
                     // 行间连接线逐行画（2026-12-07）：原来是一条贯穿整个列表的线 + 每枚图标
                     // 一块 13×13 冷白遮罩，遮罩压在浅蓝渐变底上会露出一枚「灰白方块」。
                     // 现在线只画在「本行图标下方 → 下一行图标上方」，图标本身不再需要底色
-                    const hasTail = i < steps.length - 1 || unmatchedActions.length > 0;
+                    const hasTail = i < steps.length - 1 || (!running && unmatchedActions.length > 0);
                     const row = (
                         <>
                             <span className={sp.state === 'running' ? 'font-medium text-[#2A57C6]' : 'text-[#52607A]'}>
@@ -161,7 +168,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                             {hasDetail && (
                                 <span className="text-[11px] text-[#2A57C6]">详情</span>
                             )}
-                            {!hasDetail && stepActions.length > 0 && (
+                            {!hasDetail && showActions && (
                                 <span className="text-[11px] text-[#2A57C6]">
                                     查看 {stepActions.length} 条
                                 </span>
@@ -239,7 +246,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                         {row}
                                     </button>
                                 </Popover>
-                            ) : stepActions.length > 0 ? (
+                            ) : showActions ? (
                                 <Popover
                                     trigger="click"
                                     placement="bottomLeft"
@@ -275,7 +282,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                         </div>
                     );
                 })}
-                {unmatchedActions.map((a: AiActionItem, j) => (
+                {!running && unmatchedActions.map((a: AiActionItem, j) => (
                     <Popover key={`${a.kind}-${a.id}`} trigger="click" placement="bottomLeft"
                              getPopupContainer={() => document.body}
                              styles={{ body: { padding: 0 } }}
