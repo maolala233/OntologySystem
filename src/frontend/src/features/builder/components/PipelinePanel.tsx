@@ -1138,10 +1138,10 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                         return (
                             <button type="button" key={st.key}
                                     style={{ '--pl-line': line } as React.CSSProperties}
-                                    /* 未走到的阶段默认不可点（2026-11-16）；构建进行中要能点
-                                       （2026-12-07 反馈）：空窗期默认停在「等待中的阶段」，临时查看
-                                       别的阶段后，只有点得回来才回得到实时，否则会卡在别的阶段 */
-                                    disabled={st.status === 'pending' && !runningNow}
+                                    /* 还没走到的阶段一律不可点（2026-12-07 用户反馈）：右侧阶段
+                                       尚未进入流程，点开只会看到一个空的「等待前置阶段完成」。
+                                       空窗期临时查看别的阶段后，用头部的「回到实时进度」回实时 */
+                                    disabled={st.status === 'pending'}
                                     /* 点「当前阶段」＝回到跟随；点别的已完成阶段＝临时查看，
                                        再点一次也收回 */
                                     onClick={() => {
@@ -1205,9 +1205,9 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                                 <div className="grid grid-cols-2 gap-px md:grid-cols-4">
                                     {stages.map((st) => {
                                         const tone = STAGE_TONE[st.status] || STAGE_TONE.pending;
-                                        // 未开始的阶段默认不可点（2026-11-17）；构建进行中放行（2026-12-07），
-                                        // 与上方时间线同一口径：等待中的阶段要能点回来
-                                        const peekable = st.status !== 'pending' || runningNow;
+                                        // 未开始的阶段不可点（2026-12-07）：与上方时间线同一口径，
+                                        // 右侧还没进入流程的阶段不给查看
+                                        const peekable = st.status !== 'pending';
                                         return (
                                             <button type="button" key={st.key}
                                                     disabled={!peekable}
@@ -1383,7 +1383,16 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                                                                     : shown === 'cancelled' ? '已中止'
                                                                         // stopping 之前落到了 else，误显示成「等待前置阶段完成」
                                                                         : shown === 'stopping' ? '正在停止构建'
-                                                                            : '等待前置阶段完成'}
+                                                                            // 等待中的阶段给一点预期（2026-12-07）：后端「准备中…」的消息
+                                                                            // 优先，其次说清楚在等哪个阶段，最后才是泛泛的等待文案
+                                                                            : (() => {
+                                                                                const prep = s?.sub && s.sub.stage === activeStage.key
+                                                                                    ? (s.sub.message || '') : '';
+                                                                                if (prep) return prep;
+                                                                                return runningStage
+                                                                                    ? `等待「${stageLabel(runningStage)}」完成…`
+                                                                                    : '等待前置阶段完成';
+                                                                            })()}
                                                     </span>
                                                 )}
                                             </div>
@@ -1417,8 +1426,10 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                             );
                         })()
                     )}
-                    {/* R30：只展示当前阶段的构建过程（随横向进度条切换） */}
-                    {activeStage && (
+                    {/* R30：只展示当前阶段的构建过程（随横向进度条切换）。
+                        还没开始（pending）的阶段不渲染：头部那句「等待…」已经说明状态，
+                        再挂一个空的构建过程只会重复一遍（2026-12-07 沟通确认） */}
+                    {activeStage && activeStage.status !== 'pending' && (
                         <BuildTraceTree
                             projectId={projectId}
                             stages={stages}

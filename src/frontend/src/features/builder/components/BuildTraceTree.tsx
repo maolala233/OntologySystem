@@ -166,7 +166,11 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                     查看 {stepActions.length} 条
                                 </span>
                             )}
-                            {sp.state === 'running' && typeof sp.percent === 'number' && (
+                            {/* 百分比只在真的有进展时展示（2026-12-07）：读资料/保存结果这类
+                                原子步骤没有中间量，后端只能给出 0%，长时间挂着「0%」像是卡死；
+                                0% 不显示，转圈本身已经表示在跑 */}
+                            {sp.state === 'running' && typeof sp.percent === 'number'
+                                && Math.round(sp.percent) > 0 && (
                                 <span className="tk-mono text-[10px] text-[#8A94AB]">{Math.round(sp.percent)}%</span>
                             )}
                         </>
