@@ -708,13 +708,17 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         || s.status === 'cancelling'
         || (!!stages.length && s.stages.some((x) => x.status === 'running')
             && s.status !== 'completed' && s.status !== 'failed' && s.status !== 'cancelled'));
-    // 断流兜底：SSE 未接通时运行中每 3s 轮询；SSE 在线则全程零轮询
+    // 断流兜底：SSE 未接通时运行中每 3s 轮询；SSE 在线则全程零轮询。
+    // 例外：停止中 worker 被 SIGTERM 杀死后不会再发 SSE 帧，必须主动 2s 轮询，
+    // 否则「停止中」要等到 30s 半开兜底或用户刷新才变成「已中止」。
+    const stoppingNow = s?.status === 'cancelling';
     useEffect(() => {
         // 隐藏的标签页也不轮询（2026-11-19）：切回前台时会先补一次 REST
-        if (!runningNow || sseUp || !visible) return;
-        const t = setInterval(refresh, 3000);
+        if (!runningNow || !visible) return;
+        if (!stoppingNow && sseUp) return;
+        const t = setInterval(refresh, stoppingNow ? 2000 : 3000);
         return () => clearInterval(t);
-    }, [refresh, runningNow, sseUp, s?.task_id, visible]);
+    }, [refresh, runningNow, sseUp, stoppingNow, s?.task_id, visible]);
 
     // SSE 半开兜底（2026-11-16 反馈）：连接看起来在线、却超过 30s 没收到任何数据帧
     // （后端每秒读一次进度、15s 一条心跳注释，正常不会这么久），主动 REST 复核一次，

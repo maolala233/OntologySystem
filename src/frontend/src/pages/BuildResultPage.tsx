@@ -294,8 +294,9 @@ const BuildResultPage: React.FC = () => {
                 return summary.relation_stats?.relation_types
                     ?? summary.schema?.object_properties_total ?? 0;
             case 'properties':
-                return (summary.schema?.object_properties_total ?? 0)
-                    + (summary.schema?.datatype_properties_total ?? 0);
+                // 只数数据属性（与骨架管理/项目列表同口径）：对象属性已单独显示为
+                // 「关系类型」，相加会重复计入（66 属性显示成 88，2026-12-09 反馈）
+                return summary.schema?.datatype_properties_total ?? 0;
             default: return 0;
         }
     };

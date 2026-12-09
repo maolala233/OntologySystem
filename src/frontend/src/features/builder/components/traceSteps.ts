@@ -193,6 +193,12 @@ export function resolveStageSteps({
         //（第一步 done、后两步还是 pending）；以前只把 running 提升为 done，
         // pending 就留在「未开始」的灰点上，看起来像这一步没跑完。
         steps = steps.map((sp) => ({ ...sp, state: 'done' as const, percent: 100 }));
+    } else if (status === 'cancelled') {
+        // 停止时 worker 被 SIGTERM 杀掉，不会再把 running 小步写成终态；
+        // 前端补一层归一，否则“识别具体数据”会一直转圈（2026-12-07 反馈）。
+        steps = steps.map((sp) => sp.state === 'running'
+            ? { ...sp, state: 'cancelled' as const }
+            : sp);
     }
     if (!steps.length) steps = fallbackDoneSteps(stageKey, status);
     // 「识别数据表」对业务用户只是中间产物，展示出来反而要解释“整理的是什么表、

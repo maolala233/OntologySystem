@@ -534,7 +534,8 @@ class QaHistory(Base):
     created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
 
 
-# 14 个功能模块种子（M1 R2 迁移同样写入，保持两处一致；README §4.1）
+# 功能模块种子（M1 的 14 个 + 后续增量；_ensure_modules 每次启动幂等补种缺行，
+# 新增模块码不必再写 alembic 迁移）
 MODULE_SEEDS = [
     {"code": "dashboard",       "name": "工作台",          "description": "首页统计与快捷入口",     "is_default_on": True,  "sort_order": 1},
     {"code": "projects",        "name": "项目管理",        "description": "项目创建与列表",         "is_default_on": True,  "sort_order": 2},
@@ -553,6 +554,7 @@ MODULE_SEEDS = [
     {"code": "report",          "name": "报告生成",        "description": "基于本体的主题分析报告（Word/MD）", "is_default_on": False, "sort_order": 15},
     {"code": "ppt",             "name": "PPT生成",         "description": "基于本体的主题演示文稿（PPT）", "is_default_on": False, "sort_order": 16},
     {"code": "builder_pro",     "name": "专家构建工作台",   "description": "多 Tab 专家模式（文档/骨架/实例/时间轴/审核细粒度操作），未授权用户仅使用新版一键详情页", "is_default_on": False, "sort_order": 17},
+    {"code": "quality",         "name": "质量评估",         "description": "构建结果页的本体质量评估卡（综合评分/结构/目标/约束/覆盖率），默认关闭，需管理员在模块授权中开通", "is_default_on": False, "sort_order": 18},
 ]
 
 

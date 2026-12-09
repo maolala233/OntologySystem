@@ -279,9 +279,12 @@ const MyProjectsPage: React.FC = () => {
             }
             closeCreateModal();
 
-            // 带上创建接口的返回值（2026-11-19）：详情页首屏直接用它，省掉一次
-            // /projects/:id；附时间戳，详情页只在极短时间内采信，避免刷新重放旧快照
-            navigate(`/projects/${pid}`, { state: { project: newProject, at: Date.now() } });
+            // 新建时带了文档：直接落到「骨架编辑」，让用户看到解析/抽取出的类与属性；
+            // 创建后一律回项目总览：2026-12-09 起任何流程都不自动跳专家模式，
+            // 解析/构建进度在总览进度面板看；专家工作台只由有 builder_pro 权限的
+            // 用户手动点击「专家模式」进入。
+            navigate(`/projects/${pid}`,
+                { state: { project: newProject, at: Date.now() } });
         } catch (error: any) {
             const msg = error.response?.data?.error?.message || '创建失败，请稍后重试';
             message.error(msg);

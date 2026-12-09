@@ -43,11 +43,13 @@ interface Props {
     /** 上次构建正在停止（cancelling）：后端已放行"新增文档"，上传入口不禁用；
      *  删除仍按 locked 置灰（老任务可能还在读切片） */
     allowUploadWhileStopping?: boolean;
+    /** 上传并派发构建后回调（项目总览据此切到骨架编辑，避免用户再手动找入口） */
+    onUploaded?: () => void;
 }
 
 const ProjectDocsCard: React.FC<Props> = ({
     projectId, onChanged, pipelineStage, locked = false, hasSchema = false,
-    schemaLocked = false, allowUploadWhileStopping = false,
+    schemaLocked = false, allowUploadWhileStopping = false, onUploaded,
 }) => {
     const [docs, setDocs] = useState<DocumentRow[]>([]);
     const [loading, setLoading] = useState(true);
@@ -154,6 +156,9 @@ const ProjectDocsCard: React.FC<Props> = ({
                 .catch(() => message.success(`已上传 ${files.length} 个文档，解析中…`));
             await load();
             onChanged?.();
+            // 上传成功不自动跳转：2026-12-09 起任何流程都不自动跳专家模式，
+            // 解析/构建进度留在当前页看（onUploaded 仅在调用方明确需要时传入）
+            onUploaded?.();
         } catch (e: any) {
             notifyError(e, '上传失败，请稍后重试');
         } finally {

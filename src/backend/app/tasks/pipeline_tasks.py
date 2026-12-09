@@ -46,9 +46,11 @@ _LAST_TTL = 7 * 24 * 3600
 _SCHEDULE_KEY = "pipeline:schedule:{project_id}"   # 定时构建登记（未开跑）
 _SCHEDULE_TTL = 7 * 24 * 3600
 # 「停止中」：点停止后先保留运行锁，等 worker 退出；超时未退出则强制收尾。
+# 停止走 revoke(terminate=True) 直接 SIGTERM，worker 基本不会执行 finally 写终态；
+# 原先等 60s 才强制收尾，界面会一直停在「停止中」一分钟。10s 已足够覆盖信号传播。
 _CANCEL_KEY = "pipeline:cancelling:{task_id}"
 PIPELINE_CANCEL_TIMEOUT_SECONDS = int(
-    os.environ.get("PIPELINE_CANCEL_TIMEOUT_SECONDS", "60"))
+    os.environ.get("PIPELINE_CANCEL_TIMEOUT_SECONDS", "10"))
 # 进度多久没更新视为 worker 已死：心跳每 60s 刷新一次，留 2 次容错。
 # 旧值 900s 会让服务重启后的项目在列表里继续显示「构建中」最多 15 分钟。
 PIPELINE_STALE_SECONDS = int(os.environ.get("PIPELINE_STALE_SECONDS", "180"))
@@ -1672,6 +1674,35 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             has_schema = bool(schema.get("classes"))
 
             if locked:
+                _sk_meta = schema.get("skeleton") if isinstance(schema, dict) else {}
+                _sk_id = (_sk_meta or {}).get("id") if isinstance(_sk_meta, dict) else None
+                # 历史治理可能把锁定骨架的类归档/收敛（394：30 → 24）。重新构建时
+                # 以骨架资产为准恢复一次，避免用户还要手动「重新应用骨架」。
+                _drifted = bool(schema.get("archived_classes")
+                                or schema.get("collapsed_classes")
+                                or (isinstance(_sk_meta, dict) and _sk_meta.get("class_count")
+                                    and len(schema.get("classes") or [])
+                                    != int(_sk_meta.get("class_count"))))
+                if _sk_id and _drifted:
+                    from app.core.logging import logger as _heal_logger
+
+                    try:
+                        from app.infrastructure.database import SkeletonTemplate as _Skel
+                        from app.services.skeleton_service import apply_template_to_project as _apply_tpl
+
+                        _tpl = db.query(_Skel).filter(_Skel.id == int(_sk_id)).first()
+                        if _tpl is not None:
+                            _apply_tpl(db, proj, _tpl,
+                                       user_id=int(trigger_user_id or proj.owner_id or 0),
+                                       rebuild_instances=True, lock=True)
+                            db.expire_all()
+                            proj = db.query(Project).filter(Project.id == project_id).first()
+                            gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+                            schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+                            _heal_logger.info(f"[pipeline] 锁定骨架漂移已恢复 project={project_id} "
+                                              f"classes={len(schema.get('classes') or [])}")
+                    except Exception as _heal_err:  # noqa: BLE001
+                        _heal_logger.warning(f"[pipeline] 锁定骨架恢复失败 project={project_id}: {_heal_err}")
                 _sk_name = (schema.get("skeleton") or {}).get("name") if isinstance(schema, dict) else None
                 st["status"] = "skipped"
                 st["detail"] = (
@@ -1953,7 +1984,8 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                           rounds=profile["selfcheck_rounds"],
                                           model_config_id=model_config_id,
                                           progress_cb=_sc_prog,
-                                          cancel_fn=lambda: is_cancelled(task_id))
+                                          cancel_fn=lambda: is_cancelled(task_id),
+                                          apply_repairs=not locked)
                 summary["selfcheck"] = sc
                 st["status"] = "done"
                 _sc_n0 = len(sc.get("initial_errors") or [])
@@ -1961,6 +1993,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _sc_rem = int(sc.get("remaining") or 0)
                 if _sc_n0 == 0:
                     st["detail"] = "检查了框架结构，没有发现问题，无需修正"
+                elif locked:
+                    st["detail"] = (f"检查发现 {_sc_n0} 个结构问题；"
+                                    "骨架已锁定，未自动修改")
                 else:
                     st["detail"] = (f"检查发现 {_sc_n0} 个结构问题，AI 修正 {_sc_fixed} 处"
                                     + (f"，仍有 {_sc_rem} 处待人工确认" if _sc_rem else "，复核通过"))
@@ -2431,22 +2466,35 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             profile_stage_end("cq_coverage", status="done", detail="完成")
 
             # ── 过度抽取治理（CQ 评测之后：避免归档类影响覆盖，只收尾图谱）──
-            profile_stage_begin("schema_governance", "过度抽取治理", tracked=False)
+            # 锁定骨架（自定义/导入）不做归档/合并：用户要的就是这份骨架，
+            # 按“零实例/无引用”把类归档会让类数从 30 掉到 24（2026-12-07 394 反馈）。
+            _locked_now = False
             try:
-                from app.services.schema_governance import govern_schema
+                _p_row = db.query(Project).filter(Project.id == project_id).first()
+                _p_gd = _p_row.graph_data if _p_row is not None and isinstance(_p_row.graph_data, dict) else {}
+                _locked_now = bool(getattr(_p_row, "schema_locked", False)
+                                   or ((_p_gd.get("schema") or {}).get("locked")))
+            except Exception:  # noqa: BLE001
+                _locked_now = False
+            profile_stage_begin("schema_governance", "过度抽取治理", tracked=False)
+            if _locked_now:
+                summary["schema_governance"] = {"skipped": "骨架已锁定，保持原样"}
+            else:
+                try:
+                    from app.services.schema_governance import govern_schema
 
-                _sub_stage_progress(task_id, "adjudicate", 100,
-                                    "构建收尾：过度抽取治理中…",
-                                    steps=_final_steps)
-                _gov = govern_schema(project_id, db, apply=True)
-                summary["schema_governance"] = {
-                    k: _gov.get(k) for k in
-                    ("classes_before", "classes_after", "archived")}
-                db.expire_all()
-            except Exception as _gov_err:  # noqa: BLE001
-                from app.core.logging import logger as _logger
+                    _sub_stage_progress(task_id, "adjudicate", 100,
+                                        "构建收尾：过度抽取治理中…",
+                                        steps=_final_steps)
+                    _gov = govern_schema(project_id, db, apply=True)
+                    summary["schema_governance"] = {
+                        k: _gov.get(k) for k in
+                        ("classes_before", "classes_after", "archived")}
+                    db.expire_all()
+                except Exception as _gov_err:  # noqa: BLE001
+                    from app.core.logging import logger as _logger
 
-                _logger.warning(f"[pipeline] 过度抽取治理失败 project={project_id}: {_gov_err}")
+                    _logger.warning(f"[pipeline] 过度抽取治理失败 project={project_id}: {_gov_err}")
             profile_stage_end("schema_governance", status="done", detail="完成")
 
             # ── 建议级警告的 AI 清理（2026-12-05）：硬伤清零后，把孤岛类/单子类链/
@@ -2454,24 +2502,27 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             # 置信度；落地后复跑机检，新增硬伤则整轮回滚。结果写入 schema.warning_repairs
             # 供质量卡展示"高风险 AI 代处理"。
             profile_stage_begin("warning_repair", "建议项清理", tracked=False)
-            try:
-                from app.services.schema_warning_repair import run_warning_repair
+            if _locked_now:
+                summary["warning_repair"] = {"skipped": "骨架已锁定，保持原样"}
+            else:
+                try:
+                    from app.services.schema_warning_repair import run_warning_repair
 
-                _sub_stage_progress(task_id, "adjudicate", 100,
-                                    "构建收尾：AI 整理结构建议项…",
-                                    steps=_final_steps)
-                _wr = run_warning_repair(project_id, db,
-                                         model_config_id=model_config_id,
-                                         cancel_fn=lambda: is_cancelled(task_id))
-                summary["warning_repair"] = {
-                    k: _wr.get(k) for k in
-                    ("warnings", "applied", "high_risk", "kept", "rejected",
-                     "rolled_back", "skipped") if _wr.get(k) is not None}
-                db.expire_all()
-            except Exception as _wr_err:  # noqa: BLE001 —— 建议项清理失败不阻塞构建
-                from app.core.logging import logger as _logger
+                    _sub_stage_progress(task_id, "adjudicate", 100,
+                                        "构建收尾：AI 整理结构建议项…",
+                                        steps=_final_steps)
+                    _wr = run_warning_repair(project_id, db,
+                                             model_config_id=model_config_id,
+                                             cancel_fn=lambda: is_cancelled(task_id))
+                    summary["warning_repair"] = {
+                        k: _wr.get(k) for k in
+                        ("warnings", "applied", "high_risk", "kept", "rejected",
+                         "rolled_back", "skipped") if _wr.get(k) is not None}
+                    db.expire_all()
+                except Exception as _wr_err:  # noqa: BLE001 —— 建议项清理失败不阻塞构建
+                    from app.core.logging import logger as _logger
 
-                _logger.warning(f"[pipeline] 建议项清理失败 project={project_id}: {_wr_err}")
+                    _logger.warning(f"[pipeline] 建议项清理失败 project={project_id}: {_wr_err}")
             profile_stage_end("warning_repair", status="done", detail="完成")
 
             # 收尾再对账一次：治理/自检可能重写 graph_data，最后确认索引行和多类成员

@@ -284,10 +284,17 @@ def _enrich_docx_image_text(full_text_md: str, content: bytes) -> str:
     if not blobs:
         return full_text_md
     texts: list[str] = []
-    for b, t in zip(blobs, _ocr_images(blobs)):
-        if not t:
-            t = _vl_describe_image_blobs([b])
-        texts.append(t or "")
+    _vl_first = _image_vision_first()
+    if _vl_first:
+        # 所有图片 VL 优先：多模态能读架构图/流程图的箭头与分组；
+        # VL 失败/为空时回退 OCR，避免整张图丢失。
+        for b in blobs:
+            texts.append((_vl_describe_image_blobs([b]) or _ocr_image_bytes(b)) or "")
+    else:
+        for b, t in zip(blobs, _ocr_images(blobs)):
+            if not t:
+                t = _vl_describe_image_blobs([b])
+            texts.append(t or "")
     out = full_text_md
     idx = 0
 
@@ -638,6 +645,20 @@ def _extract_doc_text_ole(content: bytes) -> str:
     return "\n".join(out)
 
 
+def _vl_looks_like_refusal(text: str) -> bool:
+    """VL 拒答识别（统一口径见 services/vl_parser.looks_like_refusal）。
+
+    纯文本模型被配成 VL 时会回「我没有收到图片」；这类文本不是识图结果，
+    若当有效结果会让下游跳过 OCR 回退，等于用一句废话替换图中内容。
+    """
+    try:
+        from app.services.vl_parser import looks_like_refusal
+
+        return looks_like_refusal(text)
+    except Exception:  # noqa: BLE001 —— 判定失败按正常输出处理
+        return False
+
+
 def _vl_describe_image_blobs(blobs: list) -> str:
     """图片字节列表 → 视觉模型语义描述；未配置/失败返回空串（调用方回退 OCR）。"""
     import os
@@ -653,7 +674,13 @@ def _vl_describe_image_blobs(blobs: list) -> str:
             f.close()
             paths.append(f.name)
         try:
-            return describe_images(paths)
+            text = describe_images(paths)
+            if _vl_looks_like_refusal(text):
+                from app.core.logging import logger
+
+                logger.warning("[parsing] VL 返回拒答（未收到图片），按失败处理并回退 OCR")
+                return ""
+            return text
         finally:
             for pth in paths:
                 try:
@@ -665,6 +692,23 @@ def _vl_describe_image_blobs(blobs: list) -> str:
 
         logger.warning(f"[parsing] PPTX 图片 VL 描述失败（回退 OCR）: {e}")
         return ""
+
+
+def _image_vision_first() -> bool:
+    """图片识别模式（系统配置 → 环境配置 → 文档解析 开关）：True=VL 优先。"""
+    try:
+        from app.infrastructure.database import SessionLocal
+        from app.services.env_config_service import get_effective_raw
+
+        with SessionLocal() as db:
+            return bool(get_effective_raw(db).get("image_vision_first"))
+    except Exception:  # noqa: BLE001 —— DB 不可用时按 .env 默认
+        try:
+            from app.core.config import settings
+
+            return bool(getattr(settings, "IMAGE_VISION_FIRST", False))
+        except Exception:  # noqa: BLE001
+            return False
 
 
 def _ocr_images(blobs: list) -> list[str]:
@@ -736,6 +780,11 @@ def _parse_pptx(content: bytes, filename: str, backend: ParseBackend = ParseBack
     md_parts: list[str] = []
     ocr_pages = 0
     vl_used = False  # 至少一页的图片由视觉模型描述产出（决定 parse_backend 标注）
+    # 图片识别模式：显式 vl_model 或 AUTO + 「图片优先用 VL」开关 → 图片先给视觉模型
+    # （与 docx 同一开关口径；VL 失败/空/拒答再回退 OCR）
+    vl_first = backend == ParseBackend.VL_MODEL or (
+        backend == ParseBackend.AUTO and _image_vision_first()
+    )
     for i, slide in enumerate(prs.slides):
         texts: list[str] = []
         images: list[bytes] = []
@@ -751,7 +800,7 @@ def _parse_pptx(content: bytes, filename: str, backend: ParseBackend = ParseBack
         page_md = "\n".join(texts)
         vl_text = ""
         img_txts = []
-        if images and backend == ParseBackend.VL_MODEL:
+        if images and vl_first:
             vl_text = _vl_describe_image_blobs(images)
         if vl_text:
             img_txts.append(vl_text)
@@ -770,7 +819,7 @@ def _parse_pptx(content: bytes, filename: str, backend: ParseBackend = ParseBack
         if page_md:
             md_parts.append(f"[Page {i + 1}]:\n{page_md}")
     # parse_backend 反映实际生效路径：VL 描述走通=vl_model；其余（OCR/纯文本）=native
-    eff_backend = ParseBackend.VL_MODEL if (backend == ParseBackend.VL_MODEL and vl_used) else ParseBackend.NATIVE
+    eff_backend = ParseBackend.VL_MODEL if vl_used else ParseBackend.NATIVE
     doc = ParsedDocument(full_text_md="\n".join(md_parts),
                          pages=pages, backend=eff_backend)
     doc.ocr_page_count = ocr_pages

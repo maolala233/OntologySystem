@@ -43,13 +43,39 @@ def normalize_schema(raw: Any) -> dict:
 
 
 def schema_counts(schema: dict | None) -> tuple[int, int, int]:
-    """(类数, 关系数, 属性数)；属性数含类内属性与顶层数据类型属性。"""
+    """(类数, 关系数, 属性数)；属性按名称去重（同一属性挂多个类是正常建模）。
+
+    TTL 导入会把 datatype_properties 同时挂到所属类并保留顶层清单，
+    按条累加会翻倍（83 个属性显示成 207），这里只数唯一名称。
+    """
     schema = schema if isinstance(schema, dict) else {}
     classes = schema.get("classes") or []
     ops = schema.get("object_properties") or []
-    props = sum(len(c.get("properties") or []) for c in classes if isinstance(c, dict))
-    props += len(schema.get("datatype_properties") or [])
-    return len(classes), len(ops), props
+    names = {
+        str(p.get("name") or "").strip()
+        for c in classes if isinstance(c, dict)
+        for p in (c.get("properties") or []) if isinstance(p, dict)
+        if str(p.get("name") or "").strip()
+    }
+    for d in schema.get("datatype_properties") or []:
+        if isinstance(d, dict):
+            name = str(d.get("name") or "").strip()
+            if name:
+                names.add(name)
+    return len(classes), len(ops), len(names)
+
+
+def unique_template_name(db: Session, user_id: int, base: str) -> str:
+    """同一用户的骨架名去重：重名自动加（2）（3）…（新建/复制共用）。"""
+    base = (base or "骨架").strip()[:200]
+    name = base
+    n = 2
+    while (db.query(SkeletonTemplate.id)
+           .filter(SkeletonTemplate.owner_id == user_id,
+                   SkeletonTemplate.name == name).first() is not None):
+        name = f"{base}（{n}）"[:200]
+        n += 1
+    return name
 
 
 def owned_template(db: Session, template_id: int, user_id: int, *,
@@ -117,7 +143,10 @@ def create_template(db: Session, user_id: int, *, name: str, description: str = 
     c, r, p = schema_counts(schema)
     if c == 0:
         raise HTTPException(status_code=400, detail="骨架至少需要一个类")
-    tpl = SkeletonTemplate(owner_id=user_id, name=name[:200],
+    # 所有创建入口统一去重：同名自动加（2）（3），避免列表出现两条同名骨架。
+    # （之前只在文件导入里做，手动保存/新建仍会重名。）
+    name = unique_template_name(db, user_id, name)
+    tpl = SkeletonTemplate(owner_id=user_id, name=name,
                            description=(description or "")[:1000] or None,
                            schema=schema, class_count=c, relation_count=r,
                            property_count=p, source=source)
@@ -129,7 +158,7 @@ def create_template(db: Session, user_id: int, *, name: str, description: str = 
 
 def update_template(db: Session, template_id: int, user_id: int, *,
                     name: str | None = None, description: str | None = None,
-                    raw_schema: Any = None) -> dict:
+                    raw_schema: Any = None, source: str | None = None) -> dict:
     tpl = owned_template(db, template_id, user_id)
     if name is not None:
         name = name.strip()
@@ -140,6 +169,9 @@ def update_template(db: Session, template_id: int, user_id: int, *,
         tpl.name = name[:200]
     if description is not None:
         tpl.description = description[:1000] or None
+    if source:
+        # 编辑时用文件重新导入，来源标签跟着更新（TTL/OWL 导入 / JSON 导入…）
+        tpl.source = source[:32]
     if raw_schema is not None:
         schema = normalize_schema(raw_schema)
         c, r, p = schema_counts(schema)
@@ -179,7 +211,7 @@ def duplicate_template(db: Session, template_id: int, user_id: int, *,
     tpl = owned_template(db, template_id, user_id)
     new = SkeletonTemplate(
         owner_id=user_id,
-        name=(name or f"{tpl.name} 副本")[:200],
+        name=unique_template_name(db, user_id, name or f"{tpl.name} 副本"),
         description=tpl.description,
         schema=tpl.schema,
         class_count=tpl.class_count, relation_count=tpl.relation_count,

@@ -60,8 +60,19 @@ const SkeletonManagementPage: React.FC = () => {
     const [name, setName] = useState('');
     const [description, setDescription] = useState('');
     const [jsonText, setJsonText] = useState('');
+    const [importPreview, setImportPreview] = useState<{
+        class_count: number; relation_count: number; property_count: number;
+        source?: string;
+    } | null>(null);
     const [saving, setSaving] = useState(false);
     const [deleting, setDeleting] = useState<SkeletonTemplate | null>(null);
+
+    const switchTab = (k: 'table' | 'paste' | 'file') => {
+        // 切页签前先移走焦点：当前聚焦的按钮在即将隐藏的 tabpane 里时，
+        // antd 给 pane 加 aria-hidden 会触发浏览器可访问性告警。
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        setTab(k);
+    };
 
     // 骨架管理是「我的项目」的二级页面：面包屑与项目详情页保持一致（首页 / 我的项目 / 当前页）
     const breadcrumbs = [
@@ -99,6 +110,7 @@ const SkeletonManagementPage: React.FC = () => {
         setName('');
         setDescription('');
         setJsonText('');
+        setImportPreview(null);
         setTab('table');
         setDrawerOpen(true);
     };
@@ -111,6 +123,7 @@ const SkeletonManagementPage: React.FC = () => {
             setName(detail.name);
             setDescription(detail.description || '');
             setJsonText(JSON.stringify(detail.schema || {}, null, 2));
+            setImportPreview(null);
             setTab('table');
             setDrawerOpen(true);
         } catch (e: any) {
@@ -153,11 +166,19 @@ const SkeletonManagementPage: React.FC = () => {
         }
         setSaving(true);
         try {
+            // 来源跟着导入方式走：上传 TTL 就记 TTL/OWL 导入，不要在列表里显示成「在线编辑」
+            const source = importPreview?.source;
             if (editing) {
-                await skeletonsApi.update(editing.id, { name: finalName, description, schema });
+                await skeletonsApi.update(editing.id, {
+                    name: finalName, description, schema,
+                    ...(source ? { source } : {}),
+                });
                 message.success('骨架已更新；已应用该骨架的项目需「重新应用」才会生效');
             } else {
-                await skeletonsApi.create({ name: finalName, description, schema });
+                await skeletonsApi.create({
+                    name: finalName, description, schema,
+                    ...(source ? { source } : {}),
+                });
                 message.success('骨架已创建');
             }
             setDrawerOpen(false);
@@ -172,13 +193,28 @@ const SkeletonManagementPage: React.FC = () => {
     const uploadFile = async (file: File) => {
         setSaving(true);
         try {
-            const tpl = await skeletonsApi.importFile(file, {
+            // 只解析预览，不落库：编辑已有骨架时点「取消」必须保持旧版本，
+            // 只有点「保存」才真正新建/覆盖（2026-12-07 反馈）。
+            const preview = await skeletonsApi.importFile(file, {
                 name: name.trim() || undefined,
                 description: description || undefined,
+                dryRun: true,
             });
-            message.success(`骨架已导入：${tpl.class_count} 类 / ${tpl.relation_count} 关系`);
-            setDrawerOpen(false);
-            await load();
+            message.success(`文件已解析：${preview.class_count} 类 / ${preview.relation_count} 关系`
+                + '，已载入编辑器，点「保存」后生效');
+            setImportPreview({
+                class_count: preview.class_count,
+                relation_count: preview.relation_count,
+                property_count: preview.property_count ?? 0,
+                source: (preview as any).source,
+            });
+            // 保留当前编辑对象：编辑模式下保存=覆盖这份；新建模式保存=新建
+            setEditor(schemaToEditor(preview.schema || {}));
+            if (!name.trim()) {
+                setName(preview.suggested_name || editing?.name || '');
+            }
+            setJsonText(JSON.stringify(preview.schema || {}, null, 2));
+            void load();
         } catch (e: any) {
             notifyError(e, '导入失败');
         } finally {
@@ -241,10 +277,11 @@ const SkeletonManagementPage: React.FC = () => {
     };
 
     const handleSaveClick = () => {
-        if (tab === 'file') {
-            message.info('请在「上传文件」页签选择文件，或切回表格/JSON 后保存');
+        if (tab === 'file' && !importPreview) {
+            message.info('请先在「上传文件」页签选择文件');
             return;
         }
+        // 文件页签已有解析结果时，直接保存编辑器里的预览内容（新建/覆盖都在这一步生效）
         void save();
     };
 
@@ -507,7 +544,7 @@ const SkeletonManagementPage: React.FC = () => {
                         />
                         <Tabs
                             activeKey={tab}
-                            onChange={(k) => setTab(k as any)}
+                            onChange={(k) => switchTab(k as any)}
                             items={[
                                 {
                                     key: 'table',
@@ -528,7 +565,8 @@ const SkeletonManagementPage: React.FC = () => {
                                     children: (
                                         <div>
                                             <div className="mb-2 text-xs text-[#8A94AB]">
-                                                粘贴大模型生成的骨架 JSON（classes / object_properties / datatype_properties）。
+                                                粘贴大模型生成的骨架 JSON（classes / object_properties / datatype_properties）；
+                                                平台导出的 schema 包装也能直接识别。
                                             </div>
                                             <Input.TextArea rows={16} value={jsonText}
                                                             onChange={(e) => setJsonText(e.target.value)}
@@ -544,7 +582,7 @@ const SkeletonManagementPage: React.FC = () => {
                                         <div>
                                             <Note className="mb-2">
                                                 <div className="flex flex-wrap items-center gap-2">
-                                                    <span>支持 JSON（大模型契约）、Excel/CSV（元素类型 / 名称 / 父类 / 目标类 / 属性类型）、TTL/OWL。</span>
+                                                    <span>支持 JSON（classes 契约或平台导出的 schema 包装）、Excel/CSV、TTL/OWL；TTL 的 domain/range 用 URI、英文短名或中文类名都能识别。</span>
                                                     <Space size={6}>
                                                         <Button size="small" className="tk-soft-btn" onClick={() => void downloadJsonTemplate()}>
                                                             下载 JSON 模板
@@ -564,8 +602,24 @@ const SkeletonManagementPage: React.FC = () => {
                                                             fileList={[]}>
                                                 <p className="ant-upload-drag-icon"><CloudUploadOutlined /></p>
                                                 <p className="ant-upload-text">点击或拖入骨架文件</p>
-                                                <p className="ant-upload-hint">不超过 8MB；导入后可在列表中继续编辑</p>
+                                                <p className="ant-upload-hint">不超过 8MB；解析后先预览，点「保存」才生效</p>
                                             </Upload.Dragger>
+                                            {importPreview && (
+                                                <Note className="mt-3">
+                                                    <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+                                                        <span>
+                                                            已解析：<b>{importPreview.class_count}</b> 类 /
+                                                            {' '}<b>{importPreview.relation_count}</b> 关系 /
+                                                            {' '}<b>{importPreview.property_count}</b> 个属性。
+                                                            还没有写入，点底部「保存」才新建/覆盖。
+                                                        </span>
+                                                        <Button size="small" className="tk-soft-btn"
+                                                                onClick={() => switchTab('table')}>
+                                                            在编辑器中查看
+                                                        </Button>
+                                                    </div>
+                                                </Note>
+                                            )}
                                         </div>
                                     ),
                                 },

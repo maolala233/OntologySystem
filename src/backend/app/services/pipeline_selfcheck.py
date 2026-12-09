@@ -236,8 +236,12 @@ def _materialize_remaining_errors(db: Session, project_id: int,
 def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
                          rounds: int = 2, model_config_id: Optional[int] = None,
                          progress_cb: Optional[Callable[[str, float], None]] = None,
-                         cancel_fn: Optional[Callable[[], bool]] = None) -> dict:
-    """自检修复环主入口：机检 → LLM 最小修复 → 重跑，直至无问题或轮次耗尽。"""
+                         cancel_fn: Optional[Callable[[], bool]] = None,
+                         apply_repairs: bool = True) -> dict:
+    """自检修复环主入口：机检 → LLM 最小修复 → 重跑，直至无问题或轮次耗尽。
+
+    apply_repairs=False：只检查、不落地任何修改（锁定骨架用，保证类集合不变）。
+    """
     own = db is None
     if own:
         from app.infrastructure.database import SessionLocal
@@ -331,6 +335,17 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
         if not errors:
             return {"rounds": 0, "fixed": 0, "remaining": 0,
                     "initial_errors": [], "fixed_actions": []}
+        if not apply_repairs:
+            # 锁定骨架：只出检查结论，不执行 remove_class/merge_alias 等破坏性动作
+            _prog("检查完成（骨架已锁定，不自动修改）", 1.0, {
+                "selfcheck_initial": len(initial_errors),
+                "selfcheck_fixed": 0,
+                "selfcheck_remaining": len(initial_errors),
+            })
+            return {"rounds": 0, "fixed": 0, "remaining": len(initial_errors),
+                    "initial_errors": initial_errors[:50],
+                    "remaining_errors": initial_errors[:20],
+                    "fixed_actions": [], "skipped": "schema_locked"}
         llm = _build_llm(db, project_id, model_config_id)
 
         fixed_total = 0

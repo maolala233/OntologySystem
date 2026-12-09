@@ -9,9 +9,11 @@ import React, { useMemo, useState } from 'react';
 import { Button, Input, Modal, Popconfirm, Select, Switch, Table, Tabs, Tooltip } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 
-import { Note, TkTag } from '../../../shared/consoleUi';
+import { Note } from '../../../shared/consoleUi';
 
 export interface EditorProperty {
+    /** 表格行的稳定 key（不落库；避免用 index 当 rowKey 触发 antd 弃用告警） */
+    key?: number;
     name: string;
     data_type: string;
     enum_values?: string[];
@@ -69,6 +71,7 @@ export function schemaToEditor(schema: any): EditorSchema {
         definition: String(c.definition || ''),
         aliases: (c.aliases || []) as string[],
         properties: (c.properties || []).map((p: any) => ({
+            key: nextKey(),
             name: String(p.name || ''),
             data_type: String(p.data_type || 'string'),
             enum_values: (p.enum_values || []) as string[],
@@ -160,7 +163,7 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
     });
 
     const openProps = (row: EditorClass) => {
-        setPropsModal({ classKey: row.key, rows: row.properties.map((p) => ({ ...p })) });
+        setPropsModal({ classKey: row.key, rows: row.properties.map((p) => ({ ...p, key: p.key ?? nextKey() })) });
     };
     const saveProps = () => {
         if (!propsModal) return;
@@ -436,23 +439,14 @@ const SkeletonAssetEditor: React.FC<Props> = ({ value, onChange, readonly }) => 
                 </Note>
                 <div className="tk-controls">
                     <div className="surface-card tk-table !rounded-xl">
-                        <Table size="middle" rowKey={(_: any, i?: number) => String(i)} pagination={false}
+                        <Table size="middle" rowKey="key" pagination={false}
                                dataSource={propsModal?.rows || []} columns={propColumns as any} />
                     </div>
                     <Button className="tk-soft-btn tk-soft-btn-dashed mt-2" icon={<PlusOutlined />}
                             onClick={() => setPropsModal((m) => (m
-                                ? { ...m, rows: [...m.rows, { name: '', data_type: 'string' }] } : m))}>
+                                ? { ...m, rows: [...m.rows, { key: nextKey(), name: '', data_type: 'string' }] } : m))}>
                         添加属性
                     </Button>
-                    {propsModal && propsModal.rows.length > 0 && (
-                        <div className="mt-3 flex flex-wrap gap-1.5">
-                            {propsModal.rows.map((p, i) => (
-                                <TkTag key={`${p.name}-${i}`} tone={p.required ? 'brand' : 'quiet'} mono>
-                                    {p.name || '（未命名）'} · {p.data_type}{p.required ? ' · 必填' : ''}
-                                </TkTag>
-                            ))}
-                        </div>
-                    )}
                 </div>
             </Modal>
         </>

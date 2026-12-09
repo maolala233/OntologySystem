@@ -71,8 +71,8 @@ function App() {
                         <Route path="projects/:projectId/timeline" element={<ExpertGuard><BuilderPage /></ExpertGuard>} />
                         {/* 构建器第五 Tab：项目内审核队列（用户在构建过程中查看审核情况） */}
                         <Route path="projects/:projectId/reviews" element={<ExpertGuard><BuilderPage /></ExpertGuard>} />
-                        {/* O2-F7 本体健康记分卡（实时聚合机检与审核指标） */}
-                        <Route path="projects/:projectId/scorecard" element={<ScorecardPage />} />
+                        {/* O2-F7 本体健康记分卡（实时聚合机检与审核指标）；质量评估为独立授权模块 */}
+                        <Route path="projects/:projectId/scorecard" element={<RequireModule module="quality"><ScorecardPage /></RequireModule>} />
                         {/* 旧路由兼容重定向 */}
                         <Route path="ontology-builder" element={<Navigate to="/my-projects" replace />} />
                         <Route path="ontology-builder/:projectId" element={<RedirectBuilder />} />

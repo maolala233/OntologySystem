@@ -115,6 +115,18 @@ def run_qa_tool_loop(db: Session, project_id: int, question: str, llm,
         returned = int(res.get("returned") or 0)
         prefetch_complete = total > 0 and total == returned
 
+    # 意图路由：类清单/计数题里逐字命中了类名 → 确定性查该类实例，不再让规划器
+    # 先烧一轮 LLM（394 实测规划器常把类名误填成 predicate，白跑一次）。
+    if not observations and _LIST_MARKERS.search(question or ""):
+        cls = _likely_class_label(db, project_id, question)
+        if cls:
+            args = {"kind": "entities", "class_label": cls, "limit": 200, "offset": 0}
+            res = _exec(args)
+            observations.append({"tool": "query_facts", "args": args, "result": res})
+            total = int(res.get("total") or 0)
+            returned = int(res.get("returned") or 0)
+            prefetch_complete = total > 0 and total == returned
+
     if prefetch_complete:
         return {"observations": observations, "calls": calls,
                 "prefetch_complete": True}

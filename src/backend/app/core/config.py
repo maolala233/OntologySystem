@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # docling 离线模型目录（内网部署）：docling-tools models download 预下载后指过去，
     # 解析 PDF 不再联网拉 HuggingFace；留空 = 默认行为（首次联网下载到 ~/.cache/docling）
     DOCLING_ARTIFACTS_PATH: str = ""
+    # 图片识别模式：False=OCR 优先（识别不出字才回退 VL）；True=所有内嵌图片 VL 优先，
+    # VL 失败/为空再回退 OCR。可在「系统配置 → 环境配置」切换，worker 读 DB 覆盖值。
+    IMAGE_VISION_FIRST: bool = False
 
     MILVUS_HOST: str = "127.0.0.1"
     MILVUS_PORT: str = "19530"

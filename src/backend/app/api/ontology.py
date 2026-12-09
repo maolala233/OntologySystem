@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import tempfile
 from datetime import datetime
 from typing import Any, Literal, Optional
@@ -560,7 +561,7 @@ def schema_checks_report(
     return report.summary()
 
 
-@router.get("/{project_id}/scorecard")
+@router.get("/{project_id}/scorecard", dependencies=[Depends(require_module("quality"))])
 def project_scorecard(
     project_id: int,
     current_user: User = Depends(get_current_user),
@@ -986,10 +987,24 @@ async def upload_ttl_file(
         if is_json:
             with open(temp_path, encoding='utf-8') as json_file:
                 json_data = json.load(json_file)
-            nodes, edges = _convert_json_schema_to_graph(json_data)
+            # 骨架契约 JSON（classes / schema 包装）与「实体+关系」导出 JSON 是两种格式：
+            # 前者按类/关系直接建画布，后者沿用实体转换，避免上传 classes JSON 得到 0 个节点。
+            _is_schema_json = (
+                isinstance(json_data, list)
+                or (isinstance(json_data, dict) and "classes" in json_data)
+                or (isinstance(json_data, dict) and "schema" in json_data))
+            if _is_schema_json:
+                from app.tasks.extract_tasks import _build_edges, _build_nodes
 
-            # 构建 schema 并保存 graph_data，确保前端能展示实例框架
-            schema_dict = _build_schema_from_json_data(nodes, edges)
+                classes, ops, dts = _normalize_import_schema(json_data)
+                nodes, id_by_class = _build_nodes(classes)
+                edges = _build_edges(ops, id_by_class, classes)
+                schema_dict = {"classes": classes, "object_properties": ops,
+                               "datatype_properties": dts}
+            else:
+                nodes, edges = _convert_json_schema_to_graph(json_data)
+                # 构建 schema 并保存 graph_data，确保前端能展示实例框架
+                schema_dict = _build_schema_from_json_data(nodes, edges)
             db_project.graph_data = {
                 "schema": schema_dict,
                 "nodes": nodes,
@@ -1045,7 +1060,10 @@ async def upload_ttl_file(
     except Exception as e:
         from app.core.logging import logger
         logger.error(f"TTL parsing error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"TTL 文件解析失败：{str(e)}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"骨架文件解析失败：{str(e)}。请确认 JSON 含 classes（或 entities+relationships），"
+                   "TTL/OWL 含 owl:Class 与 owl:ObjectProperty；也可改用页面提供的模板")
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -1162,18 +1180,74 @@ def _set_schema_lock(proj: Project, locked: bool, user_id: int | None,
 
 
 def _normalize_import_schema(raw: Any) -> tuple[list[dict], list[dict], list[dict]]:
-    """校验并规范化外部骨架 JSON（LLM 契约）：classes/object_properties/datatype_properties。"""
+    """校验并规范化外部骨架（JSON 契约 / TTL 解析结果 / 平台导出包装）。
+
+    - 兼容包装：{"schema": {...}}、{"graph_data": {"schema": {...}}}、classes 数组直传；
+    - 类引用（父类 / domain / range）按 label、id、URI 短名、别名解析——
+      TTL 解析出来的 domain/range 是英文 id 或完整 URI，不能用中文 label 硬比；
+    - 无法解析的父类/关系端点跳过并记日志，不让一个外部引用拖垮整份骨架导入。
+    """
+    if isinstance(raw, list):
+        raw = {"classes": raw}
     if not isinstance(raw, dict):
         raise HTTPException(status_code=400, detail="骨架必须是一个 JSON 对象")
+    for wrapper in ("schema", "graph_data"):
+        inner = raw.get(wrapper)
+        if isinstance(inner, dict) and "classes" not in raw:
+            raw = inner
+            break
+    if "classes" not in raw and isinstance(raw.get("schema"), dict):
+        raw = raw["schema"]
     classes_raw = raw.get("classes")
     if not isinstance(classes_raw, list) or not classes_raw:
-        raise HTTPException(status_code=400, detail="缺少非空 classes 数组")
+        raise HTTPException(
+            status_code=400,
+            detail="没有找到 classes 数组：请上传带 classes 的骨架 JSON，"
+                   "或使用页面提供的 JSON/Excel 模板（也支持平台导出的 schema / graph_data 包装）")
+
+    def _local_name(value: Any) -> str:
+        s = str(value or "").strip().strip("<>").strip()
+        if not s:
+            return ""
+        for sep in ("#", "/"):
+            if sep in s:
+                s = s.rsplit(sep, 1)[-1]
+        return s.strip()
+
+    # TTL 解析结果把数据类型属性放在 datatype_properties（label/domains），
+    # 类自身只有 data_properties/direct_properties 名字列表；先把属性元数据建好，
+    # 下面按所属类挂回类的 properties，否则导入后类都是“有类无属性”。
+    dt_meta: dict[str, dict] = {}
+    dt_owner: list[tuple[str, str]] = []  # (属性名, 原始 domain 引用)
+    for d in raw.get("datatype_properties") or []:
+        if not isinstance(d, dict):
+            continue
+        name = str(d.get("name") or d.get("label") or d.get("id") or "").strip()
+        if not name:
+            continue
+        dt_meta.setdefault(name, {
+            "name": name,
+            "data_type": str(d.get("data_type") or "string"),
+            "description": str(d.get("description") or ""),
+            **({"enum_values": [str(x) for x in d["enum_values"] if str(x).strip()]}
+               if d.get("enum_values") else {}),
+            **({"required": True} if d.get("required") else {}),
+        })
+        domains = d.get("domains")
+        if domains is None:
+            domains = [d.get("domain")] if d.get("domain") else []
+        if isinstance(domains, str):
+            domains = [domains]
+        for dom in domains:
+            if dom:
+                dt_owner.append((name, str(dom)))
     classes: list[dict] = []
+    class_keys: list[list[str]] = []
     seen: set[str] = set()
     for c in classes_raw:
         if not isinstance(c, dict):
             continue
-        label = str(c.get("label") or "").strip()
+        label = str(c.get("label") or c.get("name") or c.get("id") or "").strip()
         if not label:
             raise HTTPException(status_code=400, detail="classes 中存在空 label")
         if label in seen:
@@ -1189,6 +1263,15 @@ def _normalize_import_schema(raw: Any) -> tuple[list[dict], list[dict], list[dic
             if isinstance(p, dict) and str(p.get("name") or "").strip():
                 props.append({**p, "name": str(p["name"]).strip(),
                               "data_type": str(p.get("data_type") or "string")})
+        # TTL / 简单 JSON 只给了属性名清单：补成 {name, data_type} 结构
+        prop_names = [str(x).strip() for x in
+                      (c.get("direct_properties") or c.get("data_properties") or [])
+                      if str(x).strip()]
+        have = {p["name"] for p in props}
+        for nm in prop_names:
+            if nm not in have:
+                props.append(dict(dt_meta.get(nm) or {"name": nm, "data_type": "string"}))
+                have.add(nm)
         classes.append({
             "label": label,
             "definition": str(c.get("definition") or c.get("description") or ""),
@@ -1196,33 +1279,84 @@ def _normalize_import_schema(raw: Any) -> tuple[list[dict], list[dict], list[dic
             "aliases": [str(x) for x in (c.get("aliases") or []) if str(x).strip()],
             "properties": props,
         })
+        keys = [label]
+        for k in ("id", "uri", "iri", "qname"):
+            v = c.get(k)
+            if v:
+                keys.extend([str(v), _local_name(v)])
+        keys.extend(str(x) for x in (c.get("aliases") or []) if str(x).strip())
+        class_keys.append(keys)
     labels = {c["label"] for c in classes}
+    # 引用解析表：label / id / URI 短名 / 别名 → 规范 label（TTL 用英文 id、外部 JSON 用别名）
+    ref_map: dict[str, str] = {}
+    for c, keys in zip(classes, class_keys):
+        for k in keys:
+            ref_map.setdefault(str(k).strip().casefold(), c["label"])
+            local = _local_name(k)
+            if local:
+                ref_map.setdefault(local.casefold(), c["label"])
+
+    def _resolve_class(value: Any) -> str:
+        s = str(value or "").strip().strip("<>").strip()
+        if not s:
+            return ""
+        for k in (s, _local_name(s)):
+            hit = ref_map.get(k.casefold()) if k else None
+            if hit:
+                return hit
+        return ""
+
+    by_label = {c["label"]: c for c in classes}
+    for prop_name, dom in dt_owner:
+        owner = _resolve_class(dom)
+        cls = by_label.get(owner)
+        if cls is None:
+            continue
+        if all(p.get("name") != prop_name for p in cls["properties"]):
+            cls["properties"].append(dict(dt_meta.get(prop_name)
+                                          or {"name": prop_name, "data_type": "string"}))
+
     for c in classes:
+        resolved_parents: list[str] = []
         for p in c["parent_classes"]:
-            if p not in labels:
-                raise HTTPException(status_code=400,
-                                    detail=f"类「{c['label']}」的父类「{p}」不在骨架中")
-            if p == c["label"]:
-                raise HTTPException(status_code=400,
-                                    detail=f"类「{c['label']}」不能以自身为父类")
+            hit = _resolve_class(p)
+            if not hit:
+                logger.warning(f"[import-schema] 类「{c['label']}」的父类「{p}」无法解析，已跳过")
+                continue
+            if hit == c["label"] or hit in resolved_parents:
+                continue
+            resolved_parents.append(hit)
+        c["parent_classes"] = resolved_parents
     ops: list[dict] = []
     for o in raw.get("object_properties") or []:
         if not isinstance(o, dict):
             continue
-        label = str(o.get("label") or "").strip()
-        domain = str(o.get("domain") or "").strip()
-        range_ = str(o.get("range") or "").strip()
+        label = str(o.get("label") or o.get("name") or o.get("id") or "").strip()
         if not label:
             continue
-        if domain not in labels or range_ not in labels:
-            raise HTTPException(status_code=400,
-                                detail=f"关系「{label}」的 domain/range 不在 classes 中")
+        domain_raw = o.get("domain")
+        range_raw = o.get("range")
+        if isinstance(domain_raw, (list, tuple)):
+            domain_raw = domain_raw[0] if domain_raw else ""
+        if isinstance(range_raw, (list, tuple)):
+            range_raw = range_raw[0] if range_raw else ""
+        domain = _resolve_class(domain_raw)
+        range_ = _resolve_class(range_raw)
+        if not domain or not range_:
+            logger.warning(
+                f"[import-schema] 关系「{label}」的端点无法解析"
+                f"（domain={domain_raw!r}, range={range_raw!r}），已跳过")
+            continue
         ops.append({"label": label, "domain": domain, "range": range_,
-                    "confidence": o.get("confidence")})
+                    "confidence": o.get("confidence"),
+                    "description": str(o.get("description") or "")})
     dts: list[dict] = []
     for d in raw.get("datatype_properties") or []:
-        if isinstance(d, dict) and str(d.get("name") or "").strip():
-            dts.append({"name": str(d["name"]).strip(),
+        if not isinstance(d, dict):
+            continue
+        name = str(d.get("name") or d.get("label") or d.get("id") or "").strip()
+        if name:
+            dts.append({"name": name,
                         "data_type": str(d.get("data_type") or "string")})
     return classes, ops, dts
 
@@ -1868,9 +2002,27 @@ def _normalize_rdf_to_turtle(content: str, parse_format: str | None, filename: s
         g = ConjunctiveGraph() if fmt == "trig" else Graph()
         g.parse(data=content, format=fmt)
         return g.serialize(format="turtle")
-    except Exception as e:
-        logger.error(f"[rdf-import] 解析失败 format={fmt} file={filename}: {e}")
-        raise HTTPException(status_code=400, detail=f"RDF 文件解析失败（{fmt} 格式）：{e}")
+    except Exception as first_err:
+        # 扩展名/嗅探猜错格式（.owl 常见是 Turtle 语法）：按候选格式重试，
+        # 全失败才报错，避免"turtle 内容按 xml 解析"这种可自愈的失败冒给用户
+        tried = [fmt]
+        head = (content or "").lstrip()[:512]
+        if head.startswith("@prefix") or head.startswith("@base") or "@prefix" in head:
+            candidates = ["turtle", "xml", "json-ld", "nt", "n3"]
+        else:
+            candidates = ["xml", "json-ld", "turtle", "nt"]
+        for alt in candidates:
+            if alt in tried:
+                continue
+            tried.append(alt)
+            try:
+                g2 = Graph()
+                g2.parse(data=content, format=alt)
+                return g2.serialize(format="turtle")
+            except Exception:  # noqa: BLE001 —— 换下一个格式
+                continue
+        logger.error(f"[rdf-import] 解析失败 format={fmt} file={filename}: {first_err}（已尝试 {tried}）")
+        raise HTTPException(status_code=400, detail=f"RDF 文件解析失败（已尝试格式：{', '.join(tried)}）：{first_err}")
 
 
 def _build_export_response(db_project: Project, fmt) -> Response:
@@ -2205,6 +2357,9 @@ def build_schema_from_graph_data(nodes: list[dict], edges: list[dict]) -> dict:
                     if not prop_defs:
                         prop_defs = [{"name": p, "description": "", "data_type": "string"} for p in all_properties]
                     cls["property_definitions"] = prop_defs
+                    # 前端类详情/画布读的是 properties；只写 property_definitions
+                    # 会出现“TTL 导入成功但类没有属性”（ai_studio_code.ttl 实测）。
+                    cls["properties"] = prop_defs
                     break
 
     for edge in edges:
@@ -2253,11 +2408,22 @@ def build_schema_from_graph_data(nodes: list[dict], edges: list[dict]) -> dict:
                     "max": max_card,
                 }]
 
-    logger.info(f"[build_schema_from_graph_data] 构建完成：{len(classes)} 个类，{len(object_properties)} 个 ObjectProperty")
+    # 顶层数据类型属性清单：从类属性去重汇总（TTL 导入后构建结果/图谱页的「属性」
+    # 指标读 schema.datatype_properties，不补这份会显示 0 个属性）。
+    _dt_seen: dict[str, dict] = {}
+    for cls in classes:
+        for p in cls.get("properties") or []:
+            name = str(p.get("name") or "").strip()
+            if name and name not in _dt_seen:
+                _dt_seen[name] = {"name": name,
+                                  "data_type": str(p.get("data_type") or "string")}
+    logger.info(f"[build_schema_from_graph_data] 构建完成：{len(classes)} 个类，"
+                f"{len(object_properties)} 个 ObjectProperty，{len(_dt_seen)} 个属性")
 
     return {
         "classes": classes,
         "object_properties": object_properties,
+        "datatype_properties": list(_dt_seen.values()),
     }
 
 
@@ -2548,7 +2714,8 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
     
     ★ 属性继承：子类自动继承父类的所有属性，无需重复定义。
     """
-    from rdflib import URIRef
+    from rdflib import Literal, URIRef
+    from rdflib.namespace import Namespace
 
     from app.core.logging import logger
 
@@ -2558,6 +2725,91 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
     classes = []
     object_properties = []
     datatype_properties = []
+
+    # ── 语义注解提取辅助（2026-12-09）：TTL/OWL 骨架普遍带 skos:definition、
+    # skos:altLabel、xsd range、owl:oneOf 枚举、minCardinality 必填——此前全部
+    # 丢弃（定义空、数据类型全变 string）。这里统一还原。
+    SKOS = Namespace("http://www.w3.org/2004/02/skos/core#")
+    DCTERMS = Namespace("http://purl.org/dc/terms/")
+    xsd_namespace = "http://www.w3.org/2001/XMLSchema#"
+
+    def _lit_text(objs) -> str:
+        """多语言字面量选值：zh 优先，其次第一个。"""
+        objs = list(objs or [])
+        if not objs:
+            return ""
+        zh = [o for o in objs if getattr(o, "language", None) == "zh"]
+        return str(zh[0] if zh else objs[0]).strip()
+
+    def _rdf_list_items(node) -> list:
+        """owl:oneOf 的 RDF List → 值列表（兼容直接给字面量的非标准写法）。"""
+        out: list = []
+        seen: set = set()
+        cur = node
+        while cur is not None and str(cur) != str(RDF.nil):
+            if str(cur) in seen:
+                break
+            seen.add(str(cur))
+            firsts = list(g.objects(cur, RDF.first))
+            if not firsts:
+                if getattr(cur, "language", None) is not None or isinstance(cur, Literal):
+                    out.append(cur)
+                break
+            out.append(firsts[0])
+            rests = list(g.objects(cur, RDF.rest))
+            cur = rests[0] if rests else None
+        return out
+
+    def _xsd_platform_type(local: str) -> str:
+        """XSD 数据类型 → 前端编辑器支持的类型（string/integer/float/boolean/date）。"""
+        local = (local or "").split("#")[-1].strip().lower()
+        if local in {"integer", "int", "long", "short", "byte",
+                     "unsignedlong", "unsignedint", "unsignedshort", "unsignedbyte",
+                     "nonnegativeinteger", "positiveinteger",
+                     "negativeinteger", "nonpositiveinteger"}:
+            return "integer"
+        if local in {"decimal", "float", "double"}:
+            return "float"
+        if local == "boolean":
+            return "boolean"
+        if local in {"date", "datetime"}:
+            return "date"
+        return "string"
+
+    def _dt_range_meta(prop) -> tuple[str, list]:
+        """数据属性 rdfs:range → (平台 data_type, 枚举值列表)。"""
+        for rng in g.objects(prop, RDFS.range):
+            if isinstance(rng, URIRef) and str(rng).startswith(xsd_namespace):
+                return _xsd_platform_type(str(rng)), []
+            if (rng, RDF.type, RDFS.Datatype) in g or (rng, OWL.oneOf, None) in g:
+                vals: list = []
+                for lst in g.objects(rng, OWL.oneOf):
+                    vals.extend(_rdf_list_items(lst))
+                cleaned = [str(v).strip() for v in vals if str(v).strip()]
+                if cleaned:
+                    return "enum", cleaned
+                return "string", []
+        return "string", []
+
+    def _prop_description(prop) -> str:
+        return (_lit_text(g.objects(prop, SKOS.definition))
+                or _lit_text(g.objects(prop, DCTERMS.description))
+                or _lit_text(g.objects(prop, RDFS.comment)))
+
+    def _enum_hint(desc: str) -> list:
+        """注释枚举约定：「枚举: A, B, C」（rdfs:comment 开头）→ 枚举值。
+
+        与 owl:oneOf 相比这是弱约定，所以只在注释以「枚举:」开头时生效，
+        不会把普通描述误判成枚举；末尾的「等」剥掉（枚举列表被省略的写法）。
+        """
+        m = re.match(r"^枚举[:：]\s*(.+?)\s*$", desc or "")
+        if not m:
+            return []
+        parts = re.split(r"[,，、;；]", m.group(1))
+        vals = [p.strip() for p in parts if p.strip()]
+        if vals and vals[-1].endswith("等") and len(vals[-1]) > 1:
+            vals[-1] = vals[-1][:-1]
+        return vals
 
     # 首先收集所有 DatatypeProperty 及其 domain 信息
     datatype_prop_domains = {}  # prop_uri -> [domain_classes]
@@ -2575,11 +2827,18 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
             domain_id = str(domain).split('#')[-1] if '#' in str(domain) else str(domain).split('/')[-1]
             domains.append(domain_id)
 
-        datatype_prop_domains[str(prop)] = {
-            'id': prop_id,
-            'label': label,
-            'domains': domains,
-        }
+        # 数据类型/枚举/描述（skos:definition → dcterms:description → rdfs:comment；
+        # 注释里「枚举: A, B, C」的弱约定也识别为枚举）
+        data_type, enum_values = _dt_range_meta(prop)
+        description = _prop_description(prop)
+        hint = _enum_hint(description)
+        if hint and data_type != "enum":
+            data_type, enum_values = "enum", hint
+        entry = {'id': prop_id, 'label': label, 'domains': domains,
+                 'data_type': data_type, 'description': description}
+        if enum_values:
+            entry['enum_values'] = enum_values
+        datatype_prop_domains[str(prop)] = entry
 
     # ★ 新增：收集 rdf:Property（根据 rdfs:range 判断是数据属性还是对象属性）
     xsd_namespace = "http://www.w3.org/2001/XMLSchema#"
@@ -2621,12 +2880,38 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
                 is_datatype = True
 
         if is_datatype:
-            datatype_prop_domains[prop_uri] = {
-                'id': prop_id,
-                'label': label,
-                'domains': domains,
-            }
-            logger.info(f"[extract_schema_from_ttl] rdf:Property '{prop_id}' 被识别为数据属性（range={range_uri}）")
+            data_type, enum_values = _dt_range_meta(prop)
+            description = _prop_description(prop)
+            hint = _enum_hint(description)
+            if hint and data_type != "enum":
+                data_type, enum_values = "enum", hint
+            entry = {'id': prop_id, 'label': label, 'domains': domains,
+                     'data_type': data_type, 'description': description}
+            if enum_values:
+                entry['enum_values'] = enum_values
+            datatype_prop_domains[prop_uri] = entry
+            logger.info(f"[extract_schema_from_ttl] rdf:Property '{prop_id}' 被识别为数据属性（range={range_uri}, type={data_type}）")
+
+    # 必填还原：owl:Restriction（minCardinality/cardinality ≥ 1）→ 数据属性 required。
+    # TTL 骨架普遍用 rdfs:subClassOf [ a owl:Restriction ] 表达必填约束，此前只对
+    # ObjectProperty 保留基数、对数据属性直接丢弃。
+    for _cls_uri, restriction in g.subject_objects(RDFS.subClassOf):
+        if (restriction, RDF.type, OWL.Restriction) not in g:
+            continue
+        mins = list(g.objects(restriction, OWL.minCardinality)) + \
+            list(g.objects(restriction, OWL.cardinality))
+        if not mins:
+            continue
+        try:
+            need = int(mins[0]) >= 1
+        except (TypeError, ValueError):
+            continue
+        if not need:
+            continue
+        for on_prop in g.objects(restriction, OWL.onProperty):
+            entry = datatype_prop_domains.get(str(on_prop))
+            if entry is not None:
+                entry['required'] = True
 
     logger.info(f"[extract_schema_from_ttl] 找到 {len(datatype_prop_domains)} 个数据属性")
 
@@ -2664,6 +2949,12 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
             if hasattr(obj, 'language') and obj.language == 'zh':
                 break
 
+        # 定义（skos:definition → dcterms:description → rdfs:comment）与别名（skos:altLabel）
+        definition = (_lit_text(g.objects(cls, SKOS.definition))
+                      or _lit_text(g.objects(cls, DCTERMS.description))
+                      or _lit_text(g.objects(cls, RDFS.comment)))
+        aliases = [a for a in (_lit_text([o]) for o in g.objects(cls, SKOS.altLabel)) if a]
+
         # 获取父类（基数 Restriction 不是类，跳过）
         parent_classes = []
         for parent in g.objects(cls, RDFS.subClassOf):
@@ -2690,6 +2981,8 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
 
         class_info[cls_id] = {
             'label': label,
+            'definition': definition,
+            'aliases': aliases,
             'parent_classes': parent_classes,
             'direct_properties': list(set(direct_properties)),
             'disjoint_with': disjoint_with,
@@ -2755,6 +3048,8 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
         classes.append({
             "id": cls_id,
             "label": info['label'],
+            "definition": info.get('definition') or "",
+            "aliases": info.get('aliases') or [],
             "parent_classes": info['parent_classes'],
             "disjoint_with": info.get('disjoint_with') or [],
             "data_properties": all_properties,  # 所有属性（用于实例提取）
@@ -2788,6 +3083,7 @@ def extract_schema_from_ttl(ttl_content: str) -> dict:
             "label": label,
             "domain": domains[0] if domains else "",
             "range": ranges[0] if ranges else "",
+            "description": _prop_description(prop),
         }
         # ★ 公理：关系特征（函数性/传递/对称）与互逆
         if (prop, RDF.type, OWL.FunctionalProperty) in g:

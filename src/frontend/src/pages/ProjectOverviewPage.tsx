@@ -39,6 +39,8 @@ const ProjectOverviewPage: React.FC = () => {
     const projectReady = storeProjectId === pid;
     const { hasModule } = useAuthStore();
     const isExpert = hasModule('builder_pro');
+    // 质量评估是独立授权模块（模块码 quality，默认关闭）：管理员在「模块授权」开通后才显示
+    const qualityEnabled = hasModule('quality');
 
     const [summary, setSummary] = useState<BuildSummary | null>(null);
     const [pipelineSignal, setPipelineSignal] = useState(0);
@@ -243,12 +245,8 @@ const ProjectOverviewPage: React.FC = () => {
             });
             const hasDocs = (summary?.parse_quality?.total ?? 0) > 0;
             message.success(`已应用骨架「${r.skeleton_name}」：${r.classes} 类 / ${r.relations} 关系`
-                + (hasDocs ? '，开始清空旧实例并按新骨架重新抽取' : '；上传文档后构建即可抽取实例'));
+                + (hasDocs ? '；旧实例已清空，请点「重新构建」按新骨架抽取实例' : '；上传文档后再构建'));
             setSkelPickerOpen(false);
-            if (hasDocs) {
-                await pipelineApi.runWhenIdle(pid, {});
-                setPipelineSignal((v) => v + 1);
-            }
             await load();
             await loadProject(pid);
         } catch (e: any) {
@@ -286,12 +284,8 @@ const ProjectOverviewPage: React.FC = () => {
             await projectSkeletonApi.apply(pid, cur.id, { rebuild_instances: true });
             const hasDocs = (summary?.parse_quality?.total ?? 0) > 0;
             message.success(hasDocs
-                ? `已重新应用骨架「${cur.name}」，开始按新版本骨架抽取实例`
-                : `已重新应用骨架「${cur.name}」；上传文档后构建即可抽取实例`);
-            if (hasDocs) {
-                await pipelineApi.runWhenIdle(pid, {});
-                setPipelineSignal((v) => v + 1);
-            }
+                ? `已重新应用骨架「${cur.name}」；旧实例已清空，请点「重新构建」抽取实例`
+                : `已重新应用骨架「${cur.name}」；上传文档后再构建`);
             await load();
             await loadProject(pid);
         } catch (e: any) {
@@ -306,13 +300,12 @@ const ProjectOverviewPage: React.FC = () => {
             title: '改用 AI 抽取？',
             content: '将清除当前骨架和已有实例，构建时由 AI 从文档重新提炼骨架与实例。'
                 + '此操作会生成版本快照，可回滚，但会覆盖当前手工骨架。',
-            okText: '清空并重新抽取',
+            okText: '清空骨架',
             cancelText: '取消',
             onOk: async () => {
                 try {
                     await projectSkeletonApi.clear(pid, true);
-                    await pipelineApi.runWhenIdle(pid, { restart: true });
-                    message.success('已改回 AI 抽取，开始全量重建');
+                    message.success('已改回 AI 抽取；请点「重新构建」开始全量重建');
                     setPipelineSignal((v) => v + 1);
                     await load();
                     await loadProject(pid);
@@ -751,7 +744,9 @@ const ProjectOverviewPage: React.FC = () => {
                     )}
 
                     {/* 不再挂 onChanged：「解析告一段落」不改变构建产物，摘要由终态跃迁统一刷新；
-                        挂了只会在构建结束那一秒和终态刷新撞车，白拉一次 summary（2026-11-19） */}
+                        挂了只会在构建结束那一秒和终态刷新撞车，白拉一次 summary（2026-11-19）。
+                        onUploaded 不再跳转：2026-12-09 起任何流程都不自动跳专家模式，
+                        解析与构建进度就在本页进度面板看（此前上传完跳骨架编辑=专家页）。 */}
                     <ProjectDocsCard projectId={pid} pipelineStage={pipeStage}
                                      locked={docsLocked}
                                      hasSchema={(summary?.schema.classes_total ?? 0) > 0}
@@ -766,8 +761,10 @@ const ProjectOverviewPage: React.FC = () => {
                                                // 项目元数据还没回来时传 undefined：退回探测逻辑，避免误弹选择器
                                                hasDomain={projectReady ? !!domainName : undefined}
                                                onPublishedChange={() => { load(); loadProject(pid); }} />
-                            {/* 质量评估是独立板块：与构建结果平级，同为这张大卡里的一段 */}
-                            <QualityPanel projectId={pid} axiomTotal={summary.axioms?.total} />
+                            {/* 质量评估是独立板块：与构建结果平级；需 quality 模块授权才渲染 */}
+                            {qualityEnabled && (
+                                <QualityPanel projectId={pid} axiomTotal={summary.axioms?.total} />
+                            )}
                         </>
                     )}
                 </div>

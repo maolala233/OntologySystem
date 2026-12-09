@@ -88,12 +88,21 @@ def export_rdf(turtle_text: str, fmt: ExportFormat) -> tuple[bytes, str, str]:
 
 
 def sniff_rdf_format(filename: str, content: str) -> str | None:
-    """导入侧格式嗅探：先按扩展名，再按内容特征。返回 rdflib 解析格式或 None。
+    """导入侧格式嗅探：先按内容特征，再按扩展名。返回 rdflib 解析格式或 None。
 
     平台导出的 6 种 RDF 格式（exporting.ExportFormat）均可回读。
     """
     from os.path import splitext
 
+    head = (content or "").lstrip()[:512]
+    # 内容特征优先于扩展名：.owl 按扩展名判成 xml，但 .owl 文件很常见是 Turtle
+    # 语法（ sniff 错了 rdflib 直接报 not well-formed，2026-12-09 骨架导入实测）
+    if head.startswith("<?xml") or head.startswith("<rdf:RDF"):
+        return "xml"
+    if head.startswith("@prefix") or head.startswith("@base") or "@prefix" in head:
+        return "turtle"
+    if head.startswith("{") or head.startswith("["):
+        return "json-ld"
     ext = splitext(filename or "")[1].lower().lstrip(".")
     # 注意：.json 是平台 JSON（entities/relationships）专用扩展，由调用方分流，不做 JSON-LD 猜测
     by_ext = {"ttl": "turtle", "nt": "nt", "ntriples": "nt", "n3": "n3",
@@ -101,11 +110,6 @@ def sniff_rdf_format(filename: str, content: str) -> str | None:
               "jsonld": "json-ld", "trig": "trig"}
     if ext in by_ext:
         return by_ext[ext]
-    head = (content or "").lstrip()[:512]
-    if head.startswith("<?xml") or head.startswith("<rdf:RDF"):
-        return "xml"
-    if head.startswith("{") or head.startswith("["):
-        return "json-ld"
     return None  # turtle/nt 由调用方默认
 
 

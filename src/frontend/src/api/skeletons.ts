@@ -22,6 +22,8 @@ export interface SkeletonTemplate {
     created_at: string | null;
     updated_at: string | null;
     schema?: SkeletonSchema;
+    /** 上传同名骨架时后端覆盖更新，而不是新建 */
+    updated?: boolean;
 }
 
 export interface ProjectSkeletonMeta {
@@ -48,15 +50,29 @@ export const skeletonsApi = {
     },
     create: async (body: {
         name: string; description?: string; schema?: SkeletonSchema; content?: string;
+        /** 来源：manual / import_json / import_ttl / import_file（列表来源标签用） */
+        source?: string;
     }): Promise<SkeletonTemplate> => {
         const r = await apiClient.post('/api/skeletons', body, { timeout: 120_000 });
         return r.data;
     },
-    importFile: async (file: File, options?: { name?: string; description?: string }): Promise<SkeletonTemplate> => {
+    importFile: async (file: File, options?: {
+        name?: string; description?: string;
+        /** 编辑已有骨架时传：覆盖这份；新建时不传，绝不按同名覆盖老骨架 */
+        templateId?: number;
+        /** 只解析预览，不落库；上传后由用户点「保存」才生效 */
+        dryRun?: boolean;
+    }): Promise<SkeletonTemplate & {
+        dry_run?: boolean;
+        schema?: SkeletonSchema;
+        suggested_name?: string;
+    }> => {
         const fd = new FormData();
         fd.append('file', file);
         if (options?.name) fd.append('name', options.name);
         if (options?.description) fd.append('description', options.description);
+        if (options?.templateId) fd.append('template_id', String(options.templateId));
+        if (options?.dryRun) fd.append('dry_run', 'true');
         const r = await apiClient.post('/api/skeletons/import-file', fd,
             { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120_000 });
         return r.data;
@@ -72,6 +88,7 @@ export const skeletonsApi = {
     },
     update: async (id: number, body: {
         name?: string; description?: string; schema?: SkeletonSchema; content?: string;
+        source?: string;
     }): Promise<SkeletonTemplate> => {
         const r = await apiClient.put(`/api/skeletons/${id}`, body, { timeout: 120_000 });
         return r.data;

@@ -25,7 +25,24 @@ def _parse_upload(data: bytes, filename: str) -> tuple[dict, str]:
         try:
             raw = json.loads(data.decode("utf-8-sig"))
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}")
+            raise HTTPException(
+                status_code=400,
+                detail=f"JSON 解析失败：{exc}。请确认文件是合法 JSON（不要带注释/尾逗号），"
+                       "或直接使用页面提供的 JSON 模板")
+        if not isinstance(raw, (dict, list)):
+            raise HTTPException(status_code=400, detail="骨架 JSON 顶层必须是对象或 classes 数组")
+        # 平台导出的实体/关系或画布 nodes/edges 也能直接当骨架导入：
+        # 用户手上往往只有「导出本体」的 JSON，不该要求先手工改成 classes 契约。
+        if isinstance(raw, dict) and "classes" not in raw and "schema" not in raw:
+            from app.api.ontology import (
+                _convert_json_schema_to_graph, build_schema_from_graph_data,
+            )
+
+            if isinstance(raw.get("entities"), list):
+                nodes, edges = _convert_json_schema_to_graph(raw)
+                raw = build_schema_from_graph_data(nodes, edges)
+            elif isinstance(raw.get("nodes"), list) and isinstance(raw.get("edges"), list):
+                raw = build_schema_from_graph_data(raw["nodes"], raw["edges"])
         return raw, "import_json"
     if ext in (".csv", ".tsv", ".xlsx", ".xlsm", ".xls"):
         from app.api.ontology import _read_table_records, _schema_from_table_rows
@@ -39,8 +56,20 @@ def _parse_upload(data: bytes, filename: str) -> tuple[dict, str]:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             text = data.decode("utf-8", errors="replace")
-        ttl = _normalize_rdf_to_turtle(text, None, os.path.basename(filename))
-        return extract_schema_from_ttl(ttl), "import_ttl"
+        try:
+            ttl = _normalize_rdf_to_turtle(text, None, os.path.basename(filename))
+            raw = extract_schema_from_ttl(ttl)
+        except Exception as exc:  # noqa: BLE001 —— 语法/编码问题给可操作的提示
+            raise HTTPException(
+                status_code=400,
+                detail=f"TTL/OWL 解析失败：{exc}。请确认文件是合法的 Turtle/RDF/OWL，"
+                       "类用 owl:Class 声明，关系用 owl:ObjectProperty + rdfs:domain/range")
+        if not (raw.get("classes") if isinstance(raw, dict) else None):
+            raise HTTPException(
+                status_code=400,
+                detail="TTL/OWL 中没有识别到 owl:Class（或 rdfs:Class）："
+                       "请确认文件声明了类，而不是只有实例数据")
+        return raw, "import_ttl"
     raise HTTPException(status_code=400,
                         detail=f"不支持的文件类型 {ext or '（无扩展名）'}："
                                "可用 .json / .csv / .xlsx / .ttl / .owl")
@@ -73,6 +102,8 @@ def create_skeleton(body: dict | None = None,
 async def import_skeleton_file(file: UploadFile = File(...),
                                name: str = Form(""),
                                description: str = Form(""),
+                               template_id: int = Form(0),
+                               dry_run: bool = Form(False),
                                current_user: User = Depends(get_current_user),
                                db: Session = Depends(get_db)):
     data = await file.read()
@@ -80,8 +111,38 @@ async def import_skeleton_file(file: UploadFile = File(...),
         raise HTTPException(status_code=400, detail="骨架文件超过 8MB，请精简后重试")
     raw, source = _parse_upload(data, file.filename or "")
     default_name = os.path.splitext(os.path.basename(file.filename or "导入骨架"))[0]
+    final_name = (name or default_name).strip()
+    if dry_run:
+        # 只解析、不落库：上传后先载入编辑器，用户点「保存」才真正新建/覆盖。
+        # 否则在编辑已有骨架时上传即生效，点取消也回不去（2026-12-07 反馈）。
+        schema = skeleton_service.normalize_schema(raw)
+        c, r, p = skeleton_service.schema_counts(schema)
+        if c == 0:
+            raise HTTPException(status_code=400, detail="骨架至少需要一个类")
+        return {
+            "dry_run": True,
+            "schema": schema,
+            "classes": c,
+            "relations": r,
+            "datatype_properties": len(schema.get("datatype_properties") or []),
+            "class_count": c,
+            "relation_count": r,
+            "property_count": p,
+            "suggested_name": final_name,
+            "source": source,
+        }
+    # 只有「编辑已有骨架」时才覆盖：由前端显式带 template_id。
+    # 新建骨架一律新建——之前按同名自动覆盖，导致「新建骨架 → 上传文件同名 →
+    # 保存」把老骨架替换掉了（2026-12-07 反馈）。
+    if template_id > 0:
+        result = skeleton_service.update_template(
+            db, template_id, current_user.id, name=final_name,
+            description=(description or None), raw_schema=raw, source=source)
+        result["updated"] = True
+        return result
+    # 新建时若同名已存在，由 create_template 统一加序号（（2）/（3））
     return skeleton_service.create_template(
-        db, current_user.id, name=(name or default_name),
+        db, current_user.id, name=final_name,
         description=description, raw_schema=raw, source=source)
 
 
@@ -187,7 +248,8 @@ def update_skeleton(template_id: int, body: dict | None = None,
             raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}")
     return skeleton_service.update_template(
         db, template_id, current_user.id,
-        name=body.get("name"), description=body.get("description"), raw_schema=raw)
+        name=body.get("name"), description=body.get("description"), raw_schema=raw,
+        source=body.get("source"))
 
 
 @skeleton_router.post("/{template_id}/duplicate")

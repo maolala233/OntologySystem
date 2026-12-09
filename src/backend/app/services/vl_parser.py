@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,28 @@ from app.core.logging import logger
 VL_BATCH_SIZE = 3
 VL_DPI = 300  # 150 对 9B 级小模型太小（349 实测：整页小字读成黑点），300 下小模型可读
 VL_MAX_TOKENS = 8192
+
+# VL 拒答识别：把纯文本模型配成 VL（或视觉模型偶发「看不到图」）时，模型会返回
+# 「我没有收到图片/无法查看图片/纯文本交互环境」这类话术。它不是识图结果，必须
+# 当失败处理并回退 OCR，否则图中内容会被一句废话替换掉。
+VL_REFUSAL_RE = re.compile(
+    r"(没有收到|未收到|没有看到|看不到|无法看到|无法直接查看|无法查看|无法接收|无法处理|无法解析|无法分析)"
+    r".{0,24}(图片|图像|附件)"
+    r"|(图片|图像).{0,12}(没有|未|并未).{0,12}上传"
+    r"|纯文本.{0,8}(交互|环境|输入)"
+    r"|(人工智能|语言)模型"
+    r"|请.{0,12}(提供|上传|重新上传).{0,12}(图片|图像|文本|附件)"
+    r"|text[- ]only|as an? (AI|assistant|language model)"
+    r"|cannot (view|see|process|analyze|read|access) (the )?(image|images|picture)"
+    r"|no images? (attached|provided|received|uploaded)|didn'?t receive .{0,20}(image|picture)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_refusal(text: str) -> bool:
+    """判定 VL 输出是否是「无法识图」的拒答（扫描开头 300 字，避免误伤长正文）。"""
+    head = (text or "").strip()[:300]
+    return bool(head) and bool(VL_REFUSAL_RE.search(head))
 
 
 def _get_vl_config() -> dict:
@@ -186,7 +209,12 @@ def describe_images(image_paths: list[str]) -> str:
     for i in range(0, len(image_paths), VL_BATCH_SIZE):
         batch = image_paths[i:i + VL_BATCH_SIZE]
         try:
-            outs.append(_call_vl_model(batch, prompt, cfg))
+            out = _call_vl_model(batch, prompt, cfg)
+            if looks_like_refusal(out):
+                # 该批没读到图（拒答）：丢弃，空串由调用方回退 OCR（不能把话术当识图结果）
+                logger.warning(f"[VL解析] 图片第 {i + 1}-{i + len(batch)} 张返回拒答，回退 OCR")
+                out = ""
+            outs.append(out)
         except Exception as e:  # noqa: BLE001 —— 单批失败不阻断其余批次
             logger.warning(f"[VL解析] 图片第 {i + 1}-{i + len(batch)} 张描述失败: {e}")
     return "\n\n".join(o for o in outs if o and o.strip()).strip()
@@ -269,6 +297,10 @@ def parse_file_with_vl(file_path: str) -> str:
                 batch_start_time = time.time()
                 try:
                     result = _call_vl_model(batch, prompt, vl_config)
+                    if looks_like_refusal(result):
+                        logger.warning(
+                            f"[VL解析] 第 {batch_start + 1}-{batch_end} 页返回拒答，判失败")
+                        result = f"[第{batch_start + 1}-{batch_end}页 VL识别失败]"
                     all_results.append(result)
                     logger.info(
                         f"[VL解析] 第 {batch_start + 1}-{batch_end} 页完成 "

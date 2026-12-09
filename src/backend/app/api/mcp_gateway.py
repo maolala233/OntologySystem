@@ -273,7 +273,7 @@ def _doc_graph_tool_specs() -> list[dict]:
         return {"name": name, "description": desc, "inputSchema": schema}
 
     return [
-        spec("graph_schema_get", "获取图谱完整 Schema（类/对象属性/数据属性）"),
+        spec("graph_schema_get", "获取图谱完整 Schema（类/对象属性/数据属性）；只要类型清单用 entity_type_list / relation_type_list"),
         spec("entity_type_list", "列出图谱下所有实体类型"),
         spec("relation_type_list", "列出图谱下所有关系类型"),
         spec("entity_type_detail", "按英文名查询实体类型",
@@ -296,11 +296,11 @@ def _doc_graph_tool_specs() -> list[dict]:
              {"dataIds": {"type": "array", "items": {"type": "string"},
                           "description": "关系数据ID列表"}},
              ["dataIds"]),
-        spec("entity_find", "按过滤表达式筛选实体",
+        spec("entity_find", "按过滤表达式筛选实体（只返回实体列表；计数/关系清单一律用 query_facts）",
              {"filter": {"type": "string", "description": "SQL风格过滤表达式（=和IN，AND/OR/括号）"},
               "limit": {"type": "integer", "description": "结果数量上限"},
               "typeNameEn": {"type": "string", "description": "实体类型英文名"}}),
-        spec("neighbors_get", "获取实体邻居",
+        spec("neighbors_get", "获取实体 1 跳邻居；多跳扩展用 subgraph_expand",
              {"direction": {"type": "string", "enum": ["OUT", "IN", "BOTH"], "default": "BOTH"},
               "entityDataId": {"type": "string", "description": "锚点实体dataId"},
               "limit": {"type": "integer", "description": "邻居数量上限"},
@@ -312,7 +312,7 @@ def _doc_graph_tool_specs() -> list[dict]:
               "fromDataId": {"type": "string", "description": "起点实体dataId"},
               "toDataId": {"type": "string", "description": "终点实体dataId"}},
              ["fromDataId", "toDataId"]),
-        spec("subgraph_expand", "子图扩展",
+        spec("subgraph_expand", "多跳子图扩展（hops/maxNodes 可控）；单跳邻居用 neighbors_get",
              {"anchorDataIds": {"type": "array", "items": {"type": "string"}},
               "direction": {"type": "string", "enum": ["OUT", "IN", "BOTH"], "default": "BOTH"},
               "entityTypeNameEns": {"type": "array", "items": {"type": "string"}},
@@ -320,7 +320,7 @@ def _doc_graph_tool_specs() -> list[dict]:
               "maxNodes": {"type": "integer", "default": 100},
               "relationTypeNameEns": {"type": "array", "items": {"type": "string"}}},
              ["anchorDataIds"]),
-        spec("paths_find", "查找两个实体之间的路径",
+        spec("paths_find", "枚举两个实体之间的多条路径；只要最短路径用 shortest_path，只判是否存在用 path_exists",
              {"fromDataId": {"type": "string"}, "toDataId": {"type": "string"},
               "limit": {"type": "integer", "default": 5},
               "maxDepth": {"type": "integer", "minimum": 1, "maximum": 4, "default": 4}},
@@ -331,7 +331,7 @@ def _doc_graph_tool_specs() -> list[dict]:
         spec("shortest_path", "获取两个实体之间的最短路径",
              {"fromDataId": {"type": "string"}, "toDataId": {"type": "string"}},
              ["fromDataId", "toDataId"]),
-        spec("semantic_search", "高级语义检索，可带条件",
+        spec("semantic_search", "语义检索来源（不生成答案，可带类型/过滤条件）；要自然语言答案用 ask",
              {"queryText": {"type": "string"}, "topK": {"type": "integer", "default": 10},
               "typeNameEns": {"type": "array", "items": {"type": "string"}},
               "filter": {"type": "string"}},
@@ -494,9 +494,14 @@ def _tool_specs(ctx: McpContext) -> list[dict]:
             "inputSchema": {"type": "object", "properties": {}},
         },
     ]
-    # 旧名保留为兼容别名（tools/call still works），但不再出现在 tools/list，
-    # 避免和文档契约里的新工具重复展示。
-    hidden_aliases = {"get_entity", "get_neighbors", "get_ontology_schema"}
+    # 旧名/重复能力保留为兼容别名（tools/call 仍可调），但不再出现在 tools/list：
+    # - get_entity/get_neighbors/get_ontology_schema ↔ entity_get/neighbors_get/graph_schema_get
+    # - search_entities ↔ entity_find（后者支持 SQL 风格过滤，能力更全）
+    # - retrieve ↔ semantic_search（同一 retrieve_structured 链路，仅参数命名不同）
+    hidden_aliases = {
+        "get_entity", "get_neighbors", "get_ontology_schema",
+        "search_entities", "retrieve",
+    }
     specs = [s for s in specs if s.get("name") not in hidden_aliases]
     specs.extend(_doc_graph_tool_specs())
     if ctx.can_write:
@@ -1049,7 +1054,24 @@ def _read_resource(ctx: McpContext, db: Session, uri: str) -> dict:
         ttl = ctx.project.ttl_content or ""
         schema_result = json.loads(_t_get_ontology_schema(ctx, db, {})["content"][0]["text"])
         if not ttl:
-            ttl = f"# 项目 {ctx.project.id} 尚无同步 TTL；TBox 概要：{schema_result['class_count']} 类"
+            # 老项目（2026-11 之前构建）只写了 graph_data，没有落 ttl_content；
+            # 不能因此直接回“尚无同步 TTL”，按当前画布即时生成并回填一次。
+            gd = ctx.project.graph_data if isinstance(ctx.project.graph_data, dict) else {}
+            nodes = gd.get("nodes") or []
+            edges = gd.get("edges") or []
+            if nodes:
+                try:
+                    from app.api.ontology import generate_ttl_from_graph_data
+
+                    ttl = generate_ttl_from_graph_data(nodes, edges) or ""
+                    if ttl:
+                        ctx.project.ttl_content = ttl
+                        db.commit()
+                except Exception as e:  # noqa: BLE001 —— 生成失败保留概要兜底
+                    logger.warning(f"[mcp] schema/info 即时生成 TTL 失败 project={ctx.project.id}: {e}")
+        if not ttl:
+            ttl = (f"# 项目 {ctx.project.id} 的 TTL 暂不可用（画布数据存在但生成失败）；"
+                   f"TBox 概要：{schema_result['class_count']} 类")
         return {"contents": [{"uri": uri, "mimeType": "text/turtle", "text": ttl[:MAX_RESPONSE_BYTES]}]}
     if uri == "ontology://skill/ontology-retrieval":
         from app.services.mcp_skill import MCP_SKILL_MD

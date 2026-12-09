@@ -561,7 +561,7 @@ const TimelineTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                                 children: (
                                                     <Table
                                                         size="small"
-                                                        rowKey={(r: any, i) => `${r.cq_id}-${i}`}
+                                                        rowKey={(r: any) => String(r.cq_id ?? r.question ?? '')}
                                                         dataSource={g.results}
                                                         pagination={false}
                                                         columns={[

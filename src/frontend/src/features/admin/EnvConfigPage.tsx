@@ -33,6 +33,7 @@ const SERVICE_META: Record<string, { title: string; icon: React.ReactNode; ink: 
     neo4j: { title: 'Neo4j 知识图谱', icon: <ApartmentOutlined />, ink: '#2A57C6', tint: 'rgba(91,141,239,0.12)' },
     redis: { title: 'Redis 缓存/队列', icon: <CloudServerOutlined />, ink: '#1B87AD', tint: 'rgba(27,135,173,0.10)' },
     minio: { title: 'MinIO 对象存储', icon: <DatabaseOutlined />, ink: '#B8790F', tint: 'rgba(242,185,80,0.18)' },
+    parse: { title: '文档解析', icon: <SettingOutlined />, ink: '#1B87AD', tint: 'rgba(27,135,173,0.10)' },
 };
 
 const BREADCRUMBS = [
@@ -136,7 +137,7 @@ const EnvConfigPage: React.FC = () => {
 
     // 指标带属于静态结构：加载时就先展示标签，数值等数据齐了再填
     const statItems: StatItem[] = [
-        { label: '中间件服务', value: stats.services, tone: 'brand', icon: <CloudServerOutlined /> },
+        { label: '配置分组', value: stats.services, tone: 'brand', icon: <CloudServerOutlined /> },
         { label: '已自定义字段', value: stats.customized, tone: 'violet', icon: <SettingOutlined />, hint: '覆盖 .env 默认值' },
         { label: '待保存修改', value: dirtyCount, tone: dirtyCount > 0 ? 'amber' : 'quiet', icon: <SaveOutlined /> },
         { label: '连通通过', value: `${stats.ok}/${stats.tested}`, tone: 'cyan', icon: <ApiOutlined />, hint: '本次已测试的服务' },
@@ -372,18 +373,20 @@ const EnvConfigPage: React.FC = () => {
                                             </span>
                                         </Tooltip>
                                     )}
-                                    <Tooltip title={serviceDirty > 0 ? '有未保存的修改：请先保存再测试' : ''}>
-                                        <Button
-                                            size="small"
-                                            className="tk-soft-btn"
-                                            icon={<ApiOutlined />}
-                                            loading={testingServices.has(service)}
-                                            disabled={serviceDirty > 0}
-                                            onClick={() => handleTest(service)}
-                                        >
-                                            测试连接
-                                        </Button>
-                                    </Tooltip>
+                                    {service !== 'parse' && (
+                                        <Tooltip title={serviceDirty > 0 ? '有未保存的修改：请先保存再测试' : ''}>
+                                            <Button
+                                                size="small"
+                                                className="tk-soft-btn"
+                                                icon={<ApiOutlined />}
+                                                loading={testingServices.has(service)}
+                                                disabled={serviceDirty > 0}
+                                                onClick={() => handleTest(service)}
+                                            >
+                                                测试连接
+                                            </Button>
+                                        </Tooltip>
+                                    )}
                                     <Button
                                         size="small"
                                         type="primary"

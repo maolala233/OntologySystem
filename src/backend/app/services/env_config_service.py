@@ -54,6 +54,9 @@ ENV_FIELDS: List[EnvField] = [
     EnvField("minio_access_key", "MinIO Access Key", "minio", placeholder="minioadmin"),
     EnvField("minio_secret_key", "MinIO Secret Key", "minio", secret=True, kind="password"),
     EnvField("minio_secure", "MinIO HTTPS", "minio", kind="switch"),
+    EnvField("image_vision_first", "图片优先用视觉模型（VL）", "parse", kind="switch",
+             help="开启后文档内图片先由多模态模型识别（能理解架构图/流程图的箭头与关系），"
+                  "失败或为空再回退 OCR；关闭则 OCR 优先、识别不出文字才回退 VL"),
 ]
 
 _FIELD_MAP = {f.key: f for f in ENV_FIELDS}
@@ -72,6 +75,7 @@ _SETTINGS_KEY = {
     "minio_access_key": "MINIO_ACCESS_KEY",
     "minio_secret_key": "MINIO_SECRET_KEY",
     "minio_secure": "MINIO_SECURE",
+    "image_vision_first": "IMAGE_VISION_FIRST",
 }
 
 

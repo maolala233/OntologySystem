@@ -36,6 +36,71 @@ MAX_INFERRED_RESERVED = 2
 # 已声明公理引用名额：公理是审核通过的结构约束（互斥/传递/函数性等），
 # 问题命中相关类/关系名时才注入，属高信任约束证据（与事实同级）
 MAX_AXIOM_SOURCES = 4
+# FULLTEXT 索引可用性探测（进程内缓存；索引不存在时只 warn 一次并回退扫描）
+_FT_INDEX_AVAILABLE: bool | None = None
+
+# ── 问答意图路由（2026-12-08）──
+# 不同问题不需要跑全部通道：计数题靠类清单/属性分布，定义题靠原文，应急题靠
+# 影响+步骤原文。按意图裁剪通道和上下文预算，既省时延也减少互相挤占。
+_QA_INTENT_EMERGENCY = re.compile(r"(应急|预案|处置|救治|影响|故障|异常|切换|步骤)")
+_QA_INTENT_COUNT = re.compile(r"(多少|几个|几项|几条|几种|数量|总数|统计|一共|共计|共多少)")
+_QA_INTENT_LIST = re.compile(r"(哪些|哪个|清单|列表|列出|有什么|包含|枚举|所有|全部)")
+_QA_INTENT_DEFINITION = re.compile(r"(是什么|指什么|含义|定义|作用|解释|介绍一下)")
+_QA_INTENT_RULE = re.compile(r"(规则|约束|必填|不能为空|不得|必须|禁止|上限|下限|阈值|"
+                             r"取值范围|枚举|校验|口径|标准|格式要求|多久|频率|周期|"
+                             r"执行一次|定时)")
+_QA_INTENT_RULE_LIST = re.compile(
+    r"((有什么|有哪些|列出|列一下|查看|看看|全部|所有).{0,10}(规则|公理|约束))"
+    r"|((规则|公理|约束).{0,8}(清单|列表|有哪些|全部|所有))")
+
+_INTENT_PROFILES: dict[str, dict] = {
+    # sources/graph_facts/inventory/axioms/rules: 融合阶段各通道名额
+    # expand: 是否跑实体图扩展；prop: 是否跑属性分布；infer: 是否保留推理引用
+    # budget: QA 上下文预算（字符）
+    "rule_list": {"sources": 8, "graph_facts": 0, "inventory": 0, "axioms": 0,
+                  "rules": 4, "expand": False, "prop": False, "infer": False,
+                  "budget": 16000},
+    "emergency": {"sources": 12, "graph_facts": 3, "inventory": 3, "axioms": 1,
+                  "rules": 1, "expand": True, "prop": False, "infer": False,
+                  "budget": 12000},
+    "rule": {"sources": 8, "graph_facts": 1, "inventory": 2, "axioms": 1,
+             "rules": 4, "expand": False, "prop": False, "infer": True,
+             "budget": 9000},
+    "count": {"sources": 8, "graph_facts": 2, "inventory": 3, "axioms": 0,
+              "rules": 1, "expand": False, "prop": True, "infer": False,
+              "budget": 7000},
+    "list": {"sources": 10, "graph_facts": 5, "inventory": 3, "axioms": 1,
+             "rules": 1, "expand": True, "prop": False, "infer": True,
+             "budget": 12000},
+    "definition": {"sources": 8, "graph_facts": 1, "inventory": 2, "axioms": 2,
+                   "rules": 1, "expand": False, "prop": False, "infer": False,
+                   "budget": 8000},
+    "lookup": {"sources": 10, "graph_facts": 5, "inventory": 3, "axioms": 2,
+               "rules": 1, "expand": True, "prop": False, "infer": True,
+               "budget": 12000},
+}
+
+
+def _question_intent(question: str) -> str:
+    q = question or ""
+    if _QA_INTENT_RULE_LIST.search(q) and not _QA_INTENT_EMERGENCY.search(q):
+        return "rule_list"
+    if _QA_INTENT_RULE.search(q) and not _QA_INTENT_EMERGENCY.search(q):
+        return "rule"
+    if _QA_INTENT_EMERGENCY.search(q):
+        return "emergency"
+    if _QA_INTENT_COUNT.search(q):
+        return "count"
+    if _QA_INTENT_LIST.search(q):
+        return "list"
+    if _QA_INTENT_DEFINITION.search(q):
+        return "definition"
+    return "lookup"
+
+
+def _intent_profile(question: str) -> tuple[str, dict]:
+    intent = _question_intent(question)
+    return intent, _INTENT_PROFILES[intent]
 
 
 class RetrievedSource(BaseModel):
@@ -712,6 +777,232 @@ def _axiom_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     return [s for _, _, s in hits[:MAX_AXIOM_SOURCES]]
 
 
+MAX_RULE_SOURCES = 6
+_RULE_OPERATOR_CN = {"LT": "小于", "LE": "小于等于", "EQ": "等于",
+                     "NE": "不等于", "GE": "大于等于", "GT": "大于"}
+
+
+def _rule_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
+    """业务规则 / 数据规则 / 推理规则 → QA 引用（ref_type=axiom，evidence_kind=rule）。
+
+    之前 QA 只注入对象属性公理，`business_rules`、`data_rules`、`ontology_rules`
+    完全没进检索，导致“某字段是否必填/某任务多久跑一次/有什么约束”类问题
+    永远命中不到规则。这里按问题词项 + 目标类/字段名匹配，规则类意图即使
+    词面弱也保底给出检索结论，避免模型编规则。
+    """
+    from app.infrastructure.database import DataRule, OntologyRule, Project
+
+    proj = db.query(Project).filter(Project.id == query.project_id).first()
+    if proj is None:
+        return []
+    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+    schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    question = query.question or ""
+    # 「规则/约束/字段/什么」这类泛词几乎出现在每条规则里，参与打分会让所有规则都命中
+    _RULE_STOP = {"规则", "约束", "字段", "什么", "哪些", "哪个", "怎么", "如何",
+                  "是否", "可以", "需要", "要求", "有没有", "有哪些", "一下",
+                  "标准", "校验", "范围", "多久", "执行", "一次"}
+    terms = [t for t in _question_terms(question)
+             if len(t) >= 2 and t not in _RULE_STOP]
+    term_set = set(terms)
+
+    def _score(text: str, anchors: list[str]) -> tuple[int, int]:
+        score = sum(1 for t in term_set if t in text)
+        anchor_hits = 0
+        for a in anchors:
+            a = str(a or "").strip()
+            if len(a) >= 2 and a in question:
+                score += 3
+                anchor_hits += 1
+        return score, anchor_hits
+
+    cands: list[tuple[int, int, RetrievedSource]] = []
+    order = 0
+    n_business = n_data = n_onto = 0
+
+    # 1) schema.business_rules（构建期从文档抽的业务约束/流程）
+    for r in schema.get("business_rules") or []:
+        if not isinstance(r, dict):
+            continue
+        n_business += 1
+        statement = str(r.get("statement") or "").strip()
+        evidence = str(r.get("evidence") or "").strip()
+        kind = str(r.get("kind") or "规则").strip()
+        if not statement:
+            continue
+        text = f"{statement} {evidence}"
+        sc, _anchors = _score(text, [])
+        if sc <= 0:
+            continue
+        quote = f"【业务{kind}】{statement}"
+        if evidence and evidence != statement:
+            quote += f"\n证据：{evidence[:240]}"
+        cands.append((-(sc + 2), order, RetrievedSource(
+            doc_file="业务规则（文档抽取）", quote=quote, ref_type="axiom",
+            score=round(min(0.98, 0.86 + sc * 0.01), 4),
+            evidence_kind="rule")))
+        order += 1
+
+    # 2) data_rules（REQUIRED/ENUM/RANGE/FORMAT 列级规则）
+    _data_rows = (db.query(DataRule)
+                  .filter(DataRule.project_id == query.project_id,
+                          DataRule.status != "disabled").all())
+    n_data = len(_data_rows)
+    for r in _data_rows:
+        cls = str(r.target_class or "").strip()
+        col = str(r.target_column or "").strip()
+        typ = str(r.rule_type or "").upper()
+        if not col:
+            continue
+        if typ == "REQUIRED":
+            body = f"字段「{col}」必填，不能为空"
+        elif typ == "ENUM":
+            body = f"字段「{col}」取值必须是：{r.value or '（未列枚举）'}"
+        elif typ == "RANGE":
+            body = (f"字段「{col}」必须{_RULE_OPERATOR_CN.get(str(r.operator or ''), '满足')}"
+                    f" {r.value}")
+        elif typ == "FORMAT":
+            body = f"字段「{col}」必须符合格式：{r.value or '（未列格式）'}"
+        else:
+            body = f"字段「{col}」规则：{r.value or typ}"
+        target = f"{cls}.{col}" if cls else col
+        quote = f"【数据规则】{target}：{body}"
+        if r.failure_message and r.failure_message not in quote:
+            quote += f"（校验提示：{r.failure_message}）"
+        sc, _anchors = _score(quote + " " + cls + " " + col, [col, cls])
+        if sc < 2 and _anchors == 0:
+            continue
+        cands.append((-(sc + 3), order, RetrievedSource(
+            doc_file="数据规则（列级校验）", quote=quote, ref_type="axiom",
+            score=round(min(0.98, 0.86 + sc * 0.01), 4),
+            evidence_kind="rule")))
+        order += 1
+
+    # 3) ontology_rules（IF … THEN … 推理规则）
+    _onto_rows = (db.query(OntologyRule)
+                  .filter(OntologyRule.project_id == query.project_id,
+                          OntologyRule.enabled.is_(True)).all())
+    n_onto = len(_onto_rows)
+    for r in _onto_rows:
+        quote = (f"【推理规则】{r.name}：若「{r.if_subject_class}」"
+                 f"—[{r.if_predicate}]→「{r.if_object_class}」，"
+                 f"则推断「{r.then_predicate}」")
+        anchors = [r.if_subject_class, r.if_predicate, r.if_object_class,
+                   r.then_predicate, r.name]
+        sc, _anchors = _score(quote, anchors)
+        if _anchors == 0:
+            continue
+        cands.append((-(sc + 1), order, RetrievedSource(
+            doc_file="推理规则（产生式）", quote=quote, ref_type="axiom",
+            score=round(min(0.98, 0.86 + sc * 0.01), 4),
+            evidence_kind="rule")))
+        order += 1
+
+    if _question_intent(question) == "rule_list":
+        # 规则总览题：把当前项目所有规则条文按类型列出来，不能只回“有 N 条”
+        overview: list[RetrievedSource] = []
+        if n_business > 0:
+            lines = []
+            for r in (schema.get("business_rules") or []):
+                if isinstance(r, dict) and str(r.get("statement") or "").strip():
+                    lines.append(f"- {r['statement']}")
+            if lines:
+                overview.append(RetrievedSource(
+                    doc_file=f"业务规则（共 {len(lines)} 条）",
+                    quote="【业务规则清单】\n" + "\n".join(lines[:80]),
+                    ref_type="axiom", score=0.98, evidence_kind="rule"))
+        if _data_rows:
+            lines = []
+            for r in _data_rows:
+                cls = str(r.target_class or "").strip()
+                col = str(r.target_column or "").strip()
+                typ = str(r.rule_type or "").upper()
+                target = f"{cls}.{col}" if cls else col
+                if typ == "REQUIRED":
+                    body = "必填，不能为空"
+                elif typ == "ENUM":
+                    body = f"取值必须是：{r.value or '（未列枚举）'}"
+                elif typ == "RANGE":
+                    body = (f"必须{_RULE_OPERATOR_CN.get(str(r.operator or ''), '满足')}"
+                            f" {r.value}")
+                elif typ == "FORMAT":
+                    body = f"格式要求：{r.value or '（未列格式）'}"
+                else:
+                    body = f"{typ}：{r.value or ''}"
+                lines.append(f"- {target}：{body}")
+            overview.append(RetrievedSource(
+                doc_file=f"数据规则（共 {len(lines)} 条）",
+                quote="【数据规则清单】\n" + "\n".join(lines[:80]),
+                ref_type="axiom", score=0.98, evidence_kind="rule"))
+        if _onto_rows:
+            lines = [f"- {r.name}：若「{r.if_subject_class}」—[{r.if_predicate}]→"
+                     f"「{r.if_object_class}」，则推断「{r.then_predicate}」"
+                     for r in _onto_rows]
+            overview.append(RetrievedSource(
+                doc_file=f"推理规则（共 {len(lines)} 条）",
+                quote="【推理规则清单】\n" + "\n".join(lines[:80]),
+                ref_type="axiom", score=0.97, evidence_kind="rule"))
+        # 公理口径必须和项目页「公理 N 条」一致：UI 用 axiom_store.list_axioms，
+        # 不含每条关系的 domain/range（它们作为关系属性展示）。此前 QA 用
+        # _schema_axioms 把 24 个关系的 domain/range 也算进去，77 ≠ UI 39。
+        try:
+            from app.services.axiom_store import list_axioms as _list_axioms
+
+            _declared = _list_axioms(proj)
+        except Exception:  # noqa: BLE001
+            _declared = []
+        if _declared:
+            _kind_cn = {
+                "functional": "函数性（每个主体至多一个客体）",
+                "inverse_functional": "反函数性（每个客体至多被一个主体指向）",
+                "transitive": "可传递（A→B 且 B→C ⇒ A→C）",
+                "symmetric": "对称（A→B 则 B→A）",
+                "inverse_of": "互逆关系",
+                "subproperty_of": "子属性",
+                "disjoint_with": "类互斥",
+                "equivalent_classes": "类等价",
+                "subclass_of": "父子类层次",
+                "cardinality": "基数约束",
+            }
+            lines = []
+            for a in _declared:
+                kind = str(a.get("kind") or "")
+                desc = _kind_cn.get(kind, kind)
+                if a.get("predicate"):
+                    text = f"关系「{a['predicate']}」：{desc}"
+                elif a.get("predicates"):
+                    text = f"关系 {' / '.join(map(str, a['predicates']))}：{desc}"
+                elif a.get("classes"):
+                    text = f"类 {' / '.join(map(str, a['classes']))}：{desc}"
+                else:
+                    text = desc
+                lines.append(f"- {text}")
+            overview.append(RetrievedSource(
+                doc_file=f"已声明公理（共 {len(lines)} 条）",
+                quote="【已声明公理清单】\n" + "\n".join(lines[:80]),
+                ref_type="axiom", score=0.96, evidence_kind="rule"))
+        # 定义域/值域单独列，明确说明不计入上面的“公理”数字
+        _dr = [a for a in _schema_axioms(schema) if a.get("kind") in ("domain", "range")]
+        if _dr:
+            lines = [f"- {a['quote']}" for a in _dr]
+            overview.append(RetrievedSource(
+                doc_file=f"关系定义域/值域约束（共 {len(lines)} 条，不计入公理数）",
+                quote="【关系定义域/值域约束】\n" + "\n".join(lines[:80]),
+                ref_type="axiom", score=0.95, evidence_kind="rule"))
+        if overview:
+            return overview
+
+    if not cands and _question_intent(question) == "rule":
+        return [RetrievedSource(
+            doc_file="业务规则 / 数据规则", quote=(
+                f"没有检索到与该问题直接匹配的规则。当前项目共有业务规则 {n_business} 条、"
+                f"数据规则 {n_data} 条、推理规则 {n_onto} 条；"
+                "请指明具体对象/字段后重问。若回答需要规则依据，不要自行补规则。"),
+            ref_type="axiom", score=0.2, evidence_kind="rule")]
+    cands.sort(key=lambda x: (x[0], x[1]))
+    return [s for _, _, s in cands[:MAX_RULE_SOURCES]]
+
+
 def _graph_expand(db: Session, query: RetrievalQuery, seeds: list[Entity]) -> list[dict]:
     """图扩展：种子实体沿 relations 行表 BFS 1~2 跳，返回事实三元组。
 
@@ -850,12 +1141,73 @@ def _question_terms(question: str) -> list[str]:
     return [t for t in terms if not (t in seen or seen.add(t))]
 
 
-def _keyword_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
-    """路径 B 兜底：MySQL document_chunks 关键词打分（IDF 加权，向量空/弱时保底召回原文）。
+def _keyword_sources_indexed(query: RetrievalQuery, db: Session) -> list[RetrievedSource] | None:
+    """MySQL FULLTEXT(ngram) 关键词召回：返回 None 表示索引不可用，调用方回退旧扫描。"""
+    global _FT_INDEX_AVAILABLE
+    if _FT_INDEX_AVAILABLE is False:
+        return None
+    try:
+        if db.get_bind().dialect.name != "mysql":
+            _FT_INDEX_AVAILABLE = False
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    qtext = _keyword_query_text(query.question)
+    if not qtext:
+        return []
+    from sqlalchemy import text as sa_text
 
-    产品名等全文档高频词会被均权词频淹没目标段落，按 log(1 + N/df) 加权后
-    “投资范围”这类稀有且决定性的词项才能把正确切片顶进名额。
+    sql = sa_text(
+        "SELECT dc.id, dc.document_id, dc.chunk_index, dc.text, ud.filename, "
+        "       MATCH(dc.text) AGAINST (:q IN NATURAL LANGUAGE MODE) AS score "
+        "FROM document_chunks dc "
+        "JOIN uploaded_documents ud ON ud.id = dc.document_id "
+        "WHERE ud.project_id = :pid AND ud.deleted_at IS NULL "
+        "  AND MATCH(dc.text) AGAINST (:q IN NATURAL LANGUAGE MODE) "
+        "ORDER BY score DESC LIMIT :lim"
+    )
+    try:
+        rows = db.execute(sql, {
+            "q": qtext, "pid": query.project_id,
+            "lim": min(max(query.top_k * 3, 20), 60),
+        }).mappings().all()
+    except Exception as e:  # noqa: BLE001 —— 索引未建/方言不支持：下次直接走旧扫描
+        _FT_INDEX_AVAILABLE = False
+        logger.warning(f"[retrieval] FULLTEXT 关键词索引不可用，回退扫描：{str(e)[:160]}")
+        return None
+    _FT_INDEX_AVAILABLE = True
+    out: list[RetrievedSource] = []
+    for i, r in enumerate(rows[: min(query.top_k, 12)]):
+        out.append(RetrievedSource(
+            doc_file=str(r.get("filename") or "未知来源"),
+            quote=_quote_clip(str(r.get("text") or "")),
+            ref_type="keyword_chunk",
+            # MATCH 分数跨度大，融合排序用名次分更稳定（与向量分同量级）
+            score=round(max(0.30, 0.95 - i * 0.03), 4),
+            source_document_id=int(r.get("document_id") or 0) or None,
+            evidence_kind="document",
+        ))
+    return out
+
+
+def _keyword_query_text(question: str) -> str:
+    """全文检索查询串：保留中英文实词，去掉标点/疑问词，控制长度。"""
+    import re
+    q = re.sub(r"[，。！？、；：,.!?;:（）()\[\]【】\"'“”‘’]", " ", question or "")
+    parts = re.findall(r"[A-Za-z0-9]{2,}|[\u4e00-\u9fff]{2,}", q)
+    text = " ".join(parts)
+    return text[:400]
+
+
+def _keyword_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
+    """路径 B 兜底：关键词召回原文切片。
+
+    优先用 MySQL FULLTEXT(ngram) 索引取 top-K；索引未建（SQLite/旧库）时回退
+    最多 5000 条切片的 IDF 加权扫描，保证兼容。
     """
+    indexed = _keyword_sources_indexed(query, db)
+    if indexed is not None:
+        return indexed
     import math
     from app.infrastructure.database import DocumentChunk, UploadedDocument
     terms = _question_terms(query.question)
@@ -1022,15 +1374,23 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
     sources: list[RetrievedSource] = []
     class_labels: list[str] = []
     axiom_hits: list[RetrievedSource] = []
+    rule_hits: list[RetrievedSource] = []
+    _intent, _profile = _intent_profile(query.question)
     if db is not None:
         # 类锚定枚举：词法优先（问题逐字含类名），未命中走 TBox 向量回退
         class_labels = _match_class_labels(db, query) if query.use_graph else []
         if class_labels:
             sources.extend(_class_inventory_sources(db, query, class_labels))
+        # 业务/数据/推理规则：规则意图保底 4 条，其他问题最多补 1 条
+        if _profile.get("rules", 0) > 0:
+            rule_hits = _rule_sources(query, db)
         # 已声明公理：问题命中约束涉及的类/关系名时注入（高信任，保留名额）
-        axiom_hits = _axiom_sources(query, db) if query.use_graph else []
-        seeds = _match_entities(db, query)
-        facts = _graph_expand(db, query, seeds) if query.use_graph else []
+        axiom_hits = (_axiom_sources(query, db)
+                      if query.use_graph and _profile["axioms"] > 0 else [])
+        facts: list[dict] = []
+        if query.use_graph and _profile["expand"]:
+            seeds = _match_entities(db, query)
+            facts = _graph_expand(db, query, seeds)
         # 结构边（instance_of/subclass_of）只表达成员关系，类清单引用已覆盖；
         # 挤在图事实名额里会把「访问/途经/包含」等真语义边和原文切片顶掉。
         _structural = {"instance_of", "subclass_of", "sub_class_of", "rdf:type",
@@ -1120,8 +1480,8 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
         vec_labels = _tbox_class_anchor(query, db)
         if vec_labels:
             sources.extend(_class_inventory_sources(db, query, vec_labels))
-    # 属性分布聚合：独立于类锚定的计数证据通道（349 修复）
-    if query.use_graph and db is not None:
+    # 属性分布聚合：计数/构成题才跑（349 修复）
+    if query.use_graph and db is not None and _profile["prop"]:
         sources.extend(_prop_distribution_sources(db, query))
     sources.extend(_vector_sources(query))
     # 关键词兜底始终参与融合（混合检索）：向量相似度对短段落/专有词弱的场景由
@@ -1152,9 +1512,8 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
     # 枚举问题的决定性证据；全图计数类问题（"总共有多少实例"）依赖概览入选
     # 应急/预案问题优先保原文：压缩图事实名额、多给 2 条原文切片，否则「影响」
     # 和「处置步骤」常被分散到同一切片的两段、切片却被挤出引用列表（386 实测）。
-    emergency = bool(_EMERGENCY_RE.search(query.question or ""))
-    graph_cap = 3 if emergency else MAX_GRAPH_FACTS
-    source_cap = MAX_SOURCES + 2 if emergency else MAX_SOURCES
+    graph_cap = _profile["graph_facts"]
+    source_cap = _profile["sources"]
     # 原文切片保底名额（2026-12-05）：此前「类清单 3 + 公理 2 + 图事实 5」正好
     # 占满 10 条，text_hits 排在最后被整段截掉——拓扑/架构题因此拿不到原文，
     # 本体增强反而答不过纯 RAG（386 CQ467/CQ475 实测）。现在先留够原文再排图源。
@@ -1162,14 +1521,24 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
     text_reserve = max(4, source_cap // 2)
     text_keep = min(len(text_pool), text_reserve)
     graph_budget = max(0, source_cap - text_keep)
-    graph_ordered = (_dedup(inventory)[:2] + _dedup(graph_facts)[:graph_cap]
-                     + axiom_hits[:1])
+    _rule_part = _dedup(rule_hits)[:_profile.get("rules", 0)]
+    if _intent == "rule":
+        # 规则题：规则引用先占名额，避免被类清单/图事实挤掉
+        graph_ordered = (_rule_part
+                         + _dedup(inventory)[:_profile["inventory"]]
+                         + _dedup(graph_facts)[:graph_cap]
+                         + axiom_hits[:_profile["axioms"]])
+    else:
+        graph_ordered = (_dedup(inventory)[:_profile["inventory"]]
+                         + _rule_part
+                         + _dedup(graph_facts)[:graph_cap]
+                         + axiom_hits[:_profile["axioms"]])
     graph_taken = graph_ordered[:graph_budget]
     result = graph_taken + text_pool[:source_cap - len(graph_taken)]
     # 语义推理引用垫底补充（不与事实混排）：
     # 推理引用有保留名额——事实满额时压缩事实到 8 条，保证层级/归属类问题
     # 能拿到推理证据；事实不足时推理最多补 MAX_INFERRED_SOURCES 条
-    if db is not None and query.use_inferred:
+    if db is not None and query.use_inferred and _profile["infer"]:
         try:
             inferred = _inference_sources(query, db)
         except Exception as e:
@@ -1203,6 +1572,11 @@ _QA_SYSTEM_PROMPT = """你是一位熟悉这套业务系统的数据分析同事
 
 【应急处置类问题】
 用户问应急预案、影响、处置/救治步骤时：先用一句话明确「影响」，再按资料原文顺序列处置/救治步骤，步骤要带编号和关键操作；资料里某段步骤缺失时，明确说明缺哪一段，不要把其他预案的步骤套过来。
+
+【业务规则 / 数据规则】
+引用标为「业务规则」「数据规则」「推理规则」时，按其原文回答（必填、枚举、阈值、执行频率、约束等）；规则里没有的细节不要自行补充，也不要把业务规则当成已发生的业务事实。
+引用是「规则清单」时，逐条列出具体规则（可按业务/数据/推理/结构公理分组），不要只回答“有 N 条”。
+「已声明公理」的条数以引用里的数字为准；「关系定义域/值域约束」是关系属性，不计入公理数，回答时不要把它们加到公理总数里。
 
 【语义推理引用】
 来自公理/规则推导的结论可用于归属、层级类问题，表述成"根据语义推导"，和文档原文区分开。
@@ -1256,12 +1630,13 @@ def _build_user_prompt(question: str, sources: list[RetrievedSource]) -> str:
     应急/预案类问题的原文切片改用「影响 + 处置步骤」摘录，并放宽到 2600 字符，
     避免步骤段被头部截断吃掉。
     """
-    budget = MAX_QA_CONTEXT_CHARS
-    emergency = bool(_EMERGENCY_RE.search(question or ""))
+    _intent, _profile = _intent_profile(question)
+    budget = _profile["budget"]
+    emergency = _intent == "emergency"
     lines: list[str] = []
     for i, s in enumerate(sources):
         is_text = s.ref_type not in ("graph_edge", "graph_node", "axiom")
-        cap = 1100 if is_text else 2400
+        cap = 1100 if is_text else (4000 if s.evidence_kind == "rule" else 2400)
         quote = str(s.quote or "")
         if emergency and is_text:
             excerpt = _emergency_excerpt(quote, 2600)

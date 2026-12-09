@@ -383,11 +383,36 @@ export default function McpConsolePage() {
         disconnect();
         try {
             await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {} }, authToken);
-            const result = await rpc('tools/list', {}, authToken);
-            const list = (result?.tools as McpToolSpec[]) ?? [];
+            // 连接后同时拉工具和资源：之前只拉 tools/list，资源页还得手动点刷新
+            const [toolResult, resourceResult] = await Promise.all([
+                rpc('tools/list', {}, authToken),
+                rpc('resources/list', {}, authToken).catch(() => null),
+            ]);
+            const list = (toolResult?.tools as McpToolSpec[]) ?? [];
+            const resList = (resourceResult?.resources as McpResourceSpec[]) ?? [];
             setTools(list);
+            setResources(resList);
             setConnected(true);
-            message.success(`已连接：${list.length} 个工具`);
+            // 自动读取第一个资源（通常是图谱概览），内容无需再手点
+            if (resList.length > 0) {
+                const first = resList[0];
+                setSelectedResource(first);
+                setResourceText(null);
+                try {
+                    const read = await rpc('resources/read', { uri: first.uri }, authToken);
+                    const contents = (read?.contents as { text?: string }[]) ?? [];
+                    setResourceText({
+                        ok: true,
+                        text: contents.map(c => c.text ?? '').join('\n') || JSON.stringify(read, null, 2),
+                    });
+                } catch {
+                    setResourceText(null);
+                }
+            } else {
+                setSelectedResource(null);
+                setResourceText(null);
+            }
+            message.success(`已连接：${list.length} 个工具、${resList.length} 个资源`);
         } catch (e) {
             setConnected(false);
             const msg = e instanceof McpRpcError ? `RPC ${e.code}: ${e.message}` : String(e);

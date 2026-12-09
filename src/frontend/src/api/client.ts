@@ -34,9 +34,31 @@ const apiClient = axios.create({
     timeout: 120_000,
 });
 
-// 请求拦截器 - 添加认证token
+// 请求拦截器 - 添加认证token；临期先静默续期，避免整页请求一起打 401
+function accessTokenExpiresWithin(ms: number): boolean {
+    const token = localStorage.getItem('access_token');
+    if (!token) return false;
+    try {
+        const payload = JSON.parse(atob(token.split('.')[1] || ''));
+        const exp = Number(payload?.exp || 0) * 1000;
+        return !!exp && exp - Date.now() <= ms;
+    } catch {
+        return false;
+    }
+}
+
 apiClient.interceptors.request.use(
-    (config) => {
+    async (config) => {
+        const url = String(config.url || '');
+        // 距过期不足 2 分钟且不是鉴权接口：先单飞刷新，再带着新 token 发请求。
+        // 否则页面一挂载多个请求会同时 401，控制台刷一串 Unauthorized。
+        if (!url.includes('/api/auth/') && accessTokenExpiresWithin(2 * 60_000)) {
+            try {
+                await refreshSessionOnce();
+            } catch {
+                /* 续期失败交给响应拦截器的 401 兜底 */
+            }
+        }
         const token = localStorage.getItem('access_token');
         if (token) {
             config.headers.Authorization = `Bearer ${token}`;
