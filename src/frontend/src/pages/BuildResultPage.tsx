@@ -21,12 +21,16 @@ import {
 
 import { pipelineApi } from '../api/pipeline';
 import { projectsApi } from '../api/projects';
+import dataOntologyApi from '../api/dataOntology';
+import StructuredResultPage from '../features/data-ontology/StructuredResultPage';
 import { PROJECT_STATUS } from '../shared/projectStatus';
 import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../shared/treeKey';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
 import { useBuilderStore } from '../features/builder/store';
 import D3ForceGraph, { spacingLabel } from '../components/OntologyGraph/D3ForceGraph';
 import DetailDrawer from '../features/graph-explorer/DetailDrawer';
+// 图谱页外观（台面 / 左栏面板 / 玻璃按钮 / 间距滑杆 / 画布提示）与结构化图谱页共用一份样式
+import '../features/graph-explorer/assetGraph.css';
 import Navbar from '../components/Layout/Navbar';
 import WorkspaceSkeleton from '../components/Layout/WorkspaceSkeleton';
 import EmptyState from '../components/EmptyState';
@@ -48,7 +52,35 @@ const AP_STATS = [
 const fmtDate = (v?: string | null) =>
     v ? new Date(v).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }) : '';
 
+/**
+ * 构建结果页入口：结构化项目走数据本体图谱页，其余走文档本体的图谱/构建结果。
+ * 两者 URL 相同（`/projects/:id/result?tab=graph`）——用户从项目详情点「查看图谱」
+ * 时不用关心这个项目是哪一类本体。
+ */
 const BuildResultPage: React.FC = () => {
+    const { projectId } = useParams<{ projectId: string }>();
+    const pid = Number(projectId);
+    const [structuredReady, setStructuredReady] = useState<boolean | null>(null);
+
+    useEffect(() => {
+        let alive = true;
+        dataOntologyApi
+            .getStatus(pid)
+            .then((value) => {
+                if (alive) setStructuredReady(!!value?.has_sources && !!value?.ready);
+            })
+            .catch(() => {
+                if (alive) setStructuredReady(false);
+            });
+        return () => { alive = false; };
+    }, [pid]);
+
+    if (structuredReady === null) return <WorkspaceSkeleton breadcrumbs={[{ title: '构建结果' }]} />;
+    if (structuredReady) return <StructuredResultPage />;
+    return <DocBuildResultPage />;
+};
+
+const DocBuildResultPage: React.FC = () => {
     const { projectId } = useParams<{ projectId: string }>();
     const navigate = useNavigate();
     const pid = Number(projectId);
@@ -307,212 +339,6 @@ const BuildResultPage: React.FC = () => {
         <div className="h-full flex flex-col app-canvas">
             <Navbar breadcrumbs={breadcrumbs} />
             <div className="asset-workspace flex-1 flex relative overflow-hidden m-4 sm:m-5 min-h-0">
-                <style>{`
-                    /* ── 外壳：与资产详情页完全同一套 ──
-                       内容区不整屏铺深色（会和浅色侧栏/顶栏硬切一刀），而是四边内缩、
-                       做成一块圆角深色"台面"压在浅色底图上 */
-                    .asset-workspace {
-                        border-radius: 16px;
-                        background: #0F1420;
-                        border: 1px solid rgba(15, 23, 42, 0.22);
-                        box-shadow:
-                            0 28px 60px -34px rgba(15, 23, 42, 0.62),
-                            0 8px 18px -12px rgba(15, 23, 42, 0.28),
-                            inset 0 1px 0 rgba(255, 255, 255, 0.06);
-                    }
-                    /* 左栏信息面板：画布里浮起的一层——比画布抬一档的冷海军蓝 +
-                       左上蓝 / 右下紫两团柔光。不用点阵一类的颗粒肌理（深底上一密就显脏） */
-                    .asset-panel {
-                        border-radius: 16px;
-                        border: 1px solid rgba(255, 255, 255, 0.085);
-                        background-image:
-                            radial-gradient(460px 280px at -10% -8%, rgba(91, 141, 239, 0.28), transparent 70%),
-                            radial-gradient(460px 320px at 112% 116%, rgba(139, 92, 246, 0.20), transparent 72%),
-                            linear-gradient(165deg, #1E2740 0%, #182035 55%, #151D2F 100%);
-                        box-shadow:
-                            inset 0 1px 0 rgba(255, 255, 255, 0.10),
-                            0 26px 50px -32px rgba(0, 0, 0, 0.85),
-                            0 2px 6px rgba(0, 0, 0, 0.35);
-                        overflow: hidden;
-                    }
-                    /* 段落标题前的短彩条（面板装饰语言：彩条 + 发光圆点 + 彩色等宽数字） */
-                    .ap-mark {
-                        width: 3px;
-                        height: 13px;
-                        border-radius: 999px;
-                        background: linear-gradient(180deg, #5B8DEF 0%, #8B5CF6 100%);
-                        flex-shrink: 0;
-                    }
-                    /* 工具条按钮统一成「深色玻璃」：
-                       透明底 + 冷灰描边 + 浅灰字，hover 才亮到品牌蓝 */
-                    .ap-ghost.ant-btn,
-                    .ap-tool.ant-btn {
-                        display: inline-flex;
-                        align-items: center;
-                        gap: 6px;
-                        border-radius: 8px;
-                        background: rgba(19, 26, 42, 0.55) !important;
-                        border-color: #24304A !important;
-                        color: #C6CEDF !important;
-                        font-size: 12.5px;
-                    }
-                    .ap-ghost.ant-btn { height: 32px; padding: 0 12px; }
-                    .ap-tool.ant-btn { height: 30px; padding: 0 10px; }
-                    .ap-ghost.ant-btn:hover,
-                    .ap-tool.ant-btn:hover,
-                    .ap-ghost.ant-btn:focus-visible,
-                    .ap-tool.ant-btn:focus-visible {
-                        background: rgba(91, 141, 239, 0.14) !important;
-                        border-color: rgba(91, 141, 239, 0.55) !important;
-                        color: #E6EAF2 !important;
-                    }
-                    /* 「列表」开着时保持选中态——纯开关看不出开没开 */
-                    .ap-tool-on.ant-btn,
-                    .ap-tool-on.ant-btn:hover {
-                        background: rgba(91, 141, 239, 0.20) !important;
-                        border-color: rgba(91, 141, 239, 0.50) !important;
-                        color: #C9D8FF !important;
-                    }
-                    /* 列表头部两个图标按钮 */
-                    .ap-icon-btn.ant-btn { color: #8B94AB !important; }
-                    .ap-icon-btn.ant-btn:hover,
-                    .ap-icon-btn.ant-btn:focus-visible {
-                        color: #C9D8FF !important;
-                        background: rgba(91, 141, 239, 0.14) !important;
-                    }
-                    /* 搜索框：默认白底输入框压在深色列表头上太跳，换成半透明冷色 */
-                    .asset-inst-search.ant-input-affix-wrapper {
-                        background: rgba(255, 255, 255, 0.05) !important;
-                        border-color: rgba(255, 255, 255, 0.10) !important;
-                        border-radius: 8px;
-                    }
-                    .asset-inst-search.ant-input-affix-wrapper:hover,
-                    .asset-inst-search.ant-input-affix-wrapper-focused {
-                        background: rgba(255, 255, 255, 0.07) !important;
-                        border-color: rgba(91, 141, 239, 0.55) !important;
-                        box-shadow: none !important;
-                    }
-                    .asset-inst-search .ant-input { background: transparent !important; color: #E6EAF2 !important; }
-                    .asset-inst-search .ant-input::placeholder { color: #6E7B99 !important; }
-                    .asset-inst-search .ant-input-clear-icon { color: #6E7B99; }
-                    /* 工具条里的节点间距滑杆：4px 轨道 + 12px 亮面滑钮。
-                       1) 选择器写成 input[type="range"].ap-range——index.css 里全局
-                          input[type="range"]{width:100%;height:8px} 特异性更高，只用 .ap-range 会被压掉；
-                       2) 元素本身 16px 高、轨道 4px：元素盒子太矮时滑钮会被压到偏低的位置；
-                       3) 轨道"已填充"的渐变由行内 CSS 变量 --ap-range-fill 传进来 */
-                    input[type="range"].ap-range {
-                        width: 116px;
-                        height: 16px;
-                        background: transparent;
-                        -webkit-appearance: none;
-                        appearance: none;
-                        outline: none;
-                        cursor: pointer;
-                    }
-                    input[type="range"].ap-range::-webkit-slider-runnable-track {
-                        height: 4px;
-                        border-radius: 999px;
-                        background: var(--ap-range-fill, #24304A);
-                    }
-                    input[type="range"].ap-range::-moz-range-track {
-                        height: 4px;
-                        border-radius: 999px;
-                        background: var(--ap-range-fill, #24304A);
-                    }
-                    input[type="range"].ap-range::-webkit-slider-thumb {
-                        -webkit-appearance: none;
-                        appearance: none;
-                        box-sizing: border-box;
-                        width: 12px;
-                        height: 12px;
-                        /* (12 - 4) / -2 = -4：让滑钮正好压在轨道中线上 */
-                        margin-top: -4px;
-                        border-radius: 50%;
-                        background: linear-gradient(150deg, #7FB2FF 0%, #8B5CF6 100%);
-                        border: 1.5px solid #0F1420;
-                        box-shadow:
-                            0 0 0 1px rgba(139, 92, 246, 0.55),
-                            0 0 9px rgba(91, 141, 239, 0.70),
-                            inset 0 1px 1px rgba(255, 255, 255, 0.55);
-                        cursor: pointer;
-                        transition: box-shadow 0.18s ease, transform 0.18s ease;
-                    }
-                    input[type="range"].ap-range::-webkit-slider-thumb:hover {
-                        transform: scale(1.08);
-                        box-shadow:
-                            0 0 0 1px rgba(139, 92, 246, 0.85),
-                            0 0 13px rgba(91, 141, 239, 0.90),
-                            inset 0 1px 1px rgba(255, 255, 255, 0.55);
-                    }
-                    input[type="range"].ap-range::-moz-range-thumb {
-                        box-sizing: border-box;
-                        width: 12px;
-                        height: 12px;
-                        border-radius: 50%;
-                        background: linear-gradient(150deg, #7FB2FF 0%, #8B5CF6 100%);
-                        border: 1.5px solid #0F1420;
-                        box-shadow:
-                            0 0 0 1px rgba(139, 92, 246, 0.55),
-                            0 0 9px rgba(91, 141, 239, 0.70),
-                            inset 0 1px 1px rgba(255, 255, 255, 0.55);
-                        cursor: pointer;
-                    }
-                    /* ── 列表树（逐项对齐 antd v5 的默认值）──
-                       1) treenode 是 align-items: flex-start —— 箭头贴在行顶；
-                       2) 图标容器固定 24×24、vertical-align: top —— 12px 圆点被顶高、还和文字拉开距离；
-                       3) hover / 选中态的文字色取 colorText（近黑）—— 深底上等于把字擦掉 */
-                    .asset-inst-tree, .asset-inst-tree .ant-tree-list, .asset-inst-tree .ant-tree-list-holder,
-                    .asset-inst-tree .ant-tree-list-holder-inner { background: transparent !important; }
-                    .asset-inst-tree .ant-tree-treenode { align-items: center; padding: 2px 0; color: #E6EAF2; }
-                    .asset-inst-tree .ant-tree-switcher {
-                        width: 18px;
-                        height: auto;
-                        align-self: stretch;
-                        display: flex;
-                        align-items: center;
-                        justify-content: center;
-                        margin-inline-end: 0;
-                        color: #6E7B99;
-                    }
-                    .asset-inst-tree .ant-tree-node-content-wrapper {
-                        display: flex;
-                        align-items: center;
-                        gap: 6px;
-                        min-height: 26px;
-                        padding: 2px 6px;
-                        line-height: 20px;
-                        color: #E6EAF2;
-                        min-width: 0;
-                    }
-                    .asset-inst-tree .ant-tree-node-content-wrapper:hover {
-                        background: rgba(91, 141, 239, 0.15) !important;
-                        color: #E6EAF2 !important;
-                        border-radius: 6px;
-                    }
-                    .asset-inst-tree .ant-tree-node-content-wrapper-selected,
-                    .asset-inst-tree .ant-tree-node-selected {
-                        background: rgba(91, 141, 239, 0.28) !important;
-                        color: #E6EAF2 !important;
-                    }
-                    .asset-inst-tree .ant-tree-node-content-wrapper .ant-tree-iconEle {
-                        width: 12px !important;
-                        height: 12px !important;
-                        line-height: 12px !important;
-                        display: flex !important;
-                        align-items: center;
-                        justify-content: center;
-                        vertical-align: middle;
-                        flex: none;
-                    }
-                    .asset-inst-tree .ant-tree-iconEle > span { margin-right: 0 !important; }
-                    .asset-inst-tree .ant-tree-title {
-                        flex: 1 1 auto;
-                        min-width: 0;
-                        overflow: hidden;
-                        text-overflow: ellipsis;
-                        white-space: nowrap;
-                    }
-                `}</style>
 
                 {/* ── 左栏：项目身份 + 结构概览 + 图例 + 操作 ──
                     原来这些（除了图例）挤在页面顶部一张白卡里，和深色画布硬切成两块；

@@ -134,6 +134,12 @@ interface D3ForceGraphProps {
     /** 受控的间距值：传了就以它为准（配套 onSpacingChange），不传则组件内部自持 */
     spacing?: number;
     onSpacingChange?: (value: number) => void;
+    /**
+     * 节点标签截断长度（2026-12-11）：默认类 6 字 / 其它 5 字，是文档本体那张图定的口径
+     * （类名都短）。结构化数据本体的节点名是「平均客户关系时长（天）」这类长名词，
+     * 5 个字只剩前缀，故由调用方放大；不传保持原样，文档链路不受影响
+     */
+    labelMaxLength?: number;
 }
 
 const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
@@ -153,6 +159,7 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
     spacingControl = 'card',
     spacing,
     onSpacingChange,
+    labelMaxLength,
     theme = 'light'
 }) => {
     const T = theme === 'dark' ? DARK_THEME : LIGHT_THEME;
@@ -420,7 +427,7 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
             .style("font-weight", isClass ? "600" : "500")
             .style("pointer-events", "none")
             .style("opacity", animate ? 0 : 1)
-            .text(truncateLabel(label, isClass ? 6 : 5));
+            .text(truncateLabel(label, labelMaxLength ?? (isClass ? 6 : 5)));
         if (animate) {
             labelText.transition().delay(150).duration(300).style("opacity", 1);
         }
@@ -457,7 +464,7 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
                 badge.transition().delay(200).duration(300).style("opacity", 1);
             }
         }
-    }, [highlightNodeId, getNodeColors, theme, uid, nodeShadowOn, nodes.length]);
+    }, [highlightNodeId, getNodeColors, theme, uid, nodeShadowOn, nodes.length, labelMaxLength]);
 
     const renderGraph = useCallback(() => {
         if (!svgRef.current || nodes.length === 0) return;

@@ -211,6 +211,28 @@ def _save_failed_history(db: Session, project_id: int, user_id: int | None,
         db.rollback()
 
 
+def _save_stopped_history(db: Session, project_id: int, user_id: int | None,
+                          question: str, partial: str,
+                          conversation_id: str | None = None) -> None:
+    """用户中途「停止生成」也要留一条会话痕迹（2026-12-11）。
+
+    原来只有流跑完才落库：点了停止 → 这次问答在左侧历史里彻底消失，
+    用户以为"新建的对话结束了也没进历史"。这里把已产出的部分答案存下来，
+    status=stopped，回看时能看见问到哪一步。
+    """
+    try:
+        db.add(QaHistory(project_id=project_id, user_id=user_id,
+                         conversation_id=conversation_id,
+                         question=question[:2000],
+                         answer=(partial or "")[:20000] or None,
+                         sources=None, status="stopped",
+                         error="用户已停止生成"))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 —— 记录失败不掩盖原异常
+        logger.warning(f"[qa] 停止痕迹落库失败：{exc}")
+        db.rollback()
+
+
 def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -255,6 +277,12 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
             "history_id": hist.id,
             "conversation_id": conversation_id,
         })
+    except GeneratorExit:
+        # 客户端断开（点了停止 / 关页面）：流式生成器被 close，走不到上面的落库。
+        # 已产出的内容按 stopped 记一条，会话才不会凭空消失。
+        _save_stopped_history(db, project_id, user.id, question,
+                              "".join(answer_parts), conversation_id=conversation_id)
+        raise
     except Exception as e:  # SSE 已发出 200，只能以 error 事件收尾
         logger.error(f"[qa] SSE 流失败：{e}")
         _save_failed_history(db, project_id, user.id, question, str(e),
@@ -482,11 +510,77 @@ def qa_conversation_detail(
                 "model": r.model,
                 "latency_ms": r.latency_ms,
                 "confidence": float(r.confidence) if r.confidence is not None else None,
+                "status": r.status,
+                # 结构化问答的步骤 / SQL / 结果表：回看时按原来的答案卡渲染（R46）
+                "structured": getattr(r, "structured", None),
                 "created_at": r.created_at.isoformat() if r.created_at else None,
             }
             for r in rows
         ],
     }
+
+
+class QaTurnRequest(BaseModel):
+    """外部链路的问答轮次（结构化数据本体问答走这个入口落历史）。"""
+
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_LEN)
+    answer: str | None = None
+    conversation_id: str | None = None
+    sources: list[dict] = Field(default_factory=list)
+    model: str | None = None
+    # 前端拿到的耗时是浮点（毫秒可带小数），这里放宽再取整：原来写 int 会被 pydantic
+    # 判成 422，整条轮次静默丢库（"问完了历史里没有"就是这个原因）
+    latency_ms: float | None = None
+    kind: str | None = None
+    # ok：正常完成；stopped：用户中途停止生成（R45，会话照样留在历史里）
+    status: str = Field(default="ok", pattern="^(ok|stopped)$")
+    # 结构化问答的整包结果（步骤 / SQL / 结果表）：回看时答案卡原样渲染（R46）
+    structured: dict | None = None
+
+
+@router.post("/{project_id}/qa/turns")
+def qa_record_turn(
+    project_id: int,
+    body: QaTurnRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_module("qa")),
+):
+    """记录一条由其它链路算出的问答轮次（2026-12-11）。
+
+    结构化数据本体问答不走 /qa 的 SSE，答案本来只落 data_query_history，
+    左侧「历史问答」列表读的是 QaHistory，于是问完就"消失"了（用户反馈）。
+    这里给一个显式落库入口：同一 conversation_id 的多轮仍归同一个会话。
+    """
+    _ensure_qa_access(db, project_id, user)
+    question = body.question.strip()
+    if not question:
+        raise APIError("问题不能为空", code="QA_EMPTY_QUESTION", http_status=400)
+    conversation_id = body.conversation_id or str(uuid.uuid4())
+    if len(conversation_id) > 36 or not all(
+            c.isalnum() or c == "-" for c in conversation_id):
+        raise APIError("conversation_id 格式非法", code="QA_BAD_CONVERSATION",
+                       http_status=400)
+    hist = QaHistory(
+        project_id=project_id,
+        user_id=user.id,
+        conversation_id=conversation_id,
+        question=question[:2000],
+        answer=(body.answer or "")[:20000] or None,
+        sources=body.sources or [],
+        model=(body.model or "数据本体")[:100],
+        latency_ms=int(body.latency_ms) if body.latency_ms is not None else None,
+        status="stopped" if body.status == "stopped" else "ok",
+        error="用户已停止生成" if body.status == "stopped" else None,
+        structured=body.structured,
+    )
+    db.add(hist)
+    db.commit()
+    db.refresh(hist)
+    log_action(db, user.id, "qa.turn.record", resource_type="project",
+               resource_id=str(project_id),
+               detail={"conversation_id": conversation_id, "kind": body.kind})
+    db.commit()
+    return {"history_id": hist.id, "conversation_id": conversation_id}
 
 
 @router.delete("/{project_id}/qa/conversations/{conversation_id}")

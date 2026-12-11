@@ -25,6 +25,7 @@ celery_app = Celery(
         "app.tasks.pipeline_tasks",  # 一键构建管线（extract 队列；新手简化 2026-11）
         "app.tasks.rdf_tasks",      # M4：outbox→Oxigraph 命名图（rdf 队列，唯一写者）
         "app.tasks.evolution_tasks",  # O3-B16：QA 失败轨迹定时进化分析
+        "app.data_ontology.tasks",  # R40：结构化数据本体编译（data_semantic 队列）
     ],
 )
 
@@ -35,6 +36,7 @@ celery_app.conf.update(
         Queue("extract"),
         Queue("graph"),
         Queue("rdf"),
+        Queue("data_semantic"),
     ),
     task_routes={
         "app.tasks.parse_tasks.*": {"queue": "parse"},
@@ -42,6 +44,7 @@ celery_app.conf.update(
         "app.tasks.pipeline_tasks.*": {"queue": "extract"},
         "app.tasks.graph_tasks.*": {"queue": "graph"},
         "app.tasks.rdf_tasks.*": {"queue": "rdf"},
+        "app.data_ontology.tasks.*": {"queue": "data_semantic"},
     },
     task_default_queue="graph",
     # 可靠性：API/worker 重启任务不丢（01 §9 验收指标）

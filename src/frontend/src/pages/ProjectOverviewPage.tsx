@@ -26,6 +26,9 @@ import { useBuilderStore } from '../features/builder/store';
 import type { ProjectData } from '../types/ontology';
 import Navbar from '../components/Layout/Navbar';
 import PageScroll from '../components/Layout/PageScroll';
+import StructuredOntologyPanel from '../features/data-ontology/StructuredOntologyPanel';
+import dataOntologyApi from '../api/dataOntology';
+import type { StructuredStatus } from '../api/dataOntology';
 
 const ProjectOverviewPage: React.FC = () => {
     const { projectId } = useParams<{ projectId: string }>();
@@ -54,6 +57,8 @@ const ProjectOverviewPage: React.FC = () => {
     const [skelBusy, setSkelBusy] = useState(false);
     const [saveSkelOpen, setSaveSkelOpen] = useState(false);
     const [saveSkelName, setSaveSkelName] = useState('');
+    // 结构化数据本体：该项目接过结构化数据源时，详情页直接展示本体内容
+    const [structuredStatus, setStructuredStatus] = useState<StructuredStatus | null>(null);
 
     const load = useCallback(async () => {
         if (!Number.isFinite(pid) || pid <= 0) return;
@@ -104,6 +109,21 @@ const ProjectOverviewPage: React.FC = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pid, loadProject]);
     useEffect(() => { load(); }, [load, pipelineSignal]);
+
+    // 这个项目有没有结构化数据本体（独立模块；未开通时接口 404，静默当作没有）
+    useEffect(() => {
+        let cancelled = false;
+        dataOntologyApi
+            .getStatus(pid)
+            .then((value) => { if (!cancelled) setStructuredStatus(value); })
+            .catch(() => { if (!cancelled) setStructuredStatus(null); });
+        return () => { cancelled = true; };
+    }, [pid, pipelineSignal]);
+
+    // 「只有数据本体、没有文档本体」的项目：文档构建那几块（管线/文档/结果/骨架）对它全是空的，
+    // 显示出来只会让人以为坏了，直接收起并给一句说明
+    const structuredOnly = !!structuredStatus?.has_sources
+        && !(summary?.schema?.classes_total ?? 0);
 
     // 上传后自动起构建（2026-11-23）：文档卡上传成功即调用 pipelineApi.run，
     // 这里把信号 +1 让进度面板立刻重查并订上 SSE——不需要用户再点「一键构建」，
@@ -572,7 +592,18 @@ const ProjectOverviewPage: React.FC = () => {
                                             // 和下面的转圈/空白叠在一起像多个 loading
                                             : <span className="tk-skel inline-block h-[18px] w-[150px] align-middle" />}
                                     </h1>
-                                    {projectReady && (
+                                    {projectReady && structuredOnly && (
+                                        /* 纯结构化项目没有文档构建生命周期，状态位改说本体：
+                                           否则会显示"待构建"，让人以为这个项目还没做过事 */
+                                        <Tag
+                                            className="!m-0 shrink-0"
+                                            color={structuredStatus?.ready ? 'green' : 'default'}
+                                            style={{ marginInlineEnd: 0 }}
+                                        >
+                                            {structuredStatus?.ready ? '数据本体已就绪' : '数据本体待构建'}
+                                        </Tag>
+                                    )}
+                                    {projectReady && !structuredOnly && (
                                         <Tag
                                             className="!m-0 shrink-0"
                                             style={{ ...statusChip(statusKey), marginInlineEnd: 0 }}
@@ -622,16 +653,26 @@ const ProjectOverviewPage: React.FC = () => {
                             </div>
                         </div>
                     </div>
-                    <PipelinePanel projectId={pid} signal={pipelineSignal}
-                                   onPipeStatus={handlePipeStatus}
-                                   published={summary?.is_published}
-                                   built={(summary?.schema.classes_total ?? 0) > 0}
-                                   onNavigate={(tab) => navigate(tab === 'reviews'
-                                       ? (isExpert ? `/projects/${pid}/reviews` : `/projects/${pid}/result`)
-                                       : `/projects/${pid}/${tab}`)} />
+                    {/* 数据本体板块（2026-12-11）：该项目接入过结构化数据源时，
+                        构建进度 / 图谱 / 术语 / 关系 / 指标直接在本页展示，
+                        不必再跳到「数据本体」独立页；文档本体的面板对该类项目是空的，
+                        见下方 structuredOnly 的隐藏逻辑。
+                        直接作为 .overview-stack 的子节点，外观与其它段一致（会被压平成同一张白面） */}
+                    {structuredStatus?.has_sources && (
+                        <StructuredOntologyPanel projectId={pid} onStatus={setStructuredStatus} />
+                    )}
+                    {!structuredOnly && (
+                        <PipelinePanel projectId={pid} signal={pipelineSignal}
+                                       onPipeStatus={handlePipeStatus}
+                                       published={summary?.is_published}
+                                       built={(summary?.schema.classes_total ?? 0) > 0}
+                                       onNavigate={(tab) => navigate(tab === 'reviews'
+                                           ? (isExpert ? `/projects/${pid}/reviews` : `/projects/${pid}/result`)
+                                           : `/projects/${pid}/${tab}`)} />
+                    )}
 
                     {/* R29：当前骨架（非专家模式）——项目引用的是骨架资产的应用快照 */}
-                    {projectReady && summary && (
+                    {!structuredOnly && projectReady && summary && (
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-[rgba(91,141,239,0.10)] px-5 pb-2.5 pt-0 text-[12.5px]">
                             <span className="shrink-0 text-[#8A94AB]">当前骨架</span>
                             {summary.skeleton ? (
@@ -743,29 +784,40 @@ const ProjectOverviewPage: React.FC = () => {
                         </div>
                     )}
 
-                    {/* 不再挂 onChanged：「解析告一段落」不改变构建产物，摘要由终态跃迁统一刷新；
-                        挂了只会在构建结束那一秒和终态刷新撞车，白拉一次 summary（2026-11-19）。
-                        onUploaded 不再跳转：2026-12-09 起任何流程都不自动跳专家模式，
-                        解析与构建进度就在本页进度面板看（此前上传完跳骨架编辑=专家页）。 */}
-                    <ProjectDocsCard projectId={pid} pipelineStage={pipeStage}
-                                     locked={docsLocked}
-                                     hasSchema={(summary?.schema.classes_total ?? 0) > 0}
-                                     schemaLocked={!!summary?.schema_locked}
-                                     allowUploadWhileStopping={pipelineStopping}
-                                     onChanged={bumpPipelineSignal} />
-
-                    {!building && summary && summary.schema.classes_total > 0 && (
+                    {!structuredOnly && (
                         <>
-                            <BuildResultsPanel projectId={pid} summary={summary}
-                                               publishedVersionNo={publishedVersionNo}
-                                               // 项目元数据还没回来时传 undefined：退回探测逻辑，避免误弹选择器
-                                               hasDomain={projectReady ? !!domainName : undefined}
-                                               onPublishedChange={() => { load(); loadProject(pid); }} />
-                            {/* 质量评估是独立板块：与构建结果平级；需 quality 模块授权才渲染 */}
-                            {qualityEnabled && (
-                                <QualityPanel projectId={pid} axiomTotal={summary.axioms?.total} />
+                            {/* 不再挂 onChanged：「解析告一段落」不改变构建产物，摘要由终态跃迁统一刷新；
+                                挂了只会在构建结束那一秒和终态刷新撞车，白拉一次 summary（2026-11-19）。
+                                onUploaded 不再跳转：2026-12-09 起任何流程都不自动跳专家模式，
+                                解析与构建进度就在本页进度面板看（此前上传完跳骨架编辑=专家页）。 */}
+                            <ProjectDocsCard projectId={pid} pipelineStage={pipeStage}
+                                             locked={docsLocked}
+                                             hasSchema={(summary?.schema.classes_total ?? 0) > 0}
+                                             schemaLocked={!!summary?.schema_locked}
+                                             allowUploadWhileStopping={pipelineStopping}
+                                             onChanged={bumpPipelineSignal} />
+
+                            {!building && summary && summary.schema.classes_total > 0 && (
+                                <>
+                                    <BuildResultsPanel projectId={pid} summary={summary}
+                                                       publishedVersionNo={publishedVersionNo}
+                                                       // 项目元数据还没回来时传 undefined：退回探测逻辑，避免误弹选择器
+                                                       hasDomain={projectReady ? !!domainName : undefined}
+                                                       onPublishedChange={() => { load(); loadProject(pid); }} />
+                                    {/* 质量评估是独立板块：与构建结果平级；需 quality 模块授权才渲染 */}
+                                    {qualityEnabled && (
+                                        <QualityPanel projectId={pid} axiomTotal={summary.axioms?.total} />
+                                    )}
+                                </>
                             )}
                         </>
+                    )}
+                    {structuredOnly && (
+                        <div className="px-5 py-3 text-[12px] text-[#8A94AB]">
+                            该项目是结构化数据本体项目：构建进度、图谱与本体内容见上方「数据本体」，
+                            问答请点右上角「去问答」（问答链路会自动选中数据本体）。
+                            需要文档本体时，可在「新建项目」里选择「从文档构建」。
+                        </div>
                     )}
                 </div>
             </PageScroll>

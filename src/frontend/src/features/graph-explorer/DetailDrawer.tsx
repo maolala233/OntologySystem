@@ -234,8 +234,11 @@ interface Props {
  * 详情抽屉的局部样式（2026-11-17）：把 antd 默认的「灰色带框表格 + 加粗黑标题」
  * 换成全站同一套语言——细线分段、彩条小标题、冷白底，和说明板 / 信息面板一致。
  * 抽屉本质是阅读面板，跟着浅色外壳走，不跟着深色画布走。
+ *
+ * 导出给结构化数据本体的节点详情用（2026-12-11）：两边「查看」长得一样，
+ * 才不会一个项目一个抽屉。
  */
-const DETAIL_CSS = `
+export const DETAIL_CSS = `
     .dd-mark {
         width: 3px; height: 13px; border-radius: 999px; flex-shrink: 0;
         background: linear-gradient(180deg, #5B8DEF 0%, #8B5CF6 100%);

@@ -40,6 +40,8 @@ import TechHero, { TECH_COLORS } from '../components/TechHero';
 import { documentsApi } from '../api/documents';
 import { pipelineApi } from '../api/pipeline';
 import { projectsApi } from '../api/projects';
+import dataOntologyApi from '../api/dataOntology';
+import StructuredBuildModal from '../features/data-ontology/StructuredBuildModal';
 import { ProjectData } from '../types/ontology';
 import confirmImpact from '../utils/impactConfirm';
 
@@ -201,6 +203,38 @@ const MyProjectsPage: React.FC = () => {
 
     useEffect(() => { void loadCounts(); }, [loadCounts]);
 
+    // 哪些项目已经有数据本体 + 它的规模（类 = 业务术语数，没术语的表也算）：
+    // 「类/实例」列对结构化项目原来一直是 0，因为它读的是文档本体的 classes_total。
+    // 失败静默——后端没开 DATA_ONTOLOGY_ENABLED 时这里全 404，列表保持原样
+    useEffect(() => {
+        const ids = projects.map((p) => p.id);
+        if (ids.length === 0) return;
+        let cancelled = false;
+        (async () => {
+            const entries = await Promise.all(
+                ids.map(async (id) => {
+                    try {
+                        const status = await dataOntologyApi.getStatus(id);
+                        const compiled = status.sources.find((s) => s.compiled) ?? status.sources[0];
+                        return [
+                            id,
+                            {
+                                ready: !!status.ready,
+                                classes: compiled?.terms || compiled?.tables || 0,
+                            },
+                        ] as const;
+                    } catch {
+                        return [id, { ready: false, classes: 0 }] as const;
+                    }
+                }),
+            );
+            if (!cancelled) setStructuredMap(Object.fromEntries(entries));
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [projects]);
+
     // 删除/新建后：列表和统计一起刷新
     const refreshAll = () => {
         setReloadTick((t) => t + 1);
@@ -216,6 +250,11 @@ const MyProjectsPage: React.FC = () => {
     // R29：新建项目可选骨架资产（非专家模式）
     const [skeletonOptions, setSkeletonOptions] = useState<SkeletonTemplate[]>([]);
     const [skeletonsLoading, setSkeletonsLoading] = useState(false);
+    // 结构化数据本体：新建项目分支（独立模块，不影响文档本体流程）
+    const [structuredOpen, setStructuredOpen] = useState(false);
+    const [structuredSeed, setStructuredSeed] = useState<{ name?: string; description?: string }>({});
+    /** project_id → 是否已有编译好的数据本体 + 类数（结构化项目的「类/实例」列靠它） */
+    const [structuredMap, setStructuredMap] = useState<Record<number, { ready: boolean; classes: number }>>({});
 
     const openCreateModal = async () => {
         setIsModalOpen(true);
@@ -405,6 +444,8 @@ const MyProjectsPage: React.FC = () => {
                     onClick={() => navigate(`/projects/${project.id}`)}>
                 详情
             </Button>
+            {/* 「数据本体」入口已去掉（2026-12-11）：结构化项目一样点「详情」，
+                本体、图谱、指标都在详情页里 */}
             <Tooltip title="编辑项目名称与介绍">
                 <Button type="link" size="small" icon={<EditOutlined />}
                         onClick={() => handleEditProject(project)}>
@@ -491,13 +532,29 @@ const MyProjectsPage: React.FC = () => {
         },
         {
             title: '类 / 实例', key: 'stats', width: '10.5%', align: 'center',
-            render: (_, project) => (
-                <span className="tk-mono text-xs text-gray-500 whitespace-nowrap">
-                    <span style={{ color: TC.blue }}>{project.classes_total ?? project.graph_data?.nodes?.length ?? 0}</span> 类
-                    {' · '}
-                    <span style={{ color: TC.purple }}>{project.instances_total ?? 0}</span> 实例
-                </span>
-            ),
+            render: (_, project) => {
+                const st = structuredMap[project.id];
+                // 结构化数据本体：类 = 业务术语（没有术语的表也算一类）；
+                // 实例不落地——行数据还在业务库里，问答时实时查，所以这列标「源库」而不是 0
+                if (st?.ready) {
+                    return (
+                        <Tooltip title="数据本体只建类与关系，实例（行数据）仍在业务库里，问答时实时查询">
+                            <span className="tk-mono text-xs text-gray-500 whitespace-nowrap">
+                                <span style={{ color: TC.blue }}>{st.classes}</span> 类
+                                {' · '}
+                                <span style={{ color: TC.purple }}>源库</span>
+                            </span>
+                        </Tooltip>
+                    );
+                }
+                return (
+                    <span className="tk-mono text-xs text-gray-500 whitespace-nowrap">
+                        <span style={{ color: TC.blue }}>{project.classes_total ?? project.graph_data?.nodes?.length ?? 0}</span> 类
+                        {' · '}
+                        <span style={{ color: TC.purple }}>{project.instances_total ?? 0}</span> 实例
+                    </span>
+                );
+            },
         },
         { title: '创建日期', dataIndex: 'created_at', key: 'created_at', width: '11.5%', align: 'center',
           render: (v: string) => <span className="text-gray-500 text-xs">{fmtDate(v)}</span> },
@@ -677,6 +734,20 @@ const MyProjectsPage: React.FC = () => {
                     font-variant-numeric: tabular-nums;
                 }
                 .mp-upload-summary-note { color: #8A94AB; }
+
+                /* 新建项目 → 使用结构化数据构建：说明块（2026-12-11） */
+                .mp-structured-hint {
+                    border: 1px solid #E3E9F5;
+                    background: #F7FAFF;
+                    border-radius: 10px;
+                    padding: 10px 12px;
+                    margin-bottom: 12px;
+                    font-size: 12.5px;
+                    line-height: 1.7;
+                    color: #52607A;
+                }
+                .mp-structured-hint p { margin: 0; }
+                .mp-structured-hint-note { margin-top: 4px !important; color: #8A94AB; }
                 /* 列表面板：和卡片同一套实体感材质（极轻渐变 + 内高光 + 近距投影） */
                 /* 列表面板：和卡片同一套实体感材质（极轻渐变 + 内高光 + 近距投影） */
                 .mp-table {
@@ -1146,6 +1217,28 @@ const MyProjectsPage: React.FC = () => {
                 maskClosable={false}
             >
                 <Form form={form} layout="vertical" onFinish={handleCreateProject}>
+                    {/* 构建方式分支（2026-12-11）：文档本体（原有流程） / 结构化数据本体（独立模块） */}
+                    <Form.Item name="build_target" label="构建方式" initialValue="document">
+                        <Radio.Group optionType="button" buttonStyle="solid">
+                            <Radio.Button value="document">从文档构建</Radio.Button>
+                            <Radio.Button value="structured">使用结构化数据构建</Radio.Button>
+                        </Radio.Group>
+                    </Form.Item>
+                    <Form.Item noStyle shouldUpdate={(a, b) => a.build_target !== b.build_target}>
+                        {({ getFieldValue }) =>
+                            getFieldValue('build_target') === 'structured' ? (
+                                <div className="mp-structured-hint">
+                                    <p>
+                                        接入外部结构化数据源（CSV / Excel / SQLite / MySQL / PostgreSQL），
+                                        平台会读取表结构、生成业务术语与表间关系，产出可问答的数据本体。
+                                    </p>
+                                    <p className="mp-structured-hint-note">
+                                        与非结构化文档本体是相互独立的两条链路，互不影响。
+                                    </p>
+                                </div>
+                            ) : null
+                        }
+                    </Form.Item>
                     <Form.Item
                         name="name"
                         label="项目名称"
@@ -1161,6 +1254,10 @@ const MyProjectsPage: React.FC = () => {
                         />
                     </Form.Item>
 
+                    <Form.Item noStyle shouldUpdate={(a, b) => a.build_target !== b.build_target}>
+                        {({ getFieldValue }) =>
+                            getFieldValue('build_target') === 'structured' ? null : (
+                                <>
                     {/* R29：骨架资产（非专家模式）——选中后构建跳过骨架提炼 */}
                     <Form.Item
                         name="skeleton_id"
@@ -1269,18 +1366,61 @@ const MyProjectsPage: React.FC = () => {
                             </Form.Item>
                         ) : null}
                     </Form.Item>
+                                </>
+                            )
+                        }
+                    </Form.Item>
 
-                    <Form.Item>
-                        <Space className="w-full justify-end">
-                            <Button onClick={closeCreateModal}>取消</Button>
-                            <Button type="primary" htmlType="submit" loading={creating}
-                                    icon={<ThunderboltOutlined />}>
-                                {pendingFiles.length > 0 ? '创建项目并开始构建' : '创建项目'}
-                            </Button>
-                        </Space>
+                    <Form.Item noStyle shouldUpdate={(a, b) => a.build_target !== b.build_target}>
+                        {({ getFieldValue, validateFields }) =>
+                            getFieldValue('build_target') === 'structured' ? (
+                                <Form.Item>
+                                    <Space className="w-full justify-end">
+                                        <Button onClick={closeCreateModal}>取消</Button>
+                                        <Button
+                                            type="primary"
+                                            icon={<ThunderboltOutlined />}
+                                            onClick={async () => {
+                                                try {
+                                                    await validateFields(['name']);
+                                                } catch {
+                                                    return;
+                                                }
+                                                setStructuredSeed({
+                                                    name: form.getFieldValue('name'),
+                                                    description: form.getFieldValue('description'),
+                                                });
+                                                closeCreateModal();
+                                                setStructuredOpen(true);
+                                            }}
+                                        >
+                                            下一步：配置数据源
+                                        </Button>
+                                    </Space>
+                                </Form.Item>
+                            ) : (
+                                <Form.Item>
+                                    <Space className="w-full justify-end">
+                                        <Button onClick={closeCreateModal}>取消</Button>
+                                        <Button type="primary" htmlType="submit" loading={creating}
+                                                icon={<ThunderboltOutlined />}>
+                                            {pendingFiles.length > 0 ? '创建项目并开始构建' : '创建项目'}
+                                        </Button>
+                                    </Space>
+                                </Form.Item>
+                            )
+                        }
                     </Form.Item>
                 </Form>
             </Modal>
+
+            {/* 结构化数据本体：新建项目分支 → 数据源配置 → 横向进度 → 图谱/本体 */}
+            <StructuredBuildModal
+                open={structuredOpen}
+                seed={structuredSeed}
+                onClose={() => setStructuredOpen(false)}
+                onFinished={refreshAll}
+            />
 
             {/* 编辑项目信息弹窗 */}
             <Modal

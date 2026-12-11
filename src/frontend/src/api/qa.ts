@@ -2,6 +2,7 @@
 // SSE 流式（POST fetch + ReadableStream 解析 token/sources/done/error 事件）
 // + 历史 / 引用溯源详情端点。鉴权与 401 刷新复用 client.ts 的 token 约定。
 import { API_BASE_URL, refreshSessionOnce, forceLogout } from './client';
+import type { QaAnswer } from './dataOntology';
 
 // ───────────────────────── 类型（03 §15 契约）
 
@@ -57,6 +58,10 @@ export interface QaHistoryItem {
     model: string | null;
     latency_ms: number;
     confidence: number | null;
+    /** ok / repaired / failed / stopped（R45：用户中途停止生成也会留痕） */
+    status?: string | null;
+    /** 结构化问答整包结果（步骤 / SQL / 结果表）：回看时按结构化答案卡渲染（R46） */
+    structured?: QaAnswer | null;
     created_at: string | null;
 }
 
@@ -257,6 +262,33 @@ export async function getQaConversation(projectId: number, conversationId: strin
 
 export async function deleteQaConversation(projectId: number, conversationId: string): Promise<void> {
     await apiClient.delete(`/api/projects/${projectId}/qa/conversations/${conversationId}`);
+}
+
+/**
+ * 记录一条由其它链路算出的问答轮次（2026-12-11）。
+ *
+ * 结构化数据本体问答不经过 /qa 的 SSE，答案原本只落 data_query_history，
+ * 左侧「历史问答」读的是 QaHistory，于是问完就看不到（用户反馈）。
+ * 这里补一个显式落库入口；同一 conversation_id 的多轮仍归一个会话。
+ */
+export async function recordQaTurn(
+    projectId: number,
+    body: {
+        question: string;
+        answer?: string | null;
+        conversation_id?: string;
+        sources?: Partial<QaSource>[];
+        model?: string | null;
+        latency_ms?: number | null;
+        kind?: string;
+        /** ok：正常完成；stopped：用户中途停止生成（会话照样落库） */
+        status?: 'ok' | 'stopped';
+        /** 结构化链路的结果（步骤 / SQL / 结果表），回看时用来还原答案卡 */
+        structured?: QaAnswer | null;
+    },
+): Promise<{ history_id: number; conversation_id: string }> {
+    const resp = await apiClient.post(`/api/projects/${projectId}/qa/turns`, body);
+    return resp.data;
 }
 
 export async function listQaModels(projectId: number): Promise<QaModelItem[]> {

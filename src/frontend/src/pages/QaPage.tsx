@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { message, notifyError } from '../shared/feedback';
-import { Button, Input, Popconfirm, Select, Tag } from 'antd';
+import { Button, Input, Popconfirm, Segmented, Select, Tag } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import { QA_LAST_PROJECT_ID_KEY } from '../shared/keys';
 import BrandMark from '../components/BrandMark';
@@ -31,21 +31,32 @@ import {
     getQaConversation,
     listQaConversations,
     listQaModels,
+    recordQaTurn,
     type QaConversationItem,
     type QaDonePayload,
+    type QaHistoryItem,
     type QaModelItem,
     type QaSource,
     type QaTraceStep,
 } from '../api/qa';
 import { projectsApi } from '../api/projects';
+import dataOntologyApi, {
+    type QaAnswer,
+    type QaStep,
+    type StructuredStatus,
+} from '../api/dataOntology';
 import type { ProjectData } from '../types/ontology';
 import MarkdownAnswer from '../features/qa/MarkdownAnswer';
 import SourceCard from '../features/qa/SourceCard';
+import StructuredAnswerCard from '../features/qa/StructuredAnswerCard';
+import StructuredWait from '../features/qa/StructuredWait';
 import RetrievalTraceCard from '../features/qa/RetrievalTraceCard';
 import { uuid } from '../utils/uuid';
 import Tip from '../shared/Tip';
 
 interface QaTurn {
+    /** 轮次 id：异步回调按它定位自己那一轮（停止后不会被写到新的一轮上） */
+    id: number;
     question: string;
     answer: string;
     sources: QaSource[];
@@ -57,6 +68,12 @@ interface QaTurn {
     stopped?: boolean;
     /** 溯源引用整块是否展开：只有「全部折叠 / 全部展开」两态（默认折叠） */
     sourcesOpen?: boolean;
+    /** 结构化数据本体的问答结果（有值时不走文档 RAG 的渲染） */
+    structured?: QaAnswer;
+    /** 结构化问答进行中的实时进度（步骤 + 已耗时） */
+    structuredProgress?: { steps: QaStep[]; elapsedMs: number };
+    /** 这一轮提问发起的时刻（停止时算耗时用） */
+    startedAt?: number;
 }
 
 /** 答案卡「涉及实体」：从图谱引用里确定性地收业务实体（不让模型编），
@@ -159,10 +176,22 @@ export default function QaPage() {
     const [turns, setTurns] = useState<QaTurn[]>([]);
     const [question, setQuestion] = useState('');
     const [busy, setBusy] = useState(false);
+    // 结构化数据本体：项目有已编译的数据本体时，可切到「数据本体问答」链路
+    const [structuredStatus, setStructuredStatus] = useState<StructuredStatus | null>(null);
+    const [structMode, setStructMode] = useState(false);
+    const structModeTouchedRef = useRef(false);
     // 引用角标按「第几轮 + 第几条」定位：溯源卡 id 跨轮次不能重复
     const [highlightSource, setHighlightSource] = useState<{ turn: number; n: number } | null>(null);
     const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const abortRef = useRef<AbortController | null>(null);
+    // 本次「一问」的序号（2026-12-11）：停止生成后旧的流/轮询还在跑，回调会打到
+    // 新一轮的最后一轮上（表现就是"停了以后再提问，界面反复横跳、答案串台"）。
+    // 每次 send / 停止 / 新建对话都 +1；异步回调先比对序号，不是自己这一轮就丢弃。
+    const runSeqRef = useRef(0);
+    // 轮次序号：更新时按 id 定位，不再一律改「最后一轮」
+    const turnSeqRef = useRef(0);
+    // 正在跑的结构化问答任务（停止时要通知后端取消）
+    const activeAskJobRef = useRef<{ jobId: string; projectId: number } | null>(null);
     // 流式 token 渲染节流：SSE 可能一次推来一大段，逐事件 setState 会让 ReactMarkdown
     // 整篇重解析 + 布局重排，文字呈现「一蹦一蹦」；这里先攒进缓冲区，每 50ms 合并刷新一次
     const pendingTokensRef = useRef('');
@@ -289,6 +318,37 @@ export default function QaPage() {
         loadModels(projectId);
     }, [projectId, loadConversations, loadModels, clearTokenFlush]);
 
+    // 项目是否已具备「结构化数据本体」：决定要不要显示问答链路切换。
+    // 文档本体（非结构化）链路不受影响——没有数据本体时这里什么都不显示。
+    useEffect(() => {
+        if (projectId == null) {
+            setStructuredStatus(null);
+            setStructMode(false);
+            structModeTouchedRef.current = false;
+            return;
+        }
+        let cancelled = false;
+        (async () => {
+            try {
+                const status = await dataOntologyApi.getStatus(projectId);
+                if (cancelled) return;
+                setStructuredStatus(status);
+                // 默认走数据本体问答（用户没手动切过时）
+                if (!structModeTouchedRef.current) {
+                    setStructMode(!!status.ready);
+                }
+            } catch {
+                if (!cancelled) {
+                    setStructuredStatus(null);
+                    if (!structModeTouchedRef.current) setStructMode(false);
+                }
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [projectId]);
+
     // 流式输出逐 token 更新：在容器内贴底滚，比每个 token 重启动一次 smooth scrollIntoView 稳得多。
     // 必须是 useLayoutEffect（2026-11-19）：原先用 useEffect，它在浏览器绘制之后才执行——
     // 每 50ms 一次 token 冲刷，新文字先按旧的滚动位置画在屏幕底部（正好压在「正在生成」那一行上），
@@ -350,18 +410,25 @@ export default function QaPage() {
     }, [turns, handleCite]);
 
     const newConversation = useCallback(() => {
+        // 新建对话也要作废正在跑的流/轮询，否则上一轮的迟到回调会写进新对话
+        runSeqRef.current += 1;
         abortRef.current?.abort();
+        abortRef.current = null;
         clearTokenFlush();
         stickBottomRef.current = true;
         setTurns([]);
         setActiveConvId(null);
         setQuestion('');
+        setBusy(false);
     }, [clearTokenFlush]);
 
     const openConversation = useCallback(async (convId: string) => {
         if (projectId == null) return;
+        runSeqRef.current += 1;
         abortRef.current?.abort();
+        abortRef.current = null;
         clearTokenFlush();
+        setBusy(false);
         stickBottomRef.current = true;
         // 加载态延迟出现（2026-11-19）：本地点开只是几十毫秒，立刻弹转圈会闪；
         // 超过 180ms 还没回来才提示，慢的时候用户不至于"点了没反应"
@@ -372,7 +439,33 @@ export default function QaPage() {
             const detail = await getQaConversation(projectId, convId);
             setActiveConvId(detail.id);
             forceBottomRef.current = true;
+            /**
+             * 结构化轮次的整包结果存的是 `structured`（R46）。R46 之前落库的老会话没有这份数据，
+             * 只剩一条 tool_query 引用（quote 就是 SQL）——顺手拼一个"只有 SQL"的壳，
+             * 至少 SQL 看得见，过程与结果表那两轮的确实没存下来。
+             */
+            const legacyStructured = (m: QaHistoryItem) => {
+                const tool = (m.sources || []).find(s => s.ref_type === 'tool_query');
+                const quote = (tool?.quote || '').trim();
+                if (!quote || !/^(select|with)\b/i.test(quote)) return undefined;
+                return {
+                    question: m.question,
+                    answer: m.answer,
+                    language: '',
+                    sql: quote,
+                    columns: [],
+                    rows: [],
+                    row_count: 0,
+                    elapsed_ms: m.latency_ms ?? 0,
+                    dialect: '',
+                    source: { id: 0, name: tool?.doc_file || '数据本体' },
+                    project_id: projectId,
+                    terms: [],
+                    steps: [],
+                } as QaAnswer;
+            };
             setTurns(detail.messages.map(m => ({
+                id: ++turnSeqRef.current,
                 question: m.question,
                 answer: m.answer,
                 sources: m.sources ?? [],
@@ -386,6 +479,10 @@ export default function QaPage() {
                     history_id: m.id,
                 },
                 streaming: false,
+                // R45：被用户停止的轮次在回放时也标出来，不然只有半句话看不出发生过什么
+                stopped: m.status === 'stopped',
+                // R46：结构化问答回看时把整包结果带上，答案卡（过程 → SQL → 结果表）原样还原
+                structured: m.structured ?? legacyStructured(m),
             })));
         } catch (e) {
             notifyError(e, '加载对话失败');
@@ -429,39 +526,184 @@ export default function QaPage() {
             convId = uuid();
             setActiveConvId(convId);
         }
+        // 本次问询的代号：下面所有异步回调（SSE 帧、轮询、落库回执）都先比对这个值，
+        // 只要用户在中间点了「停止」或又发了一问，旧回调就自动作废（2026-12-11）
+        const myRun = ++runSeqRef.current;
+        const myTurn = ++turnSeqRef.current;
+        const alive = () => runSeqRef.current === myRun;
         setQuestion('');
         setBusy(true);
         stickBottomRef.current = true;
         clearTokenFlush();
         autoScrollRef.current = true;
-        setTurns(prev => [...prev, { question: q, answer: '', sources: [], trace: [], streaming: true }]);
+
+        // 结构化数据本体链路：术语解析 → 连接路径 → SQL → 执行 → 成文（不走向量检索）
+        if (structMode && structuredStatus?.ready) {
+            setTurns(prev => [...prev, {
+                id: myTurn, question: q, answer: '', sources: [], streaming: true, startedAt: Date.now(),
+            }]);
+            const startedAt = Date.now();
+            try {
+                const job = await dataOntologyApi.askSubmit(projectId, {
+                    question: q,
+                    ...(structuredStatus.default_source_id
+                        ? { source_id: structuredStatus.default_source_id }
+                        : {}),
+                });
+                // 记下 job_id：用户点「停止」时要能通知后端别再跑（否则旧任务继续占模型额度，
+                // 下一问就会"卡住"——2026-12-11）
+                activeAskJobRef.current = { jobId: job.job_id, projectId };
+                // 后端在后台线程里跑完整条链路；这里轮询它的步骤与结果，
+                // 每 700ms 把已完成步骤贴到界面上（避免 30 秒只有一个转圈）
+                let snapshot = await dataOntologyApi.askJob(projectId, job.job_id);
+                while (snapshot.status === 'running') {
+                    if (!alive()) return;
+                    setTurns(prev => {
+                        const idx = prev.findIndex(t => t.id === myTurn);
+                        if (idx < 0) return prev;
+                        const next = [...prev];
+                        next[idx] = {
+                            ...next[idx],
+                            structuredProgress: {
+                                steps: snapshot.steps || [],
+                                elapsedMs: snapshot.elapsed_ms || (Date.now() - startedAt),
+                            },
+                        };
+                        return next;
+                    });
+                    if (Date.now() - startedAt > 300_000) {
+                        throw new Error('问答超时（5 分钟），请重试或简化问题');
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 700));
+                    if (!alive()) return;
+                    snapshot = await dataOntologyApi.askJob(projectId, job.job_id);
+                }
+                if (!alive()) return;
+                activeAskJobRef.current = null;  // 已出结果，不需要再取消
+                if (snapshot.status === 'cancelled') {
+                    // 被停止/被后一问顶掉：不是失败，别把"用户已停止"渲染成红色报错
+                    setTurns(prev => {
+                        const idx = prev.findIndex(t => t.id === myTurn);
+                        if (idx < 0) return prev;
+                        const next = [...prev];
+                        next[idx] = {
+                            ...next[idx],
+                            structuredProgress: undefined,
+                            streaming: false,
+                            stopped: true,
+                        };
+                        return next;
+                    });
+                    return;
+                }
+                if (snapshot.status === 'error' || !snapshot.result) {
+                    throw new Error(snapshot.error || '数据本体问答失败');
+                }
+                const result = snapshot.result;
+                setTurns(prev => {
+                    const idx = prev.findIndex(t => t.id === myTurn);
+                    if (idx < 0) return prev;
+                    const next = [...prev];
+                    next[idx] = {
+                        ...next[idx],
+                        answer: result.answer,
+                        structured: result,
+                        structuredProgress: undefined,
+                        streaming: false,
+                    };
+                    return next;
+                });
+                // 落历史（2026-12-11）：结构化链路不经过 /qa 的 SSE，答案只进 data_query_history，
+                // 左侧「历史问答」读的是 QaHistory → 问完就"消失"。这里显式补一条轮次再刷新列表。
+                void recordQaTurn(projectId, {
+                    question: q,
+                    answer: result.answer,
+                    conversation_id: convId || undefined,
+                    sources: [
+                        {
+                            doc_file: result.source?.name || '数据本体',
+                            quote: (result.sql || result.answer || '').slice(0, 400),
+                            char_start: null,
+                            char_end: null,
+                            ref_type: 'tool_query' as const,
+                            score: 1,
+                            source_document_id: null,
+                            evidence_kind: 'tool' as const,
+                            entities: (result.terms || [])
+                                .map((t) => t.term || t.table)
+                                .filter(Boolean)
+                                .slice(0, 6) as string[],
+                        },
+                    ],
+                    model: '数据本体',
+                    latency_ms: Math.round(result.elapsed_ms || (Date.now() - startedAt)),
+                    kind: 'data-ontology',
+                    // 整包结果一起存（过程 / SQL / 结果表）：点开历史会话时答案卡要和刚答完时一样，
+                    // 否则只剩"结论 + 溯源引用"（2026-12-11 反馈）。结果集只留前 50 行，够看且不撑爆行。
+                    structured: { ...result, rows: (result.rows || []).slice(0, 50) },
+                })
+                    // 无论这条轮次写没写进去，都刷新一次列表：写失败也不该让用户以为"又没记录"
+                    .catch(() => undefined)
+                    .finally(() => { void loadConversations(projectId); });
+            } catch (error: any) {
+                if (!alive()) return;
+                const detail =
+                    error?.response?.data?.detail ||
+                    error?.response?.data?.error?.message ||
+                    error?.message ||
+                    '数据本体问答失败';
+                setTurns(prev => {
+                    const idx = prev.findIndex(t => t.id === myTurn);
+                    if (idx < 0) return prev;
+                    const next = [...prev];
+                    next[idx] = {
+                        ...next[idx],
+                        answer: '',
+                        streaming: false,
+                        structuredProgress: undefined,
+                        error: String(detail),
+                    };
+                    return next;
+                });
+            } finally {
+                // 只有自己还是当前这一轮才收尾；被停止 / 被后一问顶掉时 busy 归新一轮管
+                if (alive()) setBusy(false);
+            }
+            return;
+        }
+
+        setTurns(prev => [...prev, {
+            id: myTurn, question: q, answer: '', sources: [], trace: [], streaming: true, startedAt: Date.now(),
+        }]);
         const controller = new AbortController();
         abortRef.current = controller;
+        // 按 id 改自己那一轮：停止/再提问之后，旧的 SSE 帧不会再落到新一轮上
+        const patch = (fn: (cur: QaTurn) => QaTurn) => {
+            if (!alive()) return;
+            setTurns(prev => {
+                const idx = prev.findIndex(t => t.id === myTurn);
+                if (idx < 0) return prev;
+                const next = [...prev];
+                next[idx] = fn(next[idx]);
+                return next;
+            });
+        };
         try {
             await askQuestionStream(
                 projectId,
                 q,
                 {
                     onToken: delta => {
+                        if (!alive()) return;
                         // 先入缓冲区，由 scheduleFlush 每 50ms 合并渲染一次
                         pendingTokensRef.current += delta;
                         scheduleFlush();
                     },
                     onTrace: trace => {
-                        setTurns(prev => {
-                            const next = [...prev];
-                            const cur = next[next.length - 1];
-                            next[next.length - 1] = { ...cur, trace: trace ?? [] };
-                            return next;
-                        });
+                        patch(cur => ({ ...cur, trace: trace ?? [] }));
                     },
                     onSources: sources => {
-                        setTurns(prev => {
-                            const next = [...prev];
-                            const cur = next[next.length - 1];
-                            next[next.length - 1] = { ...cur, sources: sources ?? [] };
-                            return next;
-                        });
+                        patch(cur => ({ ...cur, sources: sources ?? [] }));
                     },
                     onDone: done => {
                         // 收尾：把缓冲区剩余内容并入本次回答，再以服务端的完整答案为准
@@ -471,26 +713,16 @@ export default function QaPage() {
                             clearTimeout(flushTimerRef.current);
                             flushTimerRef.current = null;
                         }
-                        setTurns(prev => {
-                            if (prev.length === 0) return prev;
-                            const next = [...prev];
-                            const cur = next[next.length - 1];
-                            next[next.length - 1] = {
-                                ...cur, done, streaming: false,
-                                answer: done.answer || (cur.answer + pending),
-                            };
-                            return next;
-                        });
+                        patch(cur => ({
+                            ...cur, done, streaming: false,
+                            answer: done.answer || (cur.answer + pending),
+                        }));
                         loadConversations(projectId);
                     },
                     onError: msg => {
+                        if (!alive()) return;
                         clearTokenFlush();
-                        setTurns(prev => {
-                            const next = [...prev];
-                            const cur = next[next.length - 1];
-                            next[next.length - 1] = { ...cur, streaming: false, error: msg };
-                            return next;
-                        });
+                        patch(cur => ({ ...cur, streaming: false, error: msg }));
                         setQuestion(q);  // 失败回填：用户改都不用改，直接再点发送
                     },
                 },
@@ -501,32 +733,57 @@ export default function QaPage() {
                 },
             );
             // 正常结束但没有 done 帧：补刷缓冲区尾部
-            flushTokens();
-            setTurns(prev => {
-                const next = [...prev];
-                const cur = next[next.length - 1];
-                if (cur?.streaming) next[next.length - 1] = { ...cur, streaming: false };
-                return next;
-            });
+            if (alive()) {
+                flushTokens();
+                patch(cur => (cur.streaming ? { ...cur, streaming: false } : cur));
+            }
         } catch (e: any) {
-            if (e?.name !== 'AbortError') {
-                setTurns(prev => {
-                    const next = [...prev];
-                    const cur = next[next.length - 1];
-                    next[next.length - 1] = { ...cur, streaming: false, error: e?.message || '问答失败' };
-                    return next;
-                });
+            if (e?.name !== 'AbortError' && alive()) {
+                patch(cur => ({ ...cur, streaming: false, error: e?.message || '问答失败' }));
                 setQuestion(q);  // 失败回填，便于直接重试
             }
         } finally {
-            clearTokenFlush();
-            setBusy(false);
-            abortRef.current = null;
+            if (alive()) {
+                clearTokenFlush();
+                setBusy(false);
+                abortRef.current = null;
+            }
         }
-    }, [question, projectId, activeConvId, modelId, loadConversations, scheduleFlush, flushTokens, clearTokenFlush]);
+    }, [question, projectId, activeConvId, modelId, loadConversations, scheduleFlush, flushTokens, clearTokenFlush, structMode, structuredStatus]);
 
     // 停止生成：中断 SSE 请求；已产出的部分回答保留，本轮标记「已停止」
     const stop = useCallback(() => {
+        // 结构化链路没有可 abort 的请求（后端在后台跑、前端只轮询），停掉时要把已问出的话题
+        // 补一条 stopped 轮次，否则这次会话在左侧历史里根本不存在（2026-12-11）
+        const lastTurn = turns[turns.length - 1];
+        if (structMode && structuredStatus?.ready && projectId != null && lastTurn?.streaming) {
+            // 先通知后端停手：否则这条链路还会把剩下的 LLM 调完，下一问跟它抢额度（"卡住"）
+            const running = activeAskJobRef.current;
+            activeAskJobRef.current = null;
+            if (running && running.projectId === projectId) {
+                void dataOntologyApi.cancelAsk(running.projectId, running.jobId).catch(() => undefined);
+            }
+            let conv = activeConvId;
+            if (!conv) {
+                conv = uuid();
+                setActiveConvId(conv);
+            }
+            void recordQaTurn(projectId, {
+                question: lastTurn.question,
+                answer: (lastTurn.answer || '').trim() || '（已停止生成）',
+                conversation_id: conv,
+                sources: [],
+                model: '数据本体',
+                latency_ms: Math.max(0, Date.now() - (lastTurn.startedAt ?? Date.now())),
+                kind: 'data-ontology',
+                status: 'stopped',
+            })
+                .catch(() => undefined)
+                .finally(() => { void loadConversations(projectId); });
+        }
+        // 先让这一轮的异步回调全部失效，再 abort —— 否则被中断的流迟到地回调
+        // onDone/onError，会把「停止」重新写成"正在回答"，新一轮进来后就是反复横跳（2026-12-11）
+        runSeqRef.current += 1;
         abortRef.current?.abort();
         abortRef.current = null;
         // 先把节流缓冲里的尾部补上，再结束本轮
@@ -542,7 +799,7 @@ export default function QaPage() {
             if (cur?.streaming) next[next.length - 1] = { ...cur, streaming: false, stopped: true };
             return next;
         });
-    }, [flushTokens]);
+    }, [flushTokens, turns, structMode, structuredStatus, projectId, activeConvId, loadConversations]);
 
     const canSend = !busy && question.trim().length > 0 && projectId != null;
     // 只在「这一侧确实还有被卷起来的内容」时给对应边缘做渐隐
@@ -878,7 +1135,10 @@ export default function QaPage() {
                         它读作「工具条」，不读作「标题」 */}
                     <div className="shrink-0 px-6 pt-3 pb-1">
                         <div className="max-w-3xl mx-auto">
-                            <div className="tk-query-bar qa-config inline-flex max-w-full items-center gap-1 p-1">
+                            {/* 2026-12-11：加了「问答链路」切换后，1280 级窗口下这一行放不下，
+                                Segmented 的文字被挤成「文档知识」、和「对话模型」黏在一起。
+                                允许整条换行（宽屏仍是一行），各组按内容宽度撑开不截字 */}
+                            <div className="tk-query-bar qa-config inline-flex max-w-full flex-wrap items-center gap-1 gap-y-1.5 p-1">
                                 <div className="flex min-w-0 items-center gap-1.5 pl-2.5">
                                     <span className="shrink-0 text-[13px] font-semibold text-[#3D4B66]">项目</span>
                                     <Select
@@ -918,6 +1178,28 @@ export default function QaPage() {
                                         )}
                                     </span>
                                 </div>
+                                {/* 问答链路切换：只有该项目已构建结构化数据本体时出现，
+                                    没构建时这块完全不渲染，文档问答保持原样 */}
+                                {structuredStatus?.ready && (
+                                    <>
+                                        <span className="mx-1 h-4 w-px shrink-0 bg-[#E4EBF7]" aria-hidden />
+                                        <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap px-1">
+                                            <span className="shrink-0 text-[13px] font-semibold text-[#3D4B66]">问答链路</span>
+                                            <Segmented
+                                                size="small"
+                                                value={structMode ? 'structured' : 'document'}
+                                                onChange={v => {
+                                                    structModeTouchedRef.current = true;
+                                                    setStructMode(v === 'structured');
+                                                }}
+                                                options={[
+                                                    { label: '数据本体', value: 'structured' },
+                                                    { label: '文档知识库', value: 'document' },
+                                                ]}
+                                            />
+                                        </div>
+                                    </>
+                                )}
                                 <span className="mx-1 h-4 w-px shrink-0 bg-[#E4EBF7]" aria-hidden />
                                 <div className="flex min-w-0 items-center gap-1.5 px-1">
                                     <span className="shrink-0 text-[13px] font-semibold text-[#3D4B66]">对话模型</span>
@@ -1059,15 +1341,28 @@ export default function QaPage() {
                                                         />
                                                     ) : null}
                                                     <div className={turn.trace?.length || meta?.retrieval_trace?.length ? 'mt-2.5 border-t border-dashed border-[rgba(91,141,239,0.16)] pt-2.5' : ''}>
-                                                        {turn.answer && (
-                                                            <MarkdownAnswer
-                                                                content={turn.answer}
-                                                                sourceCount={turn.sources.length}
-                                                                onCite={n => handleCite(i, n)}
+                                                        {turn.structured ? (
+                                                            <StructuredAnswerCard data={turn.structured} />
+                                                        ) : turn.structuredProgress ? (
+                                                            /* 结构化链路还在跑：把已完成的步骤和耗时摆出来，
+                                                               否则一次 30 秒只有一个转圈，看着像卡死 */
+                                                            <StructuredWait
+                                                                steps={turn.structuredProgress.steps}
+                                                                elapsedMs={turn.structuredProgress.elapsedMs}
                                                             />
-                                                        )}
-                                                        {!turn.streaming && !turn.answer && (
-                                                            <div className="text-sm text-[#8A94AB]">（模型未返回内容）</div>
+                                                        ) : (
+                                                            <>
+                                                                {turn.answer && (
+                                                                    <MarkdownAnswer
+                                                                        content={turn.answer}
+                                                                        sourceCount={turn.sources.length}
+                                                                        onCite={n => handleCite(i, n)}
+                                                                    />
+                                                                )}
+                                                                {!turn.streaming && !turn.answer && (
+                                                                    <div className="text-sm text-[#8A94AB]">（模型未返回内容）</div>
+                                                                )}
+                                                            </>
                                                         )}
                                                     </div>
                                                     {/* 涉及实体（参考 qOntology 答案卡）：来自图谱引用的确定性实体清单，

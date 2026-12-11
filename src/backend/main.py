@@ -40,6 +40,7 @@ from app.api import (
 )
 from app.core.config import cleanup_dir_if_exceeded, ensure_dirs, settings, start_periodic_cleanup
 from app.core.logging import logger
+from app.data_ontology import api as data_ontology_api
 from app.infrastructure.database import SessionLocal, UploadedDocument, User, init_db
 
 logger.info("[startup] 模块导入完成，开始执行启动步骤（后续每步打印耗时）")
@@ -235,6 +236,7 @@ app.include_router(mcp_tokens.router_self)  # M5+：MCP 令牌自助管理（登
 app.include_router(env_configs.router)  # 环境配置（admin）：中间件连接参数 UI 可改
 app.include_router(cqs.router)  # O3-B12：Competency Question 资产 CRUD + 自动评测
 app.include_router(alignment.router)  # R27：抽取期 issues / 映射模板 / 列级数据规则（qOntology 对齐）
+app.include_router(data_ontology_api.router)  # R40：结构化数据本体（独立 bounded context）
 app.include_router(evolution.router)  # O3-B16：QA 失败轨迹分析 → 进化建议
 app.include_router(ontology_imports.router)  # O3-B17：本体导入 + schema 对齐建议
 app.include_router(skeletons.skeleton_router)  # R29：骨架资产（非专家模式骨架管理）

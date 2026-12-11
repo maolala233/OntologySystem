@@ -527,9 +527,12 @@ class QaHistory(Base):
     confidence = Column(Numeric(4, 3), nullable=True)
     # O3-B15/B16：自修复与失败轨迹数据源（R19 e9f0a1b2c3d4）
     retrieval_trace = Column(JSON, nullable=True)  # 检索过程卡片（历史回看）
-    status = Column(Enum("ok", "repaired", "failed", name="qa_status"),
+    # stopped：用户中途点了「停止生成」——答案只到一半，但会话要留在历史里（R45）
+    status = Column(Enum("ok", "repaired", "failed", "stopped", name="qa_status"),
                     nullable=False, server_default="ok")
     repaired_rounds = Column(Integer, nullable=False, server_default="0")
+    # 结构化问答的整包结果（步骤 / SQL / 结果表，R46）：回看历史会话时答案卡才能原样渲染
+    structured = Column(JSON, nullable=True)
     error = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
 
