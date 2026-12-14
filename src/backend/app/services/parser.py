@@ -55,7 +55,9 @@ def _cell_flat(v: str) -> str:
     """单元格值压平：内嵌换行替换为"；"。多行单元格会把 md 表格撕成多个
     物理行（切片拦腰断行/表格块碎片化/续片 meta 表头变数据行——346 根因）；
     用"；"衔接而非空格，保住 structure_expand._split_multi 的多值切分语义。"""
-    return re.sub(r"\r\n?|\n", "；", str(v).strip())
+    value = str(v).strip()
+    sep = " " if value.startswith(("{", "[")) else "；"
+    return re.sub(r"\r\n?|\n", sep, value)
 
 
 def _with_interface_code(sheet_name: str, header_row: list, data_rows: list):
@@ -190,24 +192,34 @@ def _normalize_table_header(rows_data: list[list], text_hint: str = "") -> tuple
 def _sheet_md(sheet_name: str, header_row: list, data_rows: list,
               caption: str = "") -> str:
     """Sheet → markdown：数据行按字符预算分周期，每周期重发 Sheet 头+表头行。"""
+    # 个别行可能延伸到 XFD（第 16384 列）。若仅空列的格式开销就超过一片，
+    # 按实际表头宽度补齐短行，长行保留全部值和中间空列。
     col_count = len(header_row)
+    if col_count * (len(" | ") + len("--- | ")) > _TABLE_PERIOD_CHARS:
+        while col_count > 1 and not str(header_row[col_count - 1]).strip():
+            col_count -= 1
+        header_row = header_row[:col_count]
     header_line = "| " + " | ".join(str(c) for c in header_row) + " |"
     sep_line = "| " + " | ".join(["---"] * col_count) + " |"
     cap_line = f"> {caption}\n\n" if caption else ""
+    repeat_header = len(cap_line) + len(header_line) + len(sep_line) <= _TABLE_PERIOD_CHARS
     periods: list[list[str]] = []
     buf: list[str] = []
     buf_chars = 0
     for row in data_rows:
         row = list(row)
-        while len(row) < col_count:
-            row.append("")
-        line = "| " + " | ".join(str(c) for c in row[:col_count]) + " |"
-        if buf and buf_chars + len(line) > _TABLE_PERIOD_CHARS:
+        while len(row) > col_count and not str(row[-1]).strip():
+            row.pop()
+        row.extend([""] * (col_count - len(row)))
+        line = "| " + " | ".join(str(c) for c in row) + " |"
+        # 超长表头/标题只发一次，后续由切片器按行分窗，避免全文成倍膨胀。
+        if buf and repeat_header and buf_chars + len(line) > _TABLE_PERIOD_CHARS:
             periods.append(buf)
             buf, buf_chars = [], 0
         buf.append(line)
         buf_chars += len(line) + 1
-    if buf:
+    # 单行工作表可能只有一个长单元格，不能因识别为表头就返回空文档。
+    if buf or (header_row and not periods):
         periods.append(buf)
     parts = []
     for lines in periods:
@@ -254,6 +266,41 @@ def _split_stacked_bands(rows_data: list, sheet_name: str):
     return out or None
 
 
+def _xlsx_rows(ws) -> list[list[str]]:
+    """按已有单元格构造变宽行，保留列位置和合并值，不为稀疏表创建整张空矩阵。"""
+    # 普通模式 iter_rows 会创建矩形范围内所有空 Cell。openpyxl 3.x 的已加载
+    # 单元格按坐标存放；其他实现没有该索引时走公开接口。
+    cells = getattr(ws, "_cells", None)
+    populated = cells.values() if isinstance(cells, dict) else (
+        cell for row in ws.iter_rows() for cell in row)
+    rows: dict[int, list[str]] = {}
+
+    def put(r: int, c: int, value) -> None:
+        if value is None:
+            return
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        # 恢复跨行 JSON 前不能 strip，单元格末尾的空格也计入 32767 字符。
+        text = str(value)
+        if not text.strip():
+            return
+        row = rows.setdefault(r, [])
+        if len(row) < c:
+            row.extend([""] * (c - len(row)))
+        row[c - 1] = text
+
+    for cell in populated:
+        put(cell.row, cell.column, cell.value)
+    for area in ws.merged_cells.ranges:
+        value = ws.cell(row=area.min_row, column=area.min_col).value
+        for r, c in area.cells:
+            put(r, c, value)
+    from app.adapters.structured_records import restore_excel_records
+
+    restored = restore_excel_records([rows[r] for r in sorted(rows)])
+    return [[_cell_flat(v) for v in row] for row in restored]
+
+
 def _parse_excel(fname: str) -> str:
     """
     高质量 Excel 文件解析，支持 .xlsx 和 .xls 格式。
@@ -279,50 +326,7 @@ def _parse_excel(fname: str) -> str:
             
             for sheet_idx, sheet_name in enumerate(wb.sheetnames):
                 ws = wb[sheet_name]
-                rows_data = []
-                
-                # 收集合并单元格信息
-                merged_map = {}
-                for merged_range in ws.merged_cells.ranges:
-                    min_row, min_col, max_row, max_col = (
-                        merged_range.min_row, merged_range.min_col,
-                        merged_range.max_row, merged_range.max_col
-                    )
-                    # 获取合并区域左上角的值
-                    cell_value = ws.cell(row=min_row, column=min_col).value
-                    # 将合并区域的所有单元格映射到左上角的值
-                    for r in range(min_row, max_row + 1):
-                        for c in range(min_col, max_col + 1):
-                            if r != min_row or c != min_col:
-                                merged_map[(r, c)] = cell_value
-                
-                # 逐行读取数据
-                for row in ws.iter_rows():
-                    row_values = []
-                    for cell in row:
-                        # 优先使用合并单元格映射的值
-                        if (cell.row, cell.column) in merged_map:
-                            val = merged_map[(cell.row, cell.column)]
-                        else:
-                            val = cell.value
-                        
-                        if val is None:
-                            row_values.append("")
-                        elif isinstance(val, (int, float)):
-                            # 保留数值精度，避免科学计数法
-                            if isinstance(val, float) and val == int(val):
-                                row_values.append(str(int(val)))
-                            else:
-                                row_values.append(str(val))
-                        else:
-                            row_values.append(_cell_flat(val))
-                    
-                    # 跳过完全空行
-                    if any(v for v in row_values):
-                        rows_data.append(row_values)
-                
-                wb.close()
-                
+                rows_data = _xlsx_rows(ws)
                 if not rows_data:
                     continue
 
@@ -345,6 +349,7 @@ def _parse_excel(fname: str) -> str:
                            f"表头列数={len(header_row)}, 数据行数={len(data_rows)}, "
                            f"表头行数={_tmeta.get('header_depth')}, 标题行={_tmeta.get('title_rows')}")
             
+            wb.close()
             if excel_parts:
                 return "\n".join(excel_parts)
             
@@ -401,7 +406,7 @@ def _parse_excel(fname: str) -> str:
                 # 分节表的带名行（输入项/返回）原本只在首列有值，展开后每列
                 # 都变成「输入项」，_split_stacked_bands 会误判为普通表头，
                 # 导致 4230 行明细里的子表头当数据、字段类被归到「接口」。
-                # xlsx 的 merged_map 仍保留（其分节表结构不同，且已验证 105 行稳定）。
+                # xlsx 的合并值仍展开（其分节表结构不同，且已验证 105 行稳定）。
                 rows_data = [r for r in matrix if any(str(v).strip() for v in r)]
                 
                 if not rows_data:

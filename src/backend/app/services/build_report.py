@@ -84,21 +84,22 @@ def _stats(db: Session, project_id: int, schema: dict) -> dict:
 
 
 def generate_build_report(db: Session, project_id: int,
-                          depth_label: str = "", model_name: str = "") -> dict:
+                          depth_label: str = "", model_name: str = "",
+                          cq_cache: dict | None = None) -> dict:
     """渲染构建报告并写入 graph_data["build_report"]。返回 {sections: N} 概要。
 
     数据全部来自库内已有资产（零 LLM）：schema 类树 / 行表统计 / CQ 最近评测 /
     推理规则 / 采集表规则层 / 待确认审核项。失败静默返回 skipped，不阻断管线。
     """
     from app.infrastructure.database import (
-        CqEvaluation, Entity, OntologyRule, Project, ReviewItem,
+        CqEvaluation, OntologyRule, Project, ReviewItem,
     )
 
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    proj = (db.query(Project.name, Project.graph_data["schema"], Project.graph_data["narrative_stats"])
+            .filter(Project.id == project_id).first())
     if proj is None:
         return {"skipped": "project_not_found"}
-    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-    schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    schema = proj[1] if isinstance(proj[1], dict) else {}
 
     st = _stats(db, project_id, schema)
     now = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
@@ -113,6 +114,12 @@ def generate_build_report(db: Session, project_id: int,
                      f"类 **{st['classes']}**（层次关系 {st['hierarchy']} 条，"
                      f"{st['inst_classes']} 个类有实例）｜实例 **{st['instances']}**｜"
                      f"关系 **{st['relations']}**", ""]
+
+    stats = proj[2] if isinstance(proj[2], dict) else {}
+    if stats:
+        lines += [f"文本补抽窗口 {stats.get('windows', 0)} 个，失败 {stats.get('failed', 0)} 个。"
+                  f"新增候选实体 {stats.get('added_entities', 0)} 个，候选关系 {stats.get('added_relations', 0)} 条。"
+                  f"跨切片关系候选 {stats.get('cross_chunk', 0)} 条，证据或置信度检查过滤 {stats.get('rejected', 0)} 条。", ""]
 
     tree = _class_tree(schema)
     lines += ["## 二、类树（自顶向下）", ""] + tree + [""]
@@ -130,21 +137,33 @@ def generate_build_report(db: Session, project_id: int,
         for r in (ev.results or [])[:MAX_CQ_ROWS]:
             mark = "✅" if r.get("answerable") else "⚠️"
             mode = r.get("mode") or "retrieval"
-            mode_txt = "SPARQL 实查" if mode == "sparql" else "检索"
+            mode_txt = "SPARQL 实查" if mode.startswith("sparql") else "检索"
+            if r.get("judged"):
+                mode_txt += "，已复核"
+            elif r.get("judged") is False:
+                mode_txt += "，未复核"
+                mark = "待复核"
             lines.append(f"- {mark} {r.get('question')}（{mode_txt}）")
+            if r.get("judged") and r.get("answer"):
+                lines.append(f"  - 评测回答 {str(r['answer'])[:500]}")
+            if not r.get("answerable") and r.get("missing"):
+                lines.append(f"  - 待补充 {str(r['missing'])[:300]}")
     else:
         lines.append("未执行能力问题评测")
     lines.append("")
 
     # 推理规则
-    rules = (db.query(OntologyRule).filter(OntologyRule.project_id == project_id)
-             .order_by(OntologyRule.id.asc()).all())
+    rule_query = db.query(OntologyRule).filter(OntologyRule.project_id == project_id)
+    rule_count = rule_query.count()
+    rules = rule_query.order_by(OntologyRule.id.asc()).limit(MAX_RULE_ROWS).all()
     lines += ["## 四、业务规则（推理引擎）", ""]
     if rules:
         for r in rules:
             lines.append(f"- 若「{r.if_subject_class}」经「{r.if_predicate}」连接"
                          f"「{r.if_object_class}」，则两者存在「{r.then_predicate}」关系"
                          + ("" if r.enabled else "（已停用）"))
+        if rule_count > MAX_RULE_ROWS:
+            lines.append(f"…（共 {rule_count} 条，已截断）")
     else:
         lines.append("本次构建未产出推理规则")
     lines.append("")
@@ -164,29 +183,32 @@ def generate_build_report(db: Session, project_id: int,
     lines.append("")
 
     # 待确认项
-    pending = (db.query(ReviewItem)
+    query = (db.query(ReviewItem.priority, ReviewItem.reason, ReviewItem.item_type)
                .filter(ReviewItem.project_id == project_id,
-                       ReviewItem.status == "pending")
-               .order_by(ReviewItem.priority.desc(), ReviewItem.id.asc()).all())
+                       ReviewItem.status == "pending"))
+    pending_count = query.count()
+    pending = (query
+               .order_by(ReviewItem.priority.desc(), ReviewItem.id.asc()).limit(MAX_RULE_ROWS).all())
     lines += ["## 六、待确认项", ""]
     if pending:
         for it in pending[:MAX_RULE_ROWS]:
             lines.append(f"- [{it.priority}] {it.reason or it.item_type}")
-        if len(pending) > MAX_RULE_ROWS:
-            lines.append(f"…（共 {len(pending)} 条）")
+        if pending_count > MAX_RULE_ROWS:
+            lines.append(f"…（共 {pending_count} 条）")
     else:
         lines.append("无 —— 全部结果已自动确认")
 
     markdown = "\n".join(lines)
-    gd["build_report"] = {"markdown": markdown,
+    report = {"markdown": markdown,
                           "generated_at": datetime.datetime.utcnow().isoformat() + "Z"}
-    proj.graph_data = gd
-    from sqlalchemy.orm.attributes import flag_modified
-
-    flag_modified(proj, "graph_data")
+    from app.services.graph_metadata import patch_metadata
+    fields = {"build_report": report}
+    if cq_cache and ev and cq_cache.get("evaluation_id") == ev.id:
+        fields["cq_eval_cache"] = cq_cache
+    patch_metadata(db, project_id, **fields)
     db.commit()  # 报告是管线收尾的最后写入：自带提交，调用方不再依赖外层 commit
     return {"sections": 6, "chars": len(markdown),
-            "pending": len(pending), "rules": len(rules), "doc_rules": len(doc_rules)}
+            "pending": pending_count, "rules": rule_count, "doc_rules": len(doc_rules)}
 
 
 __all__ = ["generate_build_report"]

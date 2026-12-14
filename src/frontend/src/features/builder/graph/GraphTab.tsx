@@ -1,3 +1,4 @@
+import { useCanvasPage } from '../../graph-explorer/useCanvasPage';
 /**
  * 构建器 · 实例探索 Tab：与「骨架编辑」统一布局（顶部引导条 + 可折叠类/实例列表 + 深色力导向画布）。
  * 功能：根据当前框架抽取实例（可选框架版本）/ 消解分析 / 冲突检测 / 导出 TTL·JSON /
@@ -109,8 +110,12 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
 
     const load = useCallback(async () => {
         try {
-            const p = await projectsApi.getProject(projectId);
-            const gd = (p.graph_data || {}) as { nodes?: any[]; edges?: any[] };
+            // graph_data 走原始 JSON 端点（大图谱 34MB 时避免 ORM 序列化）；
+            // 项目详情只要 is_published，用 lean 详情，不再重复拉整份图谱。
+            const [p, gd] = await Promise.all([
+                projectsApi.getProject(projectId, { lean: true }),
+                projectsApi.getGraphData(projectId),
+            ]);
             setGraphNodes(gd.nodes || []);
             setGraphEdges(gd.edges || []);
             setIsPublished(!!p.is_published);
@@ -127,8 +132,9 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         onChanged?.();
     }, [load, onChanged]);
 
-    const classCount = graphNodes.filter((n) => CLASS_TYPES.has((n.data || {}).type)).length;
-    const instanceCount = graphNodes.filter((n) => (n.data || {}).type === 'owl:NamedIndividual').length;
+    const nodeById = useMemo(() => new Map(graphNodes.map(n => [String(n.id), n])), [graphNodes]);
+    const classCount = useMemo(() => graphNodes.filter((n) => CLASS_TYPES.has((n.data || {}).type)).length, [graphNodes]);
+    const instanceCount = useMemo(() => graphNodes.filter((n) => (n.data || {}).type === 'owl:NamedIndividual').length, [graphNodes]);
 
     // 保存当前画布（含拖拽布局与实例展开结果）——与骨架编辑的保存同链路
     const handleSaveGraph = async () => {
@@ -153,13 +159,18 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         .filter((n) => CLASS_TYPES.has((n.data || {}).type))
         .map((n) => ({ value: String(n.id), label: n.data?.label || String(n.id) }))
         .sort((a, b) => a.label.localeCompare(b.label, 'zh')), [graphNodes]);
-    const instanceNodeOptions = useMemo(() => graphNodes
-        .filter((n) => (n.data || {}).type === 'owl:NamedIndividual')
-        .map((n) => ({
-            value: String(n.id),
-            label: `${n.data?.label || String(n.id)}（${n.data?.class_label || '未分类'}）`,
-        }))
-        .sort((a, b) => a.label.localeCompare(b.label, 'zh')), [graphNodes]);
+    // 万级实例的下拉只在关系弹窗打开时构建（14.7k 项 + 中文排序约几百毫秒，
+    // 打开图谱页时不该付这笔钱；2026-12-14 项目 409 卡顿优化）。
+    const instanceNodeOptions = useMemo(() => {
+        if (!relModal) return [];
+        return graphNodes
+            .filter((n) => (n.data || {}).type === 'owl:NamedIndividual')
+            .map((n) => ({
+                value: String(n.id),
+                label: `${n.data?.label || String(n.id)}（${n.data?.class_label || '未分类'}）`,
+            }))
+            .sort((a, b) => a.label.localeCompare(b.label, 'zh'));
+    }, [graphNodes, relModal]);
     // 谓词候选：画布已有关系谓词（rdf:type 除外），支持自由输入
     const predicateOptions = useMemo(() => {
         const s = new Set<string>();
@@ -329,12 +340,13 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
     }, [selectedEdge]);
 
     // 与骨架编辑同规则：类节点常显；实例仅在其所属类被右键展开后显示
-    const { displayNodes, displayEdges } = useMemo(() => {        const classToInstances = new Map<string, string[]>();
+    const expandedGraph = useMemo(() => {
+        const classToInstances = new Map<string, string[]>();
         const instanceToClass = new Map<string, string>();
         graphEdges.forEach((e) => {
             const label = e.label || e.data?.label || e.data?.relation || '';
             const isTypeEdge = label === 'rdf:type' || e.data?.relation === 'instance_of';
-            if (isTypeEdge && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type)) {
+            if (isTypeEdge && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
                 const classId = String(e.target);
                 if (!classToInstances.has(classId)) classToInstances.set(classId, []);
                 classToInstances.get(classId)!.push(String(e.source));
@@ -379,6 +391,9 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         };
     }, [graphNodes, graphEdges, expandedNodeIds]);
 
+    const { displayNodes, displayEdges, pageControls } = useCanvasPage(
+        expandedGraph, neighborhoodPinId || highlightNodeId || selectedNode?.id || focusRequest?.nodeId);
+
     // ── 左侧列表树（与骨架编辑同款：类 → 实例）──
     const buildTreeData = useCallback(() => {
         const classNodes = graphNodes.filter((n) => CLASS_TYPES.has((n.data || {}).type));
@@ -386,7 +401,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         const linkedInstances = new Set<string>();
         graphEdges.forEach((e) => {
             const label = e.label || e.data?.label || e.data?.relation || '';
-            if ((label === 'rdf:type' || e.data?.relation === 'instance_of') && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type)) {
+            if ((label === 'rdf:type' || e.data?.relation === 'instance_of') && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
                 const classId = String(e.target);
                 (classToInstances[classId] = classToInstances[classId] || []).push(e.source);
                 linkedInstances.add(String(e.source));
@@ -411,7 +426,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
             const classKey = String(classNode.id);
             // 多类归属实例会重复出现：去重 + 组合 key（antd Tree key 必须全局唯一）
             const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
-                const inst = graphNodes.find((n) => n.id === iid);
+                const inst = nodeById.get(String(iid));
                 return {
                     title: inst?.data?.label || '未命名实例',
                     key: makeInstanceTreeKey(classKey, String(iid)),
@@ -436,7 +451,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
 
     // 列表树右上角只放一个「全部展开 / 全部收起」（2026-11-20）：按当前是否已全展开切换。
     // 面板收起时不计算树数据，省掉一次整图遍历。
-    const listTreeData = isLeftPanelExpanded ? buildTreeData() : [];
+    const listTreeData = useMemo(() => isLeftPanelExpanded ? buildTreeData() : [], [isLeftPanelExpanded, buildTreeData]);
     // 只看有子节点的类：没有实例的类展开不了，不该让按钮永远停在「全部展开」
     const listExpandableNodes = listTreeData.filter((n: any) => (n.children?.length ?? 0) > 0);
     const listTreeAllExpanded = listExpandableNodes.length > 0
@@ -468,7 +483,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         const classIdsWithInstances = new Set(
             graphEdges
                 .filter((e) => (e.label === 'rdf:type' || e.data?.relation === 'instance_of')
-                    && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type))
+                    && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type))
                 .map((e) => String(e.target))
         );
         setExpandedNodeIds(new Set(classIdsWithInstances));
@@ -567,7 +582,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
 
     const handleTogglePublish = async () => {
         try {
-            const p = await projectsApi.getProject(projectId);
+            const p = await projectsApi.getProject(projectId, { lean: true });
             if (p.is_published) {
                 setUnpublishConfirmOpen(true);
             } else {
@@ -585,7 +600,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         try {
             await projectsApi.unpublishProject(Number(projectId));
             message.success('已取消发布');
-            const updated = await projectsApi.getProject(projectId);
+            const updated = await projectsApi.getProject(projectId, { lean: true });
             setIsPublished(!!updated.is_published);
             onChanged?.();
         } catch (error: any) {
@@ -658,7 +673,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                     onExpandNode={(nid, opts) => focusCanvasNode(nid, opts)}
                     reloadKey={editTick}
                     extraNodeActions={(nid) => {
-                        const node = graphNodes.find((n) => String(n.id) === nid);
+                        const node = nodeById.get(String(nid));
                         if (!isInstanceNode(node)) return null; // 类节点的编辑走「骨架编辑」
                         return (
                             <>
@@ -901,7 +916,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                         onAction={() => setTreeSearchValue('')}
                                     />
                                 ) : (
-                                    <Tree
+                                    <Tree height={540} virtual
                                         showIcon
                                         expandedKeys={Array.from(manualExpandedKeys)}
                                         onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}
@@ -936,6 +951,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                 className="flex items-center gap-1 px-2 py-1.5 rounded-lg border"
                                 style={{ background: 'rgba(19, 26, 42, 0.92)', borderColor: '#1A2233', backdropFilter: 'blur(6px)' }}
                             >
+                                {pageControls}
                                 {/* 文案自己说明动作（2026-11-19）：展开中显示「收起实例」、收起时显示「展开实例」，
                                     不再靠悬停提示复述按钮要做什么 */}
                                 <Button
@@ -976,8 +992,9 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                     }}
                                     onNodesChange={(updatedNodes) => {
                                         if (Array.isArray(updatedNodes)) {
+                                            const updates = new Map(updatedNodes.map(u => [u.id, u]));
                                             setGraphNodes((prev) => prev.map((n) => {
-                                                const updated = updatedNodes.find((u) => u.id === n.id);
+                                                const updated = updates.get(n.id);
                                                 return updated ? { ...n, position: updated.position } : n;
                                             }));
                                             if (updatedNodes.length > 0) setHasUnsavedChanges(true);

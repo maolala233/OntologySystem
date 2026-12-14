@@ -289,11 +289,17 @@ def list_ai_actions(project_id: int,
     算成"AI 处理"。历史积压 pending 在下一轮构建会被自动决策，不会出现在此。
     """
     require_project_role(project_id, "viewer", current_user, db)
-    proj = db.query(Project).filter(Project.id == project_id).first()
-    if proj is None:
+    # 只为了取 build_progress（本轮构建起点）；不要读整行 Project——
+    # 大项目 graph_data 可达数十 MB（项目 409 实测该接口 1.0s+）。
+    from types import SimpleNamespace
+
+    bp_row = (db.query(Project.build_progress)
+              .filter(Project.id == project_id).first())
+    if bp_row is None:
         from fastapi import HTTPException
 
         raise HTTPException(status_code=404, detail="项目不存在")
+    proj = SimpleNamespace(build_progress=bp_row[0])
     rows = (db.query(ReviewItem)
             .filter(ReviewItem.project_id == project_id,
                     ReviewItem.decided_by.is_(None),

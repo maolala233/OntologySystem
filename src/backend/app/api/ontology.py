@@ -331,15 +331,26 @@ def get_my_projects_paged(
                 raise HTTPException(
                     status_code=400,
                     detail="当前数据库不支持按 draft/ready 状态筛选")
-            arch_expr = _project_archived_count_expr(db) or func.literal(0)
+            arch_expr = _project_archived_count_expr(db)
+            if arch_expr is None:  # 表达式不能走 `or`（SQLAlchemy 禁止子句真值判断）
+                arch_expr = func.literal(0)
             active_cls = cls_expr - arch_expr
             if "ready" in wanted:
                 preds.append(and_(idle_cond, not_published, active_cls > 0))
             if "draft" in wanted:
                 preds.append(and_(idle_cond, not_published, active_cls == 0))
         status_cond = or_(*preds)
-        rows_q = rows_q.filter(status_cond)
         count_q = count_q.filter(status_cond)
+        # draft/ready 的判定要读 graph_data（json_length），把它留在排序查询的
+        # WHERE 里会让 filesort 把宽行带进排序缓冲区，MySQL 报 1038
+        # "Out of sort memory"（2026-12-14 项目筛选实测：ready 103 行 + 按时间
+        # 排序必现，draft 30 行不触发）。把谓词收进 ID 子查询，外层只排轻量行。
+        from sqlalchemy import select as sa_select
+
+        id_sub = sa_select(Project.id).where(status_cond)
+        if scope != "all":
+            id_sub = id_sub.where(Project.owner_id == current_user.id)
+        rows_q = rows_q.filter(Project.id.in_(id_sub.scalar_subquery()))
 
     sort_col = _PROJECT_SORT_COLUMNS[sort_by]
     order_by = [sort_col.asc() if order == "asc" else sort_col.desc()]
@@ -381,13 +392,18 @@ def get_public_projects(db: Session = Depends(get_db)):
 @router.get("/{project_id}", response_model=ProjectListItem)
 def get_project(project_id: int, lean: bool = Query(False),
                 current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    from sqlalchemy.orm import joinedload
+    from sqlalchemy.orm import defer, joinedload
 
     # 使用 joinedload 预加载 domain 和 owner 信息
-    project = db.query(Project).options(
+    q = db.query(Project).options(
         joinedload(Project.domain),
         joinedload(Project.owner)
-    ).filter(Project.id == project_id).first()
+    )
+    if lean:
+        # 轻量详情只给身份与状态：绝不能把整行 graph_data 读进 Python
+        # （单项目可达数十 MB，2026-12-14 项目 409 实测 lean 也要 1.9s）。
+        q = q.options(defer(Project.graph_data), defer(Project.ttl_content))
+    project = q.filter(Project.id == project_id).first()
 
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -397,15 +413,35 @@ def get_project(project_id: int, lean: bool = Query(False),
     # 状态标签必须按发布/管线/骨架实况计算，2026-11-05）
     from app.schemas.ontology import ProjectListItem
 
-    item = ProjectListItem.model_validate(project)
-    gd = project.graph_data if isinstance(project.graph_data, dict) else {}
-    schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
-    # 与列表/构建结果同口径：归档类不算活动类
-    _archived_labels = {str(c.get("label")) for c in (schema.get("archived_classes") or [])
-                        if isinstance(c, dict)}
-    classes_total = len([c for c in (schema.get("classes") or [])
-                         if isinstance(c, dict) and c.get("label")
-                         and str(c.get("label")) not in _archived_labels])
+    if lean:
+        # 类数在库里算（JSON_LENGTH），不把 graph_data 传到应用侧；
+        # 口径与列表页一致：活动类 = 全部类 - 归档类。
+        cls_expr = _project_class_count_expr(db)
+        arch_expr = _project_archived_count_expr(db)
+        cls_n = int(db.query(cls_expr).filter(Project.id == project_id).scalar() or 0) \
+            if cls_expr is not None else 0
+        arch_n = int(db.query(arch_expr).filter(Project.id == project_id).scalar() or 0) \
+            if arch_expr is not None else 0
+        classes_total = max(0, cls_n - arch_n)
+        item = ProjectListItem.model_validate({
+            "id": project.id, "name": project.name, "description": project.description,
+            "owner_id": project.owner_id, "owner": project.owner,
+            "domain_id": project.domain_id, "domain": project.domain,
+            "graph_data": None, "ttl_content": None,
+            "is_published": bool(project.is_published),
+            "created_at": project.created_at, "updated_at": project.updated_at,
+            "schema_locked": bool(project.schema_locked),
+        })
+    else:
+        item = ProjectListItem.model_validate(project)
+        gd = project.graph_data if isinstance(project.graph_data, dict) else {}
+        schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+        # 与列表/构建结果同口径：归档类不算活动类
+        _archived_labels = {str(c.get("label")) for c in (schema.get("archived_classes") or [])
+                            if isinstance(c, dict)}
+        classes_total = len([c for c in (schema.get("classes") or [])
+                             if isinstance(c, dict) and c.get("label")
+                             and str(c.get("label")) not in _archived_labels])
     from sqlalchemy import func as sa_func
 
     from app.tasks.pipeline_tasks import pipeline_build_active, pipeline_schedule_for
@@ -437,6 +473,32 @@ def get_project(project_id: int, lean: bool = Query(False),
         item.graph_data = None
         item.ttl_content = None
     return item
+
+
+@router.get("/{project_id}/graph-data")
+def get_project_graph_data(project_id: int,
+                           current_user: User = Depends(get_current_user),
+                           db: Session = Depends(get_db)):
+    """原始 graph_data（画布 Tab 专用）：库里取字符串直接回传，不反序列化。
+
+    2026-12-14 性能优化：项目 409（14.7k 实例/41k 边）的 graph_data 约 34MB，
+    走 ORM + Pydantic 序列化要 3s+；这里用 text 查询拿 JSON 文本原样回传，
+    服务端只做 IO，浏览器拿到的仍是同一份 JSON（gzip 后约 3MB）。
+    """
+    from app.core.deps import require_project_role
+
+    require_project_role(project_id, "viewer", current_user, db)
+    from sqlalchemy import text as sa_text
+
+    raw = db.execute(
+        sa_text("SELECT graph_data FROM projects WHERE id = :pid"),
+        {"pid": project_id}).scalar()
+    if raw is None:
+        return Response(content='{"nodes": [], "edges": []}', media_type="application/json")
+    if not isinstance(raw, str):
+        raw = json.dumps(raw, ensure_ascii=False)
+    return Response(content=raw, media_type="application/json")
+
 
 # 创建新项目
 @router.post("", response_model=ProjectResponse)

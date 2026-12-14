@@ -294,25 +294,34 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
 
     # L2/L3：组内候选对
     vector_pairs: list[tuple[int, int]] = []  # (i, j) 待向量判定
-    for _cls, members in by_class.items():
-        if len(members) < 2:
-            continue
-        if blocking != "pinyin":
-            continue
-        if embeddings_fn is not None:
-            # L3 可用时类内全对交向量终判（max_vector_pairs 封顶）：
-            # 拼音 blocking 只是无向量时的粗筛，会漏"音远义近"的候选
-            for x in range(len(members)):
-                for y in range(x + 1, len(members)):
-                    i, j = index_of[id(members[x])], index_of[id(members[y])]
-                    if find(i) != find(j):
-                        # 编码形豁免（349 根治）：不同编码 = 不同对象，向量对
-                        # 短编码余弦虚高，绝不做模糊合并
-                        if _is_code_like(ents[i]["label"]) and _is_code_like(ents[j]["label"]):
-                            continue
-                        if _differs_only_by_numbers(ents[i]["label"], ents[j]["label"]):
-                            continue  # 同名骨架不同编号/IP：不同对象
-                        vector_pairs.append((min(i, j), max(i, j)))
+    if embeddings_fn is not None and blocking == "pinyin" and max_vector_pairs > 0:
+        # 原先生成全部同类组合再排序截断。按原下标字典序直接生成前 K 个合法对。
+        from bisect import bisect_right
+
+        codes = [_is_code_like(e["label"]) for e in ents]
+        names = [normalize_label(e["label"]) for e in ents]
+        shapes = [re.sub(r"\d+", "#", name) for name in names]
+        indices, noncodes = {}, {}
+        for i, e in enumerate(ents):
+            cls = e["class_label"]
+            indices.setdefault(cls, []).append(i)
+            if not codes[i]:
+                noncodes.setdefault(cls, []).append(i)
+        for i, e in enumerate(ents):
+            if len(vector_pairs) >= max_vector_pairs:
+                break
+            bucket = (noncodes if codes[i] else indices).get(e["class_label"], [])
+            for pos in range(bisect_right(bucket, i), len(bucket)):
+                j = bucket[pos]
+                if names[i] and names[j] and names[i] != names[j] and shapes[i] == shapes[j]:
+                    continue
+                if find(i) != find(j):
+                    vector_pairs.append((i, j))
+                    if len(vector_pairs) >= max_vector_pairs:
+                        break
+
+    for members in by_class.values():
+        if len(members) < 2 or blocking != "pinyin" or embeddings_fn is not None:
             continue
         # blocking 桶：全拼键 + 首字母键 + 音节键（防"星辰1号/星辰一号"这类接续差异漏配）
         buckets: dict[str, list[int]] = {}

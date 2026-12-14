@@ -105,7 +105,7 @@ type ProvRow = { id: number; document_id: number | null; document_name: string |
                 chunk_index: number | null; evidence: string | null;
                 method?: string | null; checksum?: string | null;
                 char_start?: number | null; char_end?: number | null;
-                locator?: { kind?: string; signature?: string; row_index?: number; row_text?: string } | null };
+                locator?: { kind?: string; parts?: { chunk_no: number; start: number; end: number; quote: string }[]; signature?: string; row_index?: number; row_text?: string } | null };
 
 function EvidenceCards({ rows, projectId }: { projectId: number; rows: ProvRow[] }) {
     const [ctxProv, setCtxProv] = useState<ProvRow | null>(null);
@@ -137,7 +137,14 @@ function EvidenceCards({ rows, projectId }: { projectId: number; rows: ProvRow[]
                         {p.checksum && <Tooltip title={`checksum ${p.checksum}`}><Text code className="text-[10px]">{p.checksum.slice(0, 10)}…</Text></Tooltip>}
                     </div>
                     <Paragraph className="!mb-0 text-gray-800" style={{ fontSize: 13 }}>
-                        “{(p.evidence || '').trim()}”
+                        {p.locator?.kind === 'prose' && Array.isArray(p.locator.parts) && p.locator.parts.length > 1
+                            ? p.locator.parts.map((part) => (
+                                <span key={part.chunk_no} className="block">
+                                    <Tag color="blue">切片 #{part.chunk_no} · 字符 [{part.start}, {part.end})</Tag>
+                                    “{part.quote}”
+                                </span>
+                            ))
+                            : `“${(p.evidence || '').trim()}”`}
                     </Paragraph>
                     <div className="flex items-center gap-3 mt-1">
                         {p.document_id && p.chunk_index != null && (

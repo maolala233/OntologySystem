@@ -579,12 +579,13 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
         const seedPosById = new Map<string, { x: number; y: number }>();
         if (newNodeIds.size > 0) {
             const classIdByInstance = new Map<string, string>();
+            const typeIndex = new Map(nodes.map(n => [String(n.id), n.data?.type]));
             edges.forEach((e: any) => {
                 const label = e.label || e.data?.label || e.data?.relation || '';
                 const isTypeEdge = label === 'rdf:type' || e.data?.relation === 'instance_of';
                 const srcId = String(e.source);
                 const tgtId = String(e.target);
-                const tgtIsClass = normalizeNodeType(nodes.find(n => String(n.id) === tgtId)?.data?.type) === NODE_TYPES.CLASS;
+                const tgtIsClass = normalizeNodeType(typeIndex.get(tgtId)) === NODE_TYPES.CLASS;
                 if (isTypeEdge && tgtIsClass) classIdByInstance.set(srcId, tgtId);
             });
             const byClass = new Map<string, string[]>();

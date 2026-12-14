@@ -72,7 +72,8 @@ def decide_item(item, user, action: str, edited_payload: dict | None = None,
     log_action(db, user.id, f"review.{action}", "review_item", item.id,
                {"item_type": item.item_type, "project_id": item.project_id,
                 "effect": effect, "note": note}, ip=ip)
-    db.commit()
+    if not (item.item_type == "axiom_suggestion" and db.info.get("axiom_batch")):
+        db.commit()
     return {"id": item.id, "status": item.status, "effect": effect}
 
 
@@ -574,7 +575,8 @@ def _approve_axiom_suggestion(item, user, payload: dict, db: Session) -> dict:
     from app.infrastructure.database import Project
     from app.services.axiom_store import declare_axiom
 
-    proj = db.query(Project).filter(Project.id == item.project_id).first()
+    proj = db.get(Project, item.project_id) if db.info.get("axiom_batch") else (
+        db.query(Project).filter(Project.id == item.project_id).first())
     if proj is None:
         return {"skipped": "项目不存在"}
     return declare_axiom(db, proj, payload)

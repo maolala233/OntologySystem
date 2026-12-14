@@ -123,7 +123,9 @@ def _default_chunk_params(project_id: int | None = None) -> ChunkParams:
 # v9（2026-11-23）：表格切片修复——图片占位符不再截断表格（docling 把截图/图注夹在
 # 表格行之间会把一张表拆成两片、续片丢表头/误把数据行当表头）；容忍表头与分隔行之间
 # 的空行；孤立图片占位符不再单独成 10 token 碎片。旧 v8 切片需重解析。
-PARSE_FINGERPRINT_VERSION = 9
+# v10：稀疏宽表不再把所有行补到最宽列，超长表格行分段，偏移和向量需随之更新。
+# v11：按结构化记录边界分片，允许抽取和检索按原始偏移关联同一条记录。
+PARSE_FINGERPRINT_VERSION = 11
 
 
 def _hash_signature(payload: dict) -> str:
@@ -313,7 +315,11 @@ def run_parse(document_id: int, backend: str = "auto",
         # 水印/版式文字清洗（2026-11-23）：带水印 PDF 会把「内部资料/禁止外传/姓名/日期」
         # 混进正文（docling 文本路径与 OCR 路径都会），污染切片/抽取/向量化。
         # 只删跨页高频重复的短版式串，表格行/标题/代码块不动；删太多则整体放弃。
-        full_text, wm_stats = strip_watermarks(full_text)
+        # JSON 字符串和重复成员不是版式水印，清洗可能破坏语法或删去真实属性。
+        if _file_ext(doc.filename) == "json":
+            wm_stats = {"skipped": True}
+        else:
+            full_text, wm_stats = strip_watermarks(full_text)
         if wm_stats.get("lines_removed") or wm_stats.get("phrases_removed"):
             logger.info(
                 f"[pipeline] 文档 {doc.id} 水印/版式文字清洗: 删行={wm_stats['lines_removed']} "
@@ -327,6 +333,12 @@ def run_parse(document_id: int, backend: str = "auto",
         params = effective_chunk_params(doc.project_id, chunk_params)
         chunks = chunk_text(full_text, params)
         quality = assess_parse_quality(full_text, chunks)
+        for fmt in ("graph", "incomplete"):
+            quality[fmt + "_records"] = len({c.meta["record_start"] for c in chunks
+                                             if c.meta.get("record_format") == fmt})
+        if quality["incomplete_records"]:
+            quality["grade"] = "medium"
+            logger.warning(f"[pipeline] 文档 {doc.id} 含 {quality['incomplete_records']} 条不完整图记录")
         quality["watermark_lines_removed"] = wm_stats.get("lines_removed", 0)
         quality["watermark_cleaning_skipped"] = bool(wm_stats.get("skipped"))
         _mark("chunk")
@@ -392,6 +404,9 @@ def run_parse(document_id: int, backend: str = "auto",
         _sub["error"] = str(e)[:300]
         profile_metric(f"parse_doc_{document_id}", _sub)
         try:
+            # flush/commit 失败后会话必须先回滚，否则状态回写也会失败，
+            # 文档卡在 parsing，手动重解析会一直返回 409。
+            db.rollback()
             if doc is not None:
                 doc.parse_status = "failed"
                 doc.parse_error = str(e)[:2000]
@@ -454,17 +469,27 @@ def _sync_chunks_to_vector_now(doc: UploadedDocument, chunks) -> int:
                 f'project_id == {doc.project_id} and source_file == "{doc.filename}"')
         except Exception as e:  # noqa: BLE001 —— 清旧失败不阻断写入
             logger.warning(f"[pipeline] 文档 {doc.id} 旧向量清理失败: {e}")
+        # 文本已写入独立的 text、source_quote（默认取 text）、chunk_text 字段。
+        # JSON 只存定位信息，避免两份重复正文使 Milvus metadata 超过 65535 字节。
+        texts = [c.text for c in chunks]
         metas = [{"source_file": doc.filename,
-                  "source_quote": c.text,  # 全文存入（QA 上下文 quote 上限 1500，截短会丢答案段）
                   "source_document_id": doc.id,
                   "chunk_index": i,
                   "char_start": c.start_index,
-                  "char_end": c.end_index,
-                  "chunk_text": c.text}
+                  "char_end": c.end_index}
                  for i, c in enumerate(chunks)]
-        vm.insert_data([c.text for c in chunks], metas, project_id=doc.project_id)
-        logger.info(f"[pipeline] 文档 {doc.id} 向量入库完成: {len(chunks)} 条")
-        return len(chunks)
+        from app.adapters.structured_records import record_context
+
+        # 仅为向量化补充行标识，正文、引用和溯源坐标仍取原始切片。
+        for c, m in zip(chunks, metas):
+            ctx = record_context(c.meta)
+            if ctx:
+                m["record_context"] = ctx
+            m["record_start"] = c.meta.get("record_start")
+        written = vm.insert_data(texts, metas, project_id=doc.project_id, chunk_texts=texts)
+        log = logger.info if written == len(chunks) else logger.warning
+        log(f"[pipeline] 文档 {doc.id} 向量入库完成: {written}/{len(chunks)} 条")
+        return written
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[pipeline] 向量入库失败（不阻断解析）doc={doc.id}: {e}")
         return 0

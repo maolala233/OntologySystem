@@ -6,6 +6,7 @@
 # （新手项目往往只开基础模块，管线跨多模块，任一持有即可；项目角色仍须 editor）。
 from __future__ import annotations
 
+import json
 import time
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -399,11 +400,10 @@ def get_build_report(
     """构建报告（人话版 markdown）：最近一次一键构建的类树/统计/CQ 验证/
     业务规则/采集表规则层/待确认项。纯模板渲染，构建收尾自动更新。"""
     require_project_role(project_id, "viewer", current_user, db)
-    proj = db.query(Project).filter(Project.id == project_id).first()
-    if proj is None:
+    row = db.query(Project.graph_data["build_report"]).filter(Project.id == project_id).first()
+    if row is None:
         raise NotFoundError(f"项目不存在: {project_id}")
-    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-    report = gd.get("build_report") if isinstance(gd.get("build_report"), dict) else None
+    report = row[0] if isinstance(row[0], dict) else {}
     return {"markdown": (report or {}).get("markdown"),
             "generated_at": (report or {}).get("generated_at")}
 
@@ -420,7 +420,13 @@ def build_summary_endpoint(
     轻量聚合（全部读 graph_data 与既有行表/审核表，零 LLM 调用）。
     """
     require_project_role(project_id, "viewer", current_user, db)
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    # graph_data 可能是数十 MB（项目 409 实测 34MB）：构建结果页只需要 schema
+    # 与 is_published，绝不能把整行 blob 读进 Python（2026-12-14 实测 3.5s）。
+    from sqlalchemy.orm import defer
+
+    proj = (db.query(Project)
+            .options(defer(Project.graph_data), defer(Project.ttl_content))
+            .filter(Project.id == project_id).first())
     if proj is None:
         raise NotFoundError(f"项目不存在: {project_id}")
     from sqlalchemy import func as sa_func
@@ -429,8 +435,20 @@ def build_summary_endpoint(
     from app.infrastructure.database import Entity, Relation
     from app.services.axiom_store import list_axioms
 
-    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-    schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    from sqlalchemy import text as sa_text
+
+    # schema 在 MySQL 侧按路径取（只回传类/属性小 JSON），不走整列反序列化。
+    schema_raw = db.execute(
+        sa_text("SELECT JSON_EXTRACT(graph_data, '$.schema') FROM projects WHERE id = :pid"),
+        {"pid": project_id}).scalar()
+    if isinstance(schema_raw, (bytes, bytearray)):
+        schema_raw = schema_raw.decode("utf-8", "ignore")
+    try:
+        schema = json.loads(schema_raw) if isinstance(schema_raw, str) else (schema_raw or {})
+    except (TypeError, ValueError):
+        schema = {}
+    if not isinstance(schema, dict):
+        schema = {}
     _archived_labels = {str(c.get("label")) for c in (schema.get("archived_classes") or [])
                         if isinstance(c, dict)}
     classes = [c for c in schema.get("classes") or []
@@ -485,23 +503,33 @@ def build_summary_endpoint(
 
     parse_docs: list[dict] = []
     grade_counts = {"high": 0, "medium": 0, "low": 0}
+    # 只取元信息列：text_content 是全文（项目 409 约 5.8MB），仅旧数据缺
+    # parse_quality 时才按需加载；切片也只先取 meta，不取 text 正文。
     docs = (db.query(UploadedDocument)
+            .options(defer(UploadedDocument.text_content))
             .filter(UploadedDocument.project_id == project_id,
                     UploadedDocument.deleted_at.is_(None))
             .order_by(UploadedDocument.id).all())
     for doc in docs:
-        chunks = (db.query(DocumentChunk)
-                  .filter(DocumentChunk.document_id == doc.id)
-                  .order_by(DocumentChunk.chunk_index).all())
+        chunk_metas = (db.query(DocumentChunk.meta, DocumentChunk.chunk_index)
+                       .filter(DocumentChunk.document_id == doc.id)
+                       .order_by(DocumentChunk.chunk_index).all())
         q = None
-        for c in chunks:
-            meta = c.meta if isinstance(c.meta, dict) else {}
-            if isinstance(meta.get("parse_quality"), dict):
+        for meta, _idx in chunk_metas:
+            if isinstance(meta, dict) and isinstance(meta.get("parse_quality"), dict):
                 q = meta["parse_quality"]
                 break
         if q is None:
+            # 旧数据没有体检结果：才加载切片正文做即时体检（一次性成本）
+            texts = [t or "" for (t,) in
+                     db.query(DocumentChunk.text)
+                     .filter(DocumentChunk.document_id == doc.id)
+                     .order_by(DocumentChunk.chunk_index).all()]
+            from types import SimpleNamespace
+
             q = assess_parse_quality(
-                doc.text_content or "\n".join((c.text or "") for c in chunks), chunks)
+                doc.text_content or "\n".join(texts),
+                [SimpleNamespace(text=t) for t in texts])
         grade = str(q.get("grade") or "low")
         grade_counts[grade] = grade_counts.get(grade, 0) + 1
         parse_docs.append({
@@ -510,7 +538,7 @@ def build_summary_endpoint(
             "grade": grade,
             "chars": int(q.get("chars") or 0),
             "lines": int(q.get("lines") or 0),
-            "chunks": int(q.get("chunks") or len(chunks)),
+            "chunks": int(q.get("chunks") or len(chunk_metas)),
             "table_lines": int(q.get("table_lines") or 0),
             "heading_lines": int(q.get("heading_lines") or 0),
             "empty_chunks": int(q.get("empty_chunks") or 0),
@@ -531,7 +559,11 @@ def build_summary_endpoint(
 
     by_class = class_distribution(db, project_id)
 
-    axioms = list_axioms(proj)
+    # list_axioms 只读 graph_data.schema（公理都挂在 object_properties 上）：
+    # 传轻量 shim，避免访问 proj.graph_data 触发 34MB 懒加载（2026-12-14）。
+    from types import SimpleNamespace
+
+    axioms = list_axioms(SimpleNamespace(graph_data={"schema": schema}))
     reviews = _reviews_summary(db, project_id)
 
     # ── 结果总览明细（2026-11 交互改版）：类属性/类间关系/实例清单/实例关系 ──
@@ -546,8 +578,11 @@ def build_summary_endpoint(
                 .filter(Relation.project_id == project_id,
                         Relation.status.notin_(("rejected",)))
                 .limit(500).all())
-    ent_index = {e.id: e for e in db.query(Entity).filter(
-        Entity.project_id == project_id).all()}
+    # 只取这 500 条关系涉及的实体 id→label（原来整表 1.4 万行连 props 全拉）。
+    _need_ids = {r.subject_id for r in rel_rows} | {r.object_id for r in rel_rows}
+    ent_index = dict(
+        db.query(Entity.id, Entity.label).filter(Entity.id.in_(_need_ids)).all()
+    ) if _need_ids else {}
     class_names = {str(c.get("label") or "") for c in classes}
     class_relations = [
         {"predicate": str(o.get("label") or ""),
@@ -609,10 +644,8 @@ def build_summary_endpoint(
                                 for e in inst_rows]},
         "instance_relations": [{"subject_id": r.subject_id, "object_id": r.object_id,
                                 "predicate": r.predicate,
-                                "subject_label": (ent_index.get(r.subject_id).label
-                                                  if ent_index.get(r.subject_id) else ""),
-                                "object_label": (ent_index.get(r.object_id).label
-                                                 if ent_index.get(r.object_id) else "")}
+                                "subject_label": (ent_index.get(r.subject_id) or ""),
+                                "object_label": (ent_index.get(r.object_id) or "")}
                                for r in rel_rows],
         "relations_total": int(rel_total),
         "relation_stats": relation_stats,
@@ -654,7 +687,9 @@ def build_summary_endpoint(
     try:
         from app.services.skeleton_service import project_skeleton_meta
 
-        summary_out["skeleton"] = project_skeleton_meta(db, proj)
+        # 也只读 graph_data.schema：传 shim，别再触发 34MB 懒加载。
+        summary_out["skeleton"] = project_skeleton_meta(
+            db, SimpleNamespace(graph_data={"schema": schema}))
     except Exception:  # noqa: BLE001
         summary_out["skeleton"] = schema.get("skeleton") or None
     summary_out["mapping_template_hits"] = int(schema.get("mapping_template_hits") or 0)

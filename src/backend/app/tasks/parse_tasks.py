@@ -49,6 +49,9 @@ def _parse_worker_alive(timeout: float = 1.0) -> bool:
     N×(2s+active_queues) 才返回。这里只查 active_queues 并缓存，与
     extract_tasks._extract_worker_alive 同口径。
     """
+    # 本机开发与容器共用中间件时，避免构建被旧镜像的 worker 取走。
+    if os.getenv("ONTOLOGY_DEV_INLINE") == "1":
+        return False
     global _alive_cache
     now = time.monotonic()
     if _alive_cache is not None:

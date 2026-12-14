@@ -113,6 +113,7 @@ class RetrievedSource(BaseModel):
     ref_type: str = "vector_chunk"  # vector_chunk | graph_edge | graph_node | keyword_chunk | inference | axiom
     score: float = 0.0
     source_document_id: int | None = None  # 前端跳文档预览用
+    chunk_index: int | None = None
     # 展示层结构化字段（2026-12-02，参考 qOntology 答案卡）：把技术 ref_type 翻译成
     # 业务分层「本体事实/业务规则/语义推理/文档证据」，并给证据卡提供 实体-关系 标题行；
     # 全部可选，检索/排序逻辑不读取这些字段。
@@ -186,6 +187,20 @@ def _match_entities(db: Session, query: RetrievalQuery) -> list[Entity]:
     q = query.question.strip()
     if not q:
         return []
+    # 完整名称命中时不再用共享前后缀扩展一批无关节点。避免读取整图的长属性。
+    from sqlalchemy import func
+
+    # 只按轻量字段排序。MySQL 对整行排序时，单个长 JSON 属性就可能耗尽 sort_buffer。
+    candidates = (db.query(Entity.id, Entity.label)
+                  .filter(Entity.project_id == query.project_id, Entity.is_class_node.is_(False),
+                          Entity.status != "rejected",
+                          func.instr(func.lower(q), func.lower(Entity.label)) > 0))
+    exact = sorted((r for r in candidates if len(r.label.strip()) >= 2),
+                   key=lambda r: (-len(r.label), r.id))[:8]
+    if exact:
+        matched = {e.id: e for e in db.query(Entity).filter(
+            Entity.project_id == query.project_id, Entity.id.in_([r.id for r in exact])).all()}
+        return [matched[r.id] for r in exact if r.id in matched]
     ents = (
         db.query(Entity)
         .filter(
@@ -211,9 +226,10 @@ def _match_entities(db: Session, query: RetrievalQuery) -> list[Entity]:
                         best = max(best, 4.5 + min(len(pn), 20) / 40.0)
         if best == 0.0:
             # 属性值锚点：值长 ≥4（排除"已接入"/评级"A"这类低区分度值）
-            for v in (e.props or {}).values():
+            for k, v in (e.props or {}).items():
                 s = str(v).strip().lower()
-                if len(s) >= 4 and s in ql:
+                threshold = 2 if k in ("name", "label", "id", "key") else 4
+                if threshold <= len(s) <= len(ql) and s in ql:
                     best = 4.0
                     break
         if best > 0:
@@ -398,7 +414,7 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
     out: list[RetrievedSource] = []
     # 逐类来源构成（通用：认实例 source_quote 的文件前缀）；行表溯源为准，graph_data 聚合兜底
     try:
-        _proj = db.query(Project).filter(Project.id == query.project_id).first()
+        _proj = db.get(Project, query.project_id)
         _doc_dist = _cls_doc_dist(_proj.graph_data) if _proj is not None else {}
     except Exception:  # noqa: BLE001
         _doc_dist = {}
@@ -661,7 +677,7 @@ def _tbox_class_anchor(query: RetrievalQuery, db: Session) -> list[str]:
         if not anchors:
             from app.infrastructure.database import Project
 
-            proj = db.query(Project).filter(Project.id == query.project_id).first()
+            proj = db.get(Project, query.project_id)
             if proj is not None and sync_tbox_index(query.project_id, proj.graph_data) > 0:
                 anchors = search_class_anchors(query.question, query.project_id)
         return [label for label, _sim in anchors]
@@ -734,7 +750,7 @@ def _axiom_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     """
     from app.infrastructure.database import Project
 
-    proj = db.query(Project).filter(Project.id == query.project_id).first()
+    proj = db.get(Project, query.project_id)
     schema = proj.graph_data.get("schema") \
         if proj is not None and isinstance(proj.graph_data, dict) else None
     axioms = _schema_axioms(schema)
@@ -792,7 +808,7 @@ def _rule_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     """
     from app.infrastructure.database import DataRule, OntologyRule, Project
 
-    proj = db.query(Project).filter(Project.id == query.project_id).first()
+    proj = db.get(Project, query.project_id)
     if proj is None:
         return []
     gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
@@ -1020,16 +1036,15 @@ def _graph_expand(db: Session, query: RetrievalQuery, seeds: list[Entity]) -> li
             vv = "" if pv is None else str(pv).strip()
             if not kk or not vv:
                 continue
+            # 超长属性通过原文检索定位，避免一个属性撑满全部问答上下文。
+            if len(vv) > 1500:
+                vv = _focus_quote(vv, sorted(_question_terms(query.question), key=len, reverse=True))
             facts.append({"subject": e.label, "predicate": kk, "object": vv,
                           "hop": 1, "score": 0.95, "entity_ids": [e.id]})
     frontier_ids = [e.id for e in seeds]
     seen_edges: set[tuple[int, str, int]] = set()
-    # 实体一次拉全（N+1 根治：旧实现对每条边再各查 2 次实体——大语料下 BFS
-    # 退化为数百次点查，图模式检索 240s 超时（项目 253 实测），RAG 只要 7s）
-    all_ids = {e.id for e in db.query(Entity.id).filter(Entity.project_id == query.project_id).all()}
-    ent_by_id = {e.id: e for e in db.query(Entity).filter(
-        Entity.project_id == query.project_id,
-        Entity.id.in_(all_ids)).all()} if all_ids else {}
+    # 按跳批量加载实际端点，避免每次问答读取整张实例图及全部属性。
+    ent_by_id = {e.id: e for e in seeds}
     for hop in range(1, hops + 1):
         if not frontier_ids:
             break
@@ -1038,6 +1053,7 @@ def _graph_expand(db: Session, query: RetrievalQuery, seeds: list[Entity]) -> li
             .filter(
                 Relation.project_id == query.project_id,
                 Relation.subject_id.in_(frontier_ids),
+                Relation.predicate.notin_(("instance_of", "subclass_of", "rdf:type")),
                 Relation.status != "rejected",
             )
             .all()
@@ -1047,10 +1063,17 @@ def _graph_expand(db: Session, query: RetrievalQuery, seeds: list[Entity]) -> li
             .filter(
                 Relation.project_id == query.project_id,
                 Relation.object_id.in_(frontier_ids),
+                Relation.predicate.notin_(("instance_of", "subclass_of", "rdf:type")),
                 Relation.status != "rejected",
             )
             .all()
         )
+        missing = {i for r in rows for i in (r.subject_id, r.object_id)} - ent_by_id.keys()
+        if missing:
+            endpoints = db.query(Entity.id, Entity.label).filter(
+                Entity.project_id == query.project_id, Entity.id.in_(missing),
+                Entity.status != "rejected")
+            ent_by_id.update((e.id, e) for e in endpoints)
         next_ids: list[int] = []
         seen_ids: set[int] = set()
         for rel in rows:
@@ -1069,6 +1092,7 @@ def _graph_expand(db: Session, query: RetrievalQuery, seeds: list[Entity]) -> li
                 "hop": hop,
                 "score": 1.0 / hop,
                 "entity_ids": [rel.subject_id, rel.object_id],
+                "relation_id": rel.id,
             })
             other = obj if rel.subject_id in frontier_ids else subj
             if other.id not in seen_ids and other.id not in frontier_ids:
@@ -1115,6 +1139,7 @@ def _vector_sources(query: RetrievalQuery) -> list[RetrievedSource]:
             ref_type="vector_chunk",
             score=round(sim, 4),
             source_document_id=meta.get("source_document_id"),
+            chunk_index=meta.get("chunk_index"),
             evidence_kind="document",
         ))
     return out
@@ -1185,6 +1210,7 @@ def _keyword_sources_indexed(query: RetrievalQuery, db: Session) -> list[Retriev
             # MATCH 分数跨度大，融合排序用名次分更稳定（与向量分同量级）
             score=round(max(0.30, 0.95 - i * 0.03), 4),
             source_document_id=int(r.get("document_id") or 0) or None,
+            chunk_index=r.get("chunk_index"),
             evidence_kind="document",
         ))
     return out
@@ -1203,44 +1229,41 @@ def _keyword_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource
     """路径 B 兜底：关键词召回原文切片。
 
     优先用 MySQL FULLTEXT(ngram) 索引取 top-K；索引未建（SQLite/旧库）时回退
-    最多 5000 条切片的 IDF 加权扫描，保证兼容。
+    分批扫描计算 IDF，只为得分最高的记录载入引用。
     """
     indexed = _keyword_sources_indexed(query, db)
     if indexed is not None:
         return indexed
     import math
+
     from app.infrastructure.database import DocumentChunk, UploadedDocument
     terms = _question_terms(query.question)
     if not terms:
         return []
+    hits_by_chunk = []
+    df: dict[str, int] = {}
+    n_docs = 0
     try:
         rows = (
-            db.query(DocumentChunk, UploadedDocument.filename)
+            db.query(DocumentChunk.id, DocumentChunk.text, UploadedDocument.filename)
             .join(UploadedDocument, DocumentChunk.document_id == UploadedDocument.id)
             .filter(UploadedDocument.project_id == query.project_id,
                     UploadedDocument.deleted_at.is_(None))
-            .limit(5000)
-            .all()
+            .yield_per(500)
         )
+        for cid, text, fname in rows:
+            n_docs += 1
+            lower = (text or "").lower()
+            hit = {t for t in terms if t in lower}
+            if hit:
+                hits_by_chunk.append((cid, fname or "未知来源", hit))
+                for t in hit:
+                    df[t] = df.get(t, 0) + 1
     except Exception as e:
         logger.warning(f"[retrieval] 关键词兜底查询失败：{e}")
         return []
-    if not rows:
-        return []
-    # 词项 → 命中切片集合（df）
-    hits_by_chunk: list[tuple[DocumentChunk, str, set[str]]] = []
-    df: dict[str, int] = {}
-    for chunk, fname in rows:
-        text = chunk.text or ""
-        hit = {t for t in terms if t in text}
-        if not hit:
-            continue
-        hits_by_chunk.append((chunk, fname or "未知来源", hit))
-        for t in hit:
-            df[t] = df.get(t, 0) + 1
     if not hits_by_chunk:
         return []
-    n_docs = len(rows)
     weight = {t: math.log(1 + n_docs / d) for t, d in df.items()}
     scored = [
         (sum(weight[t] for t in hit), chunk, fname)
@@ -1249,13 +1272,20 @@ def _keyword_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource
     scored.sort(key=lambda x: x[0], reverse=True)
     top_score = scored[0][0] or 1.0
     out: list[RetrievedSource] = []
-    for w, chunk, fname in scored[:min(query.top_k, 12)]:
+    best = scored[:min(query.top_k, 12)]
+    chunks = {c.id: c for c in db.query(DocumentChunk).filter(
+        DocumentChunk.id.in_([cid for _, cid, _ in best])).all()}
+    for w, cid, fname in best:
+        chunk = chunks.get(cid)
+        if chunk is None:
+            continue
         out.append(RetrievedSource(
             doc_file=fname,
             quote=_quote_clip(chunk.text or ""),
             ref_type="keyword_chunk",
             score=round(min(0.99, 0.3 + 0.6 * w / top_score), 4),
             source_document_id=chunk.document_id,
+            chunk_index=chunk.chunk_index,
             evidence_kind="document",
         ))
     return out
@@ -1364,6 +1394,69 @@ def _quote_clip(text: str, cap: int = 1500) -> str:
     return cut + "…"
 
 
+def _focus_terms(question: str) -> list[str]:
+    identifiers = re.findall(r"[a-z0-9]+(?:[._/-][a-z0-9]+)+", question.lower())
+    return sorted(identifiers + _question_terms(question), key=len, reverse=True)
+
+
+def _focus_quote(text: str, terms: list[str], cap: int = 1500) -> str:
+    """长片段优先保留匹配位置，尤其是单元格末尾和跨片命中。"""
+    if len(text) <= cap:
+        return text
+    clipped = _quote_clip(text, cap) if cap >= 1500 else text[:cap] + "…"
+    if len(text) <= len(clipped):
+        return clipped
+    folded = text.lower()
+    for term in terms:
+        pos = folded.find(term)
+        if pos >= 0:
+            if pos + len(term) <= len(clipped) - 1:
+                break
+            width = max(1, cap - 2)
+            start = max(0, min(pos - width // 3, len(text) - width))
+            return ("…" if start else "") + text[start:start + width] + (
+                "…" if start + width < len(text) else "")
+    return clipped
+
+
+def _document_context(sources, query, db):
+    """仅回查本项目有效文档，续片两侧最多各带 240 字，不跨记录。"""
+    from sqlalchemy import tuple_
+
+    from app.adapters.structured_records import record_context
+    from app.infrastructure.database import DocumentChunk, UploadedDocument
+
+    keys = {(s.source_document_id, s.chunk_index + d)
+            for s in sources if s.source_document_id and s.chunk_index is not None
+            for d in (-1, 0, 1) if s.chunk_index + d >= 0}
+    if not keys:
+        return
+    rows = db.query(DocumentChunk).join(
+        UploadedDocument, DocumentChunk.document_id == UploadedDocument.id
+    ).filter(UploadedDocument.project_id == query.project_id, UploadedDocument.deleted_at.is_(None),
+             tuple_(DocumentChunk.document_id, DocumentChunk.chunk_index).in_(keys))
+    chunks = {(c.document_id, c.chunk_index): c for c in rows}
+    terms = _focus_terms(query.question)
+    for source in sources:
+        doc, idx = source.source_document_id, source.chunk_index
+        c = chunks.get((doc, idx))
+        if c is None:
+            continue
+        meta = c.meta or {}
+        text = c.text
+        if meta.get("record_start") is not None:
+            for d in (-1, 1):
+                other = chunks.get((doc, idx + d))
+                if not other or (other.meta or {}).get("record_start") != meta["record_start"]:
+                    continue
+                if d < 0 and other.char_start <= c.char_start <= other.char_end:
+                    text = other.text[:c.char_start - other.char_start][-240:] + text
+                if d > 0 and other.char_start <= c.char_end <= other.char_end:
+                    text += other.text[c.char_end - other.char_start:][:240]
+        ctx = record_context(meta)
+        source.quote = (f"【{ctx}】\n" if ctx else "") + _focus_quote(text, terms)
+
+
 def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[RetrievedSource]:
     """双路召回 + proximity 融合（07 §4）。db 为 None 时仅向量路径。
 
@@ -1376,6 +1469,7 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
     axiom_hits: list[RetrievedSource] = []
     rule_hits: list[RetrievedSource] = []
     _intent, _profile = _intent_profile(query.question)
+    facts: list[dict] = []
     if db is not None:
         # 类锚定枚举：词法优先（问题逐字含类名），未命中走 TBox 向量回退
         class_labels = _match_class_labels(db, query) if query.use_graph else []
@@ -1387,9 +1481,13 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
         # 已声明公理：问题命中约束涉及的类/关系名时注入（高信任，保留名额）
         axiom_hits = (_axiom_sources(query, db)
                       if query.use_graph and _profile["axioms"] > 0 else [])
-        facts: list[dict] = []
-        if query.use_graph and _profile["expand"]:
+        # “某个实例的关联对象是什么”也含“是什么”。有明确实例时保留关系证据。
+        if query.use_graph and (_profile["expand"] or _intent == "definition"):
             seeds = _match_entities(db, query)
+            if _intent == "definition":
+                seeds = [e for e in seeds if e.label.lower() in query.question.lower()]
+                if seeds:
+                    _profile = _INTENT_PROFILES["lookup"]
             facts = _graph_expand(db, query, seeds)
         # 结构边（instance_of/subclass_of）只表达成员关系，类清单引用已覆盖；
         # 挤在图事实名额里会把「访问/途经/包含」等真语义边和原文切片顶掉。
@@ -1400,6 +1498,11 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
         if facts:
             prov = _prov_by_entity(db, query.project_id,
                                    sorted({i for f in facts for i in f["entity_ids"]}))
+            relation_ids = [f["relation_id"] for f in facts if f.get("relation_id")]
+            rel_prov = {p.target_id: p for p in db.query(ProvenanceRecord).filter(
+                ProvenanceRecord.project_id == query.project_id,
+                ProvenanceRecord.target_type == "relation",
+                ProvenanceRecord.target_id.in_(relation_ids))} if relation_ids else {}
             doc_names: dict[int, str] = {}
 
             def _doc_of(entity_ids: list[int]) -> tuple[str | None, int | None]:
@@ -1414,13 +1517,22 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
                 # 事实引用 = 端点实体的溯源证据（有 evidence 用原句，无则用三元组文本）
                 doc_file, doc_id = _doc_of(f["entity_ids"])
                 p = next((prov.get(i) for i in f["entity_ids"] if prov.get(i)), None)
-                quote = (p.evidence_text if p and p.evidence_text else
+                edge = rel_prov.get(f.get("relation_id"))
+                if edge and edge.extraction_method == "json":
+                    p = edge
+                    if p.source_document_id != doc_id:
+                        doc_id = p.source_document_id
+                        doc_file = db.query(UploadedDocument.filename).filter(
+                            UploadedDocument.id == doc_id, UploadedDocument.project_id == query.project_id
+                        ).scalar() or "未知来源"
+                use_evidence = p and p.evidence_text and p.extraction_method != "json"
+                quote = (p.evidence_text if use_evidence else
                          f"{f['subject']} —{f['predicate']}→ {f['object']}")
                 return RetrievedSource(
                     doc_file=doc_file,
                     quote=_quote_clip(quote),
-                    char_start=p.char_start if p else None,
-                    char_end=p.char_end if p else None,
+                    char_start=p.char_start if use_evidence or edge else None,
+                    char_end=p.char_end if use_evidence or edge else None,
                     ref_type="graph_edge",
                     score=round(f["score"], 4),
                     source_document_id=doc_id,
@@ -1476,7 +1588,7 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
             for f in singles:
                 edge_sources.append(_single_fact(f))
             sources.extend(edge_sources)
-    if not class_labels and query.use_graph and db is not None:
+    if not class_labels and query.use_graph and db is not None and not facts:
         vec_labels = _tbox_class_anchor(query, db)
         if vec_labels:
             sources.extend(_class_inventory_sources(db, query, vec_labels))
@@ -1499,9 +1611,11 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
     # 全花在重复引用上；图事实去重后最多占半数名额，文本证据保底另一半
     def _dedup(items: list[RetrievedSource]) -> list[RetrievedSource]:
         out: list[RetrievedSource] = []
-        key_seen: set[tuple[str, str]] = set()
+        key_seen = set()
         for s in items:
-            key = (s.doc_file, s.quote[:50])
+            key = ((s.source_document_id, s.chunk_index)
+                   if s.source_document_id and s.chunk_index is not None
+                   else (s.doc_file, s.quote, s.subject, s.predicate, s.object))
             if key in key_seen:
                 continue
             key_seen.add(key)
@@ -1534,7 +1648,10 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
                          + _dedup(graph_facts)[:graph_cap]
                          + axiom_hits[:_profile["axioms"]])
     graph_taken = graph_ordered[:graph_budget]
-    result = graph_taken + text_pool[:source_cap - len(graph_taken)]
+    selected = text_pool[:source_cap - len(graph_taken)]
+    if db is not None:
+        _document_context(selected, query, db)
+    result = graph_taken + selected
     # 语义推理引用垫底补充（不与事实混排）：
     # 推理引用有保留名额——事实满额时压缩事实到 8 条，保证层级/归属类问题
     # 能拿到推理证据；事实不足时推理最多补 MAX_INFERRED_SOURCES 条
@@ -1643,8 +1760,16 @@ def _build_user_prompt(question: str, sources: list[RetrievedSource]) -> str:
             if excerpt:
                 quote, cap = excerpt, 2600
         allowed = max(0, min(cap, budget))
-        if allowed and len(quote) > allowed:
-            quote = quote[:allowed].rstrip() + "…"
+        if not allowed:
+            break
+        if len(quote) > allowed:
+            if is_text and not emergency:
+                prefix, sep, body = quote.partition("\n") if quote.startswith("【") else ("", "", quote)
+                if len(prefix) + len(sep) < allowed:
+                    quote = prefix + sep + _focus_quote(
+                        body, _focus_terms(question), allowed - len(prefix) - len(sep))
+            if len(quote) > allowed:
+                quote = quote[:allowed].rstrip() + "…"
         budget -= len(quote)
         lines.append(f"[{i + 1}] 来源：{s.doc_file}（{s.ref_type}）\n    内容：{quote}")
     context = "\n\n".join(lines)

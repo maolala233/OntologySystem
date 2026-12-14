@@ -103,7 +103,14 @@ def graph_meta(project_id: int, current_user: User = Depends(get_current_user),
                db: Session = Depends(get_db)):
     """画布元信息（06 §4.3 装载流程第一步）。"""
     require_project_role(project_id, "viewer", current_user, db)
-    proj = _project_or_404(project_id, db)
+    # 不读整行 graph_data（单项目可达数十 MB）：状态与关系类型数在库里算。
+    proj = (db.query(Project.status,
+                     func.json_length(func.json_extract(
+                         Project.graph_data, "$.schema.object_properties")).label("op_count"))
+            .filter(Project.id == project_id).first())
+    if proj is None:
+        raise NotFoundError(f"项目不存在: {project_id}")
+    proj_status, relation_types = proj[0], int(proj[1] or 0)
     n_nodes = (db.query(Entity)
                .filter(Entity.project_id == project_id,
                        Entity.status != "rejected").count())
@@ -129,16 +136,19 @@ def graph_meta(project_id: int, current_user: User = Depends(get_current_user),
                            .filter(Relation.project_id == project_id,
                                    Relation.is_class_edge.is_(True),
                                    Relation.predicate != "subclass_of").scalar() or 0)
-    schema = (proj.graph_data or {}).get("schema") or {}
-    relation_types = len(schema.get("object_properties") or [])
     # 类分布按多类成员口径（class_label + instance_of 边），类节点自身不计入
     from app.services.class_membership import class_distribution
 
     _dist = class_distribution(db, project_id)
     dist_rows = sorted(_dist.items(), key=lambda kv: -kv[1])[:24]
-    src_rows = (db.query(Entity.props).filter(Entity.project_id == project_id).all())
-    sources = sorted({p.get("source_document") for (r,) in src_rows
-                      for p in [r or {}] if p.get("source_document")})
+    # 来源文档：DISTINCT 在库里做，不把 1.4 万行 props JSON 全拉到应用侧
+    from sqlalchemy import text as sa_text
+
+    src_rows = db.execute(
+        sa_text("SELECT DISTINCT JSON_UNQUOTE(JSON_EXTRACT(props, '$.source_document')) "
+                "FROM entities WHERE project_id = :pid AND props IS NOT NULL"),
+        {"pid": project_id}).fetchall()
+    sources = sorted({r[0] for r in src_rows if r[0]})
     layout = (db.query(GraphLayout).filter(GraphLayout.project_id == project_id,
                                            GraphLayout.status == "done")
               .order_by(GraphLayout.id.desc()).first())
@@ -153,7 +163,7 @@ def graph_meta(project_id: int, current_user: User = Depends(get_current_user),
             "sources": sources,
             "layout_available": layout is not None,
             "layout_id": layout.id if layout else None,
-            "readonly": proj.status == "published"}
+            "readonly": proj_status == "published"}
 
 
 @router.post("/query-facts")

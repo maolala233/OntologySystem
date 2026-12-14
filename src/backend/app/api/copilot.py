@@ -33,7 +33,13 @@ MAX_MESSAGE_LEN = 2000
 
 
 def _load_project(db: Session, project_id: int, user: User) -> Project:
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    # 本模块不使用 graph_data/ttl_content（核对过全文件 0 处引用）：不读大 blob，
+    # 否则构建器顶栏 copilot/models、sessions 这类接口会为 34MB 图谱买单。
+    from sqlalchemy.orm import defer
+
+    proj = (db.query(Project)
+            .options(defer(Project.graph_data), defer(Project.ttl_content))
+            .filter(Project.id == project_id).first())
     if proj is None:
         raise APIError("项目不存在", code="PROJECT_NOT_FOUND", http_status=404)
     # 可见性对齐平台口径（require_project_role viewer）：owner/超管/成员，已发布项目对登录用户公开只读；

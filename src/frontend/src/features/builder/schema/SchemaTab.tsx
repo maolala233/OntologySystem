@@ -589,25 +589,31 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
     const loadProject = async () => {
         setLoading(true);
         try {
-            const project = await projectsApi.getProject(Number(projectId));
+            // 大图谱（项目 409 约 34MB）走原始 JSON 端点 + lean 详情，
+            // 不再为拿 schema/节点把整行 graph_data 让后端反序列化一遍。
+            const [project, gd] = await Promise.all([
+                projectsApi.getProject(Number(projectId), { lean: true }),
+                projectsApi.getGraphData(Number(projectId)),
+            ]);
+            const g: any = gd || {};
             setProjectName(project.name);
             setSchemaLocked(Boolean(
                 (project as any)?.schema_locked
-                || (project.graph_data as any)?.schema?.locked));
-            setSchemaClasses((project.graph_data as any)?.schema?.classes || []);
-            setSchemaOps((project.graph_data as any)?.schema?.object_properties || []);
+                || g?.schema?.locked));
+            setSchemaClasses(g?.schema?.classes || []);
+            setSchemaOps(g?.schema?.object_properties || []);
 
-            if (!project.graph_data || !project.graph_data.nodes || project.graph_data.nodes.length === 0) {
+            if (!g.nodes || g.nodes.length === 0) {
                 setNodes([]);
                 setLastSavedNodes([]);
             } else {
-                if (project.graph_data?.nodes) {
-                    setNodes(project.graph_data.nodes);
-                    setLastSavedNodes(project.graph_data.nodes);
+                if (g.nodes) {
+                    setNodes(g.nodes);
+                    setLastSavedNodes(g.nodes);
                 }
-                if (project.graph_data?.edges) {
-                    setEdges(project.graph_data.edges);
-                    setLastSavedEdges(project.graph_data.edges);
+                if (g.edges) {
+                    setEdges(g.edges);
+                    setLastSavedEdges(g.edges);
                 }
             }
 

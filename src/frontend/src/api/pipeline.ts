@@ -277,6 +277,10 @@ export interface StepDetails {
 }
 
 export const pipelineApi = {
+    report: async (projectId: number): Promise<{ markdown: string | null; generated_at: string | null }> => {
+        const response = await apiClient.get(`/api/projects/${projectId}/pipeline/report`);
+        return response.data;
+    },
     /** 发起一键管线（幂等：进行中返回其 task_id，already_running=true）
      *  options.depth: fast|standard|deep；options.schedule_at: ISO 未来时间=定时构建；options.restart: 重头开始 */
     run: async (projectId: number, options?: Record<string, any>): Promise<{

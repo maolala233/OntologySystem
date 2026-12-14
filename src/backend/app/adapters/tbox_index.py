@@ -4,14 +4,14 @@
 # 参考 context-ontology-accelerator：本体索引是"问题→类锚点→图遍历种子"的枢纽。
 from __future__ import annotations
 
-import json
 import logging
+import os
 
 from app.infrastructure.vector_client import VectorStoreManager
 
 logger = logging.getLogger(__name__)
 
-TBOX_COLLECTION = "ontology_tbox"
+TBOX_COLLECTION = os.getenv("MILVUS_TBOX_COLLECTION", "ontology_tbox")
 SOURCE_TYPE = "graph_node"  # 复用主集合 schema 的 source_type 枚举；本集合内仅此类型
 
 
@@ -66,13 +66,11 @@ def sync_tbox_index(project_id: int, gd: dict | None) -> int:
         return 0
     try:
         vm.delete_by_expr(f"project_id == {int(project_id)}")
-        texts = [t[:65000] for t, _m in items]
-        metas = [dict(m, source_file="本体图谱", source_quote=t, chunk_text=t, type=SOURCE_TYPE)
-                 for t, m in items]
-        vm.insert_data(texts, metas, project_id=int(project_id),
-                       source_types=[SOURCE_TYPE] * len(items))
-        logger.info(f"[tbox-index] 项目 {project_id} 写入 {len(items)} 个类锚点")
-        return len(items)
+        texts = [t[:16383] for t, _m in items]
+        metas = [dict(m, source_file="本体图谱", type=SOURCE_TYPE) for _, m in items]
+        written = vm.insert_data(texts, metas, project_id=int(project_id), chunk_texts=texts)
+        logger.info(f"[tbox-index] 项目 {project_id} 写入 {written}/{len(items)} 个类锚点")
+        return written
     except Exception as e:  # noqa: BLE001 —— 索引失败不阻断主流程
         logger.warning(f"[tbox-index] 项目 {project_id} 同步失败：{e}")
         return 0

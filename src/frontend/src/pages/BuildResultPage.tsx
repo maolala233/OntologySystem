@@ -1,3 +1,4 @@
+import { useCanvasPage } from '../features/graph-explorer/useCanvasPage';
 /**
  * 本体图谱查看页（2026-11-05 改版）：`/projects/:id/result` —— 只读图谱。
  * 构建结果明细（类/关系/实例/公理）已在项目详情页直接展示，本页专注图谱呈现：
@@ -116,18 +117,19 @@ const DocBuildResultPage: React.FC = () => {
     const load = useCallback(async () => {
         setLoading(true);
         try {
-            // 一次 getProject 同时喂「只读图谱」和顶部元数据：store 复用同一份，
-            // 不再各自 GET 一次（原来同一 URL 会打两次，2026-11-19）
-            const [project, summaryData] = await Promise.all([
-                projectsApi.getProject(pid).catch(() => null),
+            // 大图谱（项目 409 约 34MB）走原始 JSON 端点；详情只要元数据用 lean，
+            // 不再让后端为拿图谱把整行 graph_data 反序列化一遍。
+            const [project, graphData, summaryData] = await Promise.all([
+                projectsApi.getProject(pid, { lean: true }).catch(() => null),
+                projectsApi.getGraphData(pid).catch(() => null),
                 pipelineApi.buildSummary(pid).catch((e: any) => {
                     notifyError(e, '加载构建结果失败');
                     return null;
                 }),
             ]);
             if (project) {
-                setGraphNodes(project.graph_data?.nodes || []);
-                setGraphEdges(project.graph_data?.edges || []);
+                setGraphNodes(graphData?.nodes || []);
+                setGraphEdges(graphData?.edges || []);
                 void loadProject(pid, project);
             } else {
                 void loadProject(pid);   // 兜底：失败也让 store 记录 loadError（左栏提示）
@@ -151,13 +153,14 @@ const DocBuildResultPage: React.FC = () => {
     }, [pid]);
 
     // 与资产中心/实例探索同规则：类节点常显；实例仅在其所属类被展开后显示
-    const { displayNodes, displayEdges } = useMemo(() => {
+    const nodeById = useMemo(() => new Map(graphNodes.map(n => [String(n.id), n])), [graphNodes]);
+    const expandedGraph = useMemo(() => {
         const classToInstances = new Map<string, string[]>();
         const instanceToClass = new Map<string, string>();
         graphEdges.forEach((e) => {
             const label = e.label || e.data?.label || e.data?.relation || '';
             const isTypeEdge = label === 'rdf:type' || e.data?.relation === 'instance_of';
-            if (isTypeEdge && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type)) {
+            if (isTypeEdge && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
                 const classId = String(e.target);
                 if (!classToInstances.has(classId)) classToInstances.set(classId, []);
                 classToInstances.get(classId)!.push(String(e.source));
@@ -199,6 +202,7 @@ const DocBuildResultPage: React.FC = () => {
                 && visible.has(String(e.target))),
         };
     }, [graphNodes, graphEdges, expandedNodeIds]);
+    const { displayNodes, displayEdges, pageControls } = useCanvasPage(expandedGraph, selectedNode?.id);
 
     // ── 左侧列表树（与资产中心同款：类 → 实例）──
     const buildTreeData = useCallback(() => {
@@ -208,7 +212,7 @@ const DocBuildResultPage: React.FC = () => {
         graphEdges.forEach((e) => {
             const label = e.label || e.data?.label || e.data?.relation || '';
             if ((label === 'rdf:type' || e.data?.relation === 'instance_of')
-                && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type)) {
+                && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
                 const classId = String(e.target);
                 (classToInstances[classId] = classToInstances[classId] || []).push(String(e.source));
                 linkedInstances.add(String(e.source));
@@ -233,7 +237,7 @@ const DocBuildResultPage: React.FC = () => {
             // 同一实例可能多类归属（多条 instance_of）：去重 + 组合 key，
             // 否则 antd Tree 会报 "Same 'key' exist in the Tree"
             const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
-                const inst = graphNodes.find((n) => n.id === iid);
+                const inst = nodeById.get(String(iid));
                 return {
                     title: inst?.data?.label || '未命名实例',
                     key: makeInstanceTreeKey(classKey, String(iid)),
@@ -265,7 +269,7 @@ const DocBuildResultPage: React.FC = () => {
 
     // 列表树右上角只放一个「全部展开 / 全部收起」（2026-11-20）：按当前是否已全展开切换。
     // 面板收起时不计算树数据，省掉一次整图遍历。
-    const listTreeData = isLeftPanelExpanded ? buildTreeData() : [];
+    const listTreeData = useMemo(() => isLeftPanelExpanded ? buildTreeData() : [], [isLeftPanelExpanded, buildTreeData]);
     // 只看有子节点的类：没有实例的类展开不了，不该让按钮永远停在「全部展开」
     const listExpandableNodes = listTreeData.filter((n: any) => (n.children?.length ?? 0) > 0);
     const listTreeAllExpanded = listExpandableNodes.length > 0
@@ -287,7 +291,7 @@ const DocBuildResultPage: React.FC = () => {
         const classIdsWithInstances = new Set(
             graphEdges
                 .filter((e) => (e.label === 'rdf:type' || e.data?.relation === 'instance_of')
-                    && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type))
+                    && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type))
                 .map((e) => String(e.target))
         );
         setExpandedNodeIds(new Set(classIdsWithInstances));
@@ -504,6 +508,7 @@ const DocBuildResultPage: React.FC = () => {
                             </label>
                             <span className="hidden xl:block h-5 w-px" style={{ background: '#1A2233' }} aria-hidden />
                             <div className="flex items-center gap-1.5">
+                                {pageControls}
                                 {/* 文案自己说明动作（2026-11-19）：展开中显示「收起实例」、收起时显示「展开实例」，
                                     不再靠悬停提示复述按钮要做什么 */}
                                 <Button
@@ -576,7 +581,7 @@ const DocBuildResultPage: React.FC = () => {
                                             onAction={() => setTreeSearchValue('')}
                                         />
                                     ) : (
-                                        <Tree
+                                        <Tree height={540} virtual
                                             showIcon
                                             expandedKeys={Array.from(manualExpandedKeys)}
                                             onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}
