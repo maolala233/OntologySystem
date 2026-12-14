@@ -1,3 +1,4 @@
+import { useCanvasPage } from '../features/graph-explorer/useCanvasPage';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { PROJECT_STATUS, PUBLISHED_TAG } from '../shared/projectStatus';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
@@ -135,13 +136,14 @@ const AssetDetailPage: React.FC = () => {
     const instanceCount = graphNodes.filter((n) => (n.data || {}).type === 'owl:NamedIndividual').length;
 
     // 与实例探索同规则：类节点常显；实例仅在其所属类被右键展开后显示
-    const { displayNodes, displayEdges } = useMemo(() => {
+    const nodeById = useMemo(() => new Map(graphNodes.map(n => [String(n.id), n])), [graphNodes]);
+    const expandedGraph = useMemo(() => {
         const classToInstances = new Map<string, string[]>();
         const instanceToClass = new Map<string, string>();
         graphEdges.forEach((e) => {
             const label = e.label || e.data?.label || e.data?.relation || '';
             const isTypeEdge = label === 'rdf:type' || e.data?.relation === 'instance_of';
-            if (isTypeEdge && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type)) {
+            if (isTypeEdge && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
                 const classId = String(e.target);
                 if (!classToInstances.has(classId)) classToInstances.set(classId, []);
                 classToInstances.get(classId)!.push(String(e.source));
@@ -185,6 +187,7 @@ const AssetDetailPage: React.FC = () => {
             displayEdges: graphEdges.filter((e) => visible.has(String(e.source)) && visible.has(String(e.target))),
         };
     }, [graphNodes, graphEdges, expandedNodeIds]);
+    const { displayNodes, displayEdges, pageControls } = useCanvasPage(expandedGraph, neighborhoodPinId || highlightNodeId || selectedNode?.id || focusRequest?.nodeId);
 
     // ── 左侧列表树（与实例探索同款：类 → 实例）──
     const buildTreeData = useCallback(() => {
@@ -193,7 +196,7 @@ const AssetDetailPage: React.FC = () => {
         const linkedInstances = new Set<string>();
         graphEdges.forEach((e) => {
             const label = e.label || e.data?.label || e.data?.relation || '';
-            if ((label === 'rdf:type' || e.data?.relation === 'instance_of') && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type)) {
+            if ((label === 'rdf:type' || e.data?.relation === 'instance_of') && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
                 const classId = String(e.target);
                 (classToInstances[classId] = classToInstances[classId] || []).push(e.source);
                 linkedInstances.add(String(e.source));
@@ -217,7 +220,7 @@ const AssetDetailPage: React.FC = () => {
             const classKey = String(classNode.id);
             // 多类归属实例去重 + 组合 key（antd Tree key 必须全局唯一）
             const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
-                const inst = graphNodes.find((n) => n.id === iid);
+                const inst = nodeById.get(String(iid));
                 return {
                     title: inst?.data?.label || '未命名实例',
                     key: makeInstanceTreeKey(classKey, String(iid)),
@@ -242,7 +245,7 @@ const AssetDetailPage: React.FC = () => {
 
     // 列表树右上角只放一个「全部展开 / 全部收起」（2026-11-20）：按当前是否已全展开切换。
     // 面板收起时不计算树数据，省掉一次整图遍历。
-    const listTreeData = isLeftPanelExpanded ? buildTreeData() : [];
+    const listTreeData = useMemo(() => isLeftPanelExpanded ? buildTreeData() : [], [isLeftPanelExpanded, buildTreeData]);
     // 只看有子节点的类：没有实例的类展开不了，不该让按钮永远停在「全部展开」
     const listExpandableNodes = listTreeData.filter((n: any) => (n.children?.length ?? 0) > 0);
     const listTreeAllExpanded = listExpandableNodes.length > 0
@@ -274,7 +277,7 @@ const AssetDetailPage: React.FC = () => {
         const classIdsWithInstances = new Set(
             graphEdges
                 .filter((e) => (e.label === 'rdf:type' || e.data?.relation === 'instance_of')
-                    && CLASS_TYPES.has(graphNodes.find((n) => n.id === e.target)?.data?.type))
+                    && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type))
                 .map((e) => String(e.target))
         );
         setExpandedNodeIds(new Set(classIdsWithInstances));
@@ -707,6 +710,7 @@ const AssetDetailPage: React.FC = () => {
                             </label>
                             <span className="hidden xl:block h-5 w-px" style={{ background: '#1A2233' }} aria-hidden />
                             <div className="flex items-center gap-1.5">
+                                {pageControls}
                                 {/* 文案自己说明动作（2026-11-19）：展开中显示「收起实例」、收起时显示「展开实例」，
                                     不再靠悬停提示复述按钮要做什么 */}
                                 <Button
@@ -851,7 +855,7 @@ const AssetDetailPage: React.FC = () => {
                                             onAction={() => setTreeSearchValue('')}
                                         />
                                     ) : (
-                                        <Tree
+                                        <Tree height={540} virtual
                                             showIcon
                                             expandedKeys={Array.from(manualExpandedKeys)}
                                             onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}

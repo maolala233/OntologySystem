@@ -90,6 +90,13 @@ export const projectsApi = {
             params: opts?.lean ? { lean: true } : {},
         }),
 
+    // 原始 graph_data（画布 Tab 专用）：后端把库里的 JSON 文本直接回传，
+    // 不走 ORM/Pydantic 反序列化；大图谱（项目 409 约 34MB）因此能快数倍。
+    getGraphData: async (projectId: number): Promise<{ nodes?: any[]; edges?: any[]; schema?: any }> => {
+        const r = await apiClient.get(`/api/projects/${projectId}/graph-data`);
+        return (r.data || {}) as { nodes?: any[]; edges?: any[]; schema?: any };
+    },
+
     // 创建新项目
     createProject: async (data: CreateProjectRequest): Promise<ProjectData> => {
         // 构建 URL 参数

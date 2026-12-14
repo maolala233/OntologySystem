@@ -903,7 +903,7 @@ def _register_graph_rows_listener() -> None:
     行表走独立短会话在 after_flush 写入（S1 blob 为准）：主事务失败仅产生
     行表暂时超前的漂移，由对账脚本检出、下次保存收敛；行表失败不影响 blob 保存。
     """
-    from sqlalchemy import event
+    from sqlalchemy import event, inspect
     from sqlalchemy.orm import Session as SASession
 
     @event.listens_for(SASession, "before_flush")
@@ -935,9 +935,11 @@ def _register_graph_rows_listener() -> None:
 
     @event.listens_for(SASession, "after_flush")
     def _on_after_flush(session, flush_context):  # noqa: ANN001
+        # Session.is_modified 的第二参是 include_collections，不是字段列表。
+        # 只变更版本号、项目名称等元数据时，不应删除和重建全部实例与证据。
         dirty = [obj for obj in list(session.new) + list(session.dirty)
                  if isinstance(obj, Project)
-                 and (obj in session.new or session.is_modified(obj, ["graph_data"]))]
+                 and (obj in session.new or inspect(obj).attrs.graph_data.history.has_changes())]
         if not dirty:
             return
         # 批量核验（auto_adjudication）期间延迟图投影：实体合并/公理申报逐条 commit
@@ -951,6 +953,9 @@ def _register_graph_rows_listener() -> None:
         for proj in dirty:
             rows = SessionLocal()
             try:
+                # 不同项目同时重建行表时避免 DELETE 的间隙锁互相阻塞后续 INSERT。
+                if rows.get_bind().dialect.name == "mysql":
+                    rows.connection(execution_options={"isolation_level": "READ COMMITTED"})
                 sync_project_rows(rows, proj.id, proj.graph_data)
                 # M4（02 §5）：图变更 → outbox 事件，worker-graph 消费同步 Neo4j（同事务写）
                 rows.add(OutboxEvent(aggregate_type="project", aggregate_id=proj.id,
@@ -959,6 +964,9 @@ def _register_graph_rows_listener() -> None:
                 rows.commit()
             except Exception as e:  # noqa: BLE001 —— 行表失败不影响 blob 写入链路
                 rows.rollback()
+                if session.info.get("require_graph_rows"):
+                    # 抽取任务必须保证问答可见，行表失败则回滚画布变更并报告失败。
+                    raise
                 print(f"⚠️ [graph-rows] 项目 {proj.id} 行表双写失败（对账脚本可检出）: {e}")
             finally:
                 rows.close()

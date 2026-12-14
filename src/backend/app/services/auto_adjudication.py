@@ -293,7 +293,8 @@ def _axiom_undo_plan(db: Session, proj, payload: dict) -> tuple[Callable[[], Non
                         op_["range"] = old_range
                 proj.graph_data = {**(proj.graph_data or {}), "schema": schema}
                 flag_modified(proj, "graph_data")
-                db.flush()
+                if not db.info.get("axiom_batch"):
+                    db.flush()
             return
         key = pre_key
         if key is None and kind == "cardinality" and card_len_before is not None:
@@ -308,7 +309,26 @@ def _axiom_undo_plan(db: Session, proj, payload: dict) -> tuple[Callable[[], Non
                     if kind == "cardinality" and card_len_before is not None else None))
 
 
-def _adjudicate_axioms(db: Session, items: list, level: str,
+def _adjudicate_axioms(db: Session, items: list, level: str, budget_left_fn=None) -> dict:
+    """批量核验仍逐条复验和撤销，仅将大图、审计和裁决合为一次事务。"""
+    if len(items) < 2 or not getattr(db, "info", {}).get("defer_graph_rows"):
+        return _check_axioms(db, items, level, budget_left_fn)
+    db.info["axiom_batch"] = True
+    try:
+        with db.no_autoflush:
+            result = _check_axioms(db, items, level, budget_left_fn)
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        import logging
+        logging.getLogger(__name__).warning("公理批量写入失败，回退单条裁决", exc_info=True)
+    finally:
+        db.info.pop("axiom_batch", None)
+    return _check_axioms(db, items, level, budget_left_fn)
+
+
+def _check_axioms(db: Session, items: list, level: str,
                      budget_left_fn=None) -> dict:
     """公理建议逐条申报 + 双重复验：TBox 新不可满足类 / 数据反证矛盾 → 撤回并物化 critical 审核项。
 
@@ -332,14 +352,20 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
         return gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
 
     def _ents_rels() -> tuple[list, list]:
-        ents = db.query(Entity).filter(Entity.project_id == proj.id).all()
-        rels = db.query(Relation).filter(Relation.project_id == proj.id).all()
+        ents = [dict(r._mapping) for r in db.query(
+            Entity.id, Entity.label, Entity.class_label, Entity.status).filter(Entity.project_id == proj.id)]
+        rels = [dict(r._mapping) for r in db.query(
+            Relation.subject_id, Relation.predicate, Relation.object_id).filter(Relation.project_id == proj.id)]
         return ents, rels
 
+    batch = bool(getattr(db, "info", {}).get("axiom_batch"))
     baseline = {u["class"] for u in find_unsatisfiable_classes(_schema())}
     # 预载一次实体/关系：逐条复验时复用，避免每条都全表查询（1337/3597 规模下是核检主要耗时）
-    all_ents, all_rels = _ents_rels()
-    base_contra_keys = {c["key"] for c in find_data_contradictions(_schema(), all_ents, all_rels)}
+    fact_cache = {} if batch else None
+    base_contra_keys = set()
+    if any((it.payload or {}).get("kind") in _AXIOM_CONTRA_KINDS for it in items):
+        all_ents, all_rels = _ents_rels()
+        base_contra_keys = {c["key"] for c in find_data_contradictions(_schema(), all_ents, all_rels, fact_cache=fact_cache)}
     approved = rolled_back = 0
     for item in items:
         if budget_left_fn is not None and budget_left_fn() <= 0:
@@ -354,6 +380,8 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
             decide = _decide_item_fn()
             decide(item, SYSTEM_ACTOR, "approve", note=note, db=db)
         except Exception:  # noqa: BLE001 —— 单条申报失败不阻断其余
+            if batch:
+                raise
             db.rollback()
             continue
         _mark_auto(item, "axiom_auto_declare")
@@ -361,7 +389,8 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
             item.result_ref = {**(item.result_ref or {}), "axiom_key": axiom_key}
         risky = str(payload.get("kind") or "") not in _AXIOM_SAFE_KINDS
         if not risky:
-            db.commit()
+            if not batch:
+                db.commit()
             approved += 1
             continue
         _kind = str(payload.get("kind") or "")
@@ -369,7 +398,7 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
         # ORM 对象随即失效；复验前必须重新加载，否则 find_data_contradictions
         # 访问旧对象抛 ObjectDeletedError 把整个核检阶段打挂（2026-12-03 实测）。
         # 只有数据反证类公理才需要实体/关系；不可满足类只看 TBox，别白重载全表。
-        if _kind in _AXIOM_CONTRA_KINDS:
+        if not batch and _kind in _AXIOM_CONTRA_KINDS:
             try:
                 db.expire_all()
                 all_ents, all_rels = _ents_rels()
@@ -380,13 +409,16 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
         new_unsat = [u for u in unsat_now if u["class"] not in baseline]
         new_contra = []
         if _kind in _AXIOM_CONTRA_KINDS:
-            new_contra = [c for c in find_data_contradictions(_schema(), all_ents, all_rels)
+            new_contra = [c for c in find_data_contradictions(_schema(), all_ents, all_rels, fact_cache=fact_cache)
                           if c["key"] not in base_contra_keys]
         if new_unsat or new_contra:
             try:
                 undo()
-                db.commit()
+                if not batch:
+                    db.commit()
             except Exception:  # noqa: BLE001 —— 撤回失败也要留下 critical 项让人介入
+                if batch:
+                    raise
                 db.rollback()
             rolled_back += 1
             if new_unsat:
@@ -409,9 +441,11 @@ def _adjudicate_axioms(db: Session, items: list, level: str,
                 reason=(f"AI 自动申报的公理「{item.reason or payload.get('kind')}」"
                         f"{reason_txt}，已自动撤回，请人工判断是否保留"),
                 priority="critical", status="pending"))
-            db.commit()
+            if not batch:
+                db.commit()
         else:
-            db.commit()
+            if not batch:
+                db.commit()
             approved += 1
     return {"approved": approved, "rolled_back": rolled_back}
 

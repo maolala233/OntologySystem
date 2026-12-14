@@ -1789,17 +1789,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 # CQ 前置（外部方法论「能力问题法」）：解析完成后、建模前先圈定
                 # "本体要能回答什么"，经 guidance 注入骨架抽取（抽取受它约束）
                 try:
-                    from app.services.cq_service import generate_cqs
+                    from app.services.cq_service import generate_cqs, sample_cq_documents
 
-                    from app.infrastructure.database import DocumentChunk
-
-                    doc_heads = [str(t) for (t,) in db.query(DocumentChunk.text)
-                                 .join(UploadedDocument,
-                                       DocumentChunk.document_id == UploadedDocument.id)
-                                 .filter(UploadedDocument.project_id == project_id,
-                                         UploadedDocument.deleted_at.is_(None))
-                                 .order_by(UploadedDocument.id,
-                                           DocumentChunk.chunk_index).limit(30).all()]
+                    doc_heads = sample_cq_documents(db, project_id)
                     _cq_t0 = time.perf_counter()
                     cq_res = generate_cqs(db, project_id, created_by=trigger_user_id,
                                           doc_texts=doc_heads)
@@ -2315,6 +2307,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             _prog("adjudicate", "正在检查能否回答业务问题…", _cq_start / 100)
             # CQ 实测约 28s，其中 attach_sparql 占 27s 且没有百分比可报；
             # 每 5s 写已用时，阶段保持 running 直到评测结束
+            _report_cache = None
             cq_note = ""
             _cq_msg = ""
             _cq_step_state = "done"
@@ -2341,7 +2334,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             try:
                 from app.services.cq_service import (
                     attach_sparql, cached_cq_evaluation, cq_eval_fingerprint,
-                    ensure_rdf_graphs, evaluate_cqs, list_cqs, store_cq_evaluation_cache,
+                    ensure_rdf_graphs, evaluate_cqs, list_cqs, cq_cache_entry,
                 )
 
                 _cq_fp = cq_eval_fingerprint(db, project_id)
@@ -2381,7 +2374,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     if ev is not None:
                         summary["cq_evaluation_id"] = ev.id
                         summary["cq_graph_state"] = graph_state
-                        store_cq_evaluation_cache(db, project_id, _cq_fp, ev)
+                        _report_cache = cq_cache_entry(cq_eval_fingerprint(db, project_id), ev)
                         ok = ev.answerable_count == ev.total_cq
                         mode_note = "（SPARQL 实查）" if ev.mode == "sparql+retrieval" else ""
                         cq_note = (f"，能力问题答对答全 {ev.answerable_count}/{ev.total_cq}{mode_note}"
@@ -2438,9 +2431,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 from app.services.cq_service import list_cqs as _list_cqs
 
                 _fresh_read()
-                _cov_proj = db.query(_Project).filter(_Project.id == project_id).first()
-                _cov_schema = (((_cov_proj.graph_data or {}).get("schema"))
-                               if _cov_proj and isinstance(_cov_proj.graph_data, dict) else {}) or {}
+                _cov_schema = db.query(_Project.graph_data["schema"]).filter_by(id=project_id).scalar() or {}
                 _cov_cqs = _list_cqs(db, project_id, enabled_only=True)
                 _coverage.attach_cq_links(db, project_id, _cov_cqs, _cov_schema)
                 # SessionLocal 是 autoflush=False：先 flush 再统计，否则报告读到 0
@@ -2470,10 +2461,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             # 按“零实例/无引用”把类归档会让类数从 30 掉到 24（2026-12-07 394 反馈）。
             _locked_now = False
             try:
-                _p_row = db.query(Project).filter(Project.id == project_id).first()
-                _p_gd = _p_row.graph_data if _p_row is not None and isinstance(_p_row.graph_data, dict) else {}
-                _locked_now = bool(getattr(_p_row, "schema_locked", False)
-                                   or ((_p_gd.get("schema") or {}).get("locked")))
+                _p_row = db.query(Project.schema_locked, Project.graph_data["schema"]["locked"]).filter_by(
+                    id=project_id).first()
+                _locked_now = bool(_p_row and (_p_row[0] or _p_row[1]))
             except Exception:  # noqa: BLE001
                 _locked_now = False
             profile_stage_begin("schema_governance", "过度抽取治理", tracked=False)
@@ -2563,7 +2553,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     pass
                 report_res = generate_build_report(db, project_id,
                                                    depth_label=profile["label"],
-                                                   model_name=model_name)
+                                                   model_name=model_name, cq_cache=_report_cache)
                 summary["build_report"] = {k: report_res[k] for k in
                                            ("sections", "chars", "pending",
                                             "rules", "doc_rules") if k in report_res}

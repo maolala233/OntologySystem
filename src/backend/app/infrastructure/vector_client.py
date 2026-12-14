@@ -496,11 +496,8 @@ class VectorStoreManager:
             "texts": [text]
         }
         
-        # ★ 打印请求参数日志（用于调试）
-        logger.info(f"[Embedding 请求] URL: {self.embedding_base_url}/embeddings")
-        logger.info(f"[Embedding 请求] Headers: {headers}")
-        logger.info(f"[Embedding 请求] Payload: {json.dumps(payload, ensure_ascii=False)}")
-        
+        logger.debug("Embedding 请求字符数: %d", len(text))
+
         # 发送请求
         response = httpx.post(
             f"{self.embedding_base_url}/embeddings",
@@ -512,13 +509,12 @@ class VectorStoreManager:
         result = response.json()
         
         logger.info(f"[Embedding 响应] Status: {response.status_code}")
-        logger.info(f"[Embedding 响应] Body: {json.dumps(result, ensure_ascii=False)[:500]}...")
         
         # 解析响应
         embedding = self._parse_embedding_response(result)
         
         if not embedding or len(embedding) == 0:
-            logger.warning(f"Embedding 响应中未找到有效数据：{result}")
+            logger.warning("Embedding 响应中未找到有效数据")
             return [0.0] * self.embedding_dim
         
         return embedding
@@ -534,7 +530,7 @@ class VectorStoreManager:
         if self.client is not None:
             try:
                 resp = self.client.embeddings.create(input=texts, model=self.emb_model,
-                                                     timeout=15.0)
+                                                     timeout=60.0)
                 data = getattr(resp, "data", None) or []
                 out: list[list[float]] = []
                 for item in data:
@@ -563,7 +559,7 @@ class VectorStoreManager:
         domain: Optional[str] = None,
         chunk_texts: Optional[List[str]] = None,  # ★ 新增：完整 chunk 文本
         source_types: Optional[List[str]] = None,  # ★ 新增：来源类型 (graph_node/graph_edge/vector_chunk)
-    ):
+    ) -> int:
         """
         插入数据到向量库，支持知识域隔离和溯源信息。
         
@@ -580,7 +576,7 @@ class VectorStoreManager:
         logger.info(f"insert_data called - is_enabled: {self.is_enabled}, has_collection: {self.collection is not None}, texts_count: {len(texts) if texts else 0}")
         if not self.is_enabled or not self.collection or not texts:
             logger.info("Milvus 已禁用或无数据，跳过写入")
-            return
+            return 0
 
         # 1) 规整输入（旧实现逐条 query + 逐条 embedding；这里先批量去重、再批量嵌入）
         items: list[dict] = []
@@ -597,6 +593,8 @@ class VectorStoreManager:
                     source_type = source_types[i]
                 items.append({
                     "text": safe_text,
+                    "embedding_text": (m["record_context"] + "\n" + safe_text
+                                       if m.get("record_context") else safe_text),
                     "meta": safe_meta,
                     "hash": self._get_content_hash(safe_text, m),
                     "project_id": project_id if project_id is not None else m.get("project_id", 0),
@@ -609,7 +607,7 @@ class VectorStoreManager:
             except Exception as e:  # noqa: BLE001 —— 单条异常不阻断整批
                 logger.warning(f"数据处理失败：{e}")
         if not items:
-            return
+            return 0
 
         # 2) 批量去重：一次查询多个 content_hash；失败回退逐条（兼容旧 Milvus/字段缺失）
         existing: set[str] = set()
@@ -630,7 +628,7 @@ class VectorStoreManager:
                 try:
                     self.collection = self._get_or_create_collection()
                 except Exception:  # noqa: BLE001
-                    return
+                    return 0
             for x in items:
                 try:
                     if self.collection.query(expr=f'content_hash == "{x["hash"]}"',
@@ -641,7 +639,7 @@ class VectorStoreManager:
         items = [x for x in items if x["hash"] not in existing]
         if not items:
             logger.info(f"Milvus 去重后无可写入记录 (project_id={project_id})")
-            return
+            return 0
 
         # 3) 分批 embedding（32 条/次），维度不符的条目丢弃
         vectors: list[list[float]] = []
@@ -649,16 +647,17 @@ class VectorStoreManager:
         for i in range(0, len(items), 32):
             batch = items[i:i + 32]
             try:
-                vecs = self.get_embeddings([x["text"] for x in batch])
+                vecs = self.get_embeddings([x["embedding_text"] for x in batch])
             except Exception as e:  # noqa: BLE001 —— 单批失败不阻断其余批
                 logger.warning(f"[Embedding] 批 {i // 32 + 1} 失败: {e}")
                 continue
             for x, v in zip(batch, vecs):
-                if v and len(v) == self.embedding_dim:
+                if v and len(v) == self.embedding_dim and any(v):
                     vectors.append(v)
                     valid.append(x)
 
         # 4) 分批写入（100 条/批），最后 flush 一次
+        written = 0
         if vectors:
             batch_size = 100
             for i in range(0, len(vectors), batch_size):
@@ -676,10 +675,12 @@ class VectorStoreManager:
                         [x["chunk_text"] for x in b],
                         [x["source_type"] for x in b],
                     ])
+                    written += len(b)
                     logger.info(f"Milvus 写入成功：{len(b)} 条记录 (project_id={project_id}, domain={domain})")
                 except Exception as e:  # noqa: BLE001
                     logger.error(f"Milvus 写入失败：{e}")
             self.collection.flush()
+        return written
 
     def count_by_source(self, project_id: int, source_file: str) -> Optional[int]:
         """统计某项目某源文件当前的向量条数（解析复用判定用）。

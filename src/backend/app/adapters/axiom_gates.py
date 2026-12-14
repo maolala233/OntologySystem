@@ -501,7 +501,7 @@ def _disjoint_violation_detail(a: str, b: str, ent_classes: dict, id_label: dict
     return None
 
 
-def find_data_contradictions(schema: dict | None, ents: list, rels: list) -> list[dict]:
+def find_data_contradictions(schema: dict | None, ents: list, rels: list, *, fact_cache=None) -> list[dict]:
     """已声明公理与实例数据的矛盾清单（确定性扫描，零 LLM）。
 
     owlrl 对「函数性多值」不报错——它按 prp-fp 把多值客体重建成同一实体
@@ -510,48 +510,33 @@ def find_data_contradictions(schema: dict | None, ents: list, rels: list) -> lis
     这类矛盾显式化，供闸⑥拦截新候选、自动申报复验撤回、推理弹窗展示。
     返回条目：{axiom_kind, key, predicate|classes, message, witness}。
     """
-    from app.adapters.conflicts import _as_ent
-
+    # 同一批复核期间实例行不变。仅复用事实索引，公理声明仍按每次修改重新读取。
     schema = schema or {}
-    ent_cls: dict = {}
-    for e in ents:
-        try:
-            d = _as_ent(e)
-        except Exception:  # noqa: BLE001
-            continue
-        if d.get("id") is not None and d.get("status") != "merged":
-            ent_cls[d["id"]] = str(d.get("class_label") or "").strip()
-
-    def _label_of(eid) -> str:
+    cache = fact_cache if fact_cache is not None else {}
+    if "facts" not in cache:
+        # id → label（ORM/dict 双形状）
+        id_label: dict = {}
         for e in ents:
-            d = e if isinstance(e, dict) else None
-            if d is None:
-                d = {c: getattr(e, c, None) for c in ("id", "label")}
-            if d.get("id") == eid:
-                return str(d.get("label") or "")
-        return str(eid)
+            if isinstance(e, dict):
+                id_label[e.get("id")] = str(e.get("label") or "")
+            else:
+                id_label[getattr(e, "id", None)] = str(getattr(e, "label", "") or "")
 
-    # id → label（ORM/dict 双形状）
-    id_label: dict = {}
-    for e in ents:
-        if isinstance(e, dict):
-            id_label[e.get("id")] = str(e.get("label") or "")
-        else:
-            id_label[getattr(e, "id", None)] = str(getattr(e, "label", "") or "")
+        # 谓词 → [(subject_id, object_id)]（结构谓词 instance_of 不参与）
+        by_pred: dict[str, list[tuple]] = {}
+        for r in rels:
+            pred = str((r.get("predicate") if isinstance(r, dict) else getattr(r, "predicate", "")) or "").strip()
+            if not pred or pred in ("instance_of", "rdf:type", "type"):
+                continue
+            sid = r.get("subject_id") if isinstance(r, dict) else getattr(r, "subject_id", None)
+            oid = r.get("object_id") if isinstance(r, dict) else getattr(r, "object_id", None)
+            by_pred.setdefault(pred, []).append((sid, oid))
 
+        cache["facts"] = id_label, by_pred, _entity_class_sets(ents, rels)
+    id_label, by_pred, (ent_classes, ent_id_label) = cache["facts"]
     ops_by_label = {str(op.get("label") or ""): op
                     for op in (schema.get("object_properties") or [])
                     if isinstance(op, dict) and op.get("label")}
-    # 谓词 → [(subject_id, object_id)]（结构谓词 instance_of 不参与）
-    by_pred: dict[str, list[tuple]] = {}
-    for r in rels:
-        pred = str((r.get("predicate") if isinstance(r, dict) else getattr(r, "predicate", "")) or "").strip()
-        if not pred or pred in ("instance_of", "rdf:type", "type"):
-            continue
-        sid = r.get("subject_id") if isinstance(r, dict) else getattr(r, "subject_id", None)
-        oid = r.get("object_id") if isinstance(r, dict) else getattr(r, "object_id", None)
-        by_pred.setdefault(pred, []).append((sid, oid))
-
     out: list[dict] = []
 
     def _push(axiom_kind: str, key: tuple, message: str, witness: dict) -> None:
@@ -594,7 +579,7 @@ def find_data_contradictions(schema: dict | None, ents: list, rels: list) -> lis
     classes_by_label = {str(c.get("label") or ""): c
                         for c in (schema.get("classes") or [])
                         if isinstance(c, dict) and c.get("label")}
-    ent_classes, ent_id_label = _entity_class_sets(ents, rels)
+    violations = cache.setdefault("disjoint", {})
     declared_disjoint: set[frozenset] = set()
     for c in classes_by_label.values():
         for peer in (c.get("disjoint_with") or []):
@@ -602,7 +587,9 @@ def find_data_contradictions(schema: dict | None, ents: list, rels: list) -> lis
                 declared_disjoint.add(frozenset((str(c["label"]), str(peer))))
     for pair in sorted(declared_disjoint, key=sorted):
         a, b = sorted(pair)
-        detail = _disjoint_violation_detail(a, b, ent_classes, ent_id_label)
+        if pair not in violations:
+            violations[pair] = _disjoint_violation_detail(a, b, ent_classes, ent_id_label)
+        detail = violations[pair]
         if detail:
             _push("disjoint_with", ("disjoint_with", a, b),
                   f"类「{a}」与「{b}」声明互斥，但{detail}",

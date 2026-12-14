@@ -248,7 +248,8 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
 
     proj.graph_data = gd
     flag_modified(proj, "graph_data")
-    db.flush()
+    if not getattr(db, "info", {}).get("axiom_batch"):
+        db.flush()
 
     out = {"axiom_declared": kind, "edges_marked": edges_marked}
     if derived_n:
@@ -787,7 +788,8 @@ def remove_axiom(db: Session, proj: Project, key: str) -> dict:
 
     proj.graph_data = gd
     flag_modified(proj, "graph_data")
-    db.flush()
+    if not getattr(db, "info", {}).get("axiom_batch"):
+        db.flush()
     out = {"removed": key}
     if cascade_n:
         out["derived_removed"] = cascade_n

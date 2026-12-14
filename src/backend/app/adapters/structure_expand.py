@@ -106,6 +106,9 @@ def _normalize_chunks(prepared: list) -> list:
 
     out: list = []
     for c in prepared or []:
+        meta = c.get("meta") if isinstance(c, dict) else getattr(c, "meta", None)
+        if isinstance(meta, dict) and meta.get("record_format"):
+            continue  # 单元格续片不能当作完整的数据行
         if isinstance(c, tuple) and len(c) == 4:
             out.append((c[0], c[1], c[2], _norm_signature(c[3])))
         else:
@@ -522,6 +525,14 @@ def mapping_hit(text: str, table_header: str, maps: list[dict],
     if not maps:
         return False
     lines = [ln for ln in text.split("\n") if ln.strip()]
+    # 超长表格行可能跨片。parse_md_tables 只能展开完整行，不能仅凭表头
+    # 命中就跳过这些片段的模型抽取（否则第一片的行主体也会被跳过）。
+    if table_header and any(
+        not (line.startswith("|") and line.endswith("|"))
+        for line in (ln.strip() for ln in lines)
+        if not line.startswith(("#", "<!--"))
+    ):
+        return False
     table_lines = sum(1 for ln in lines if ln.lstrip().startswith("|"))
     if not lines or table_lines / max(1, len(lines)) < 0.6:
         return False

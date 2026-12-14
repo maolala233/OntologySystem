@@ -1,3 +1,4 @@
+import BuildReportButton from "./BuildReportButton";
 /**
  * 新版项目详情页（新手简化 2026-11 交互改版）：`/projects/:id` 默认落地页。
  * 后台构建态（进度默认收起一行）→ 完成态（结果卡：查看结果/发布/去问答）→ 资产概览。
@@ -615,6 +616,7 @@ const ProjectOverviewPage: React.FC = () => {
                                         </Button>
                                     </Tooltip>
                                 )}
+                                <BuildReportButton key={pid} pid={pid} />
                                 <Button className="ov-head-btn" type="primary" ghost icon={<RocketOutlined />}
                                         onClick={() => navigate(`/qa?projectId=${pid}`)}>
                                     去问答

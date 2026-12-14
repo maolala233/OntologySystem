@@ -142,7 +142,7 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
     doc_by_name = _doc_index(db, project_id)
     n_prov = 0
     skipped_prov = 0
-    prov_rows: list[ProvenanceRecord] = []
+    prov_rows: list[dict] = []
 
     def _prov_target(data: dict, target_type: str, target_id: int) -> None:
         nonlocal n_prov, skipped_prov
@@ -158,7 +158,8 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
         chunk_index = chunk_no if isinstance(chunk_no, int) else data.get("source_chunk_index")
         cs = data.get("source_char_start")
         ce = data.get("source_char_end")
-        prov_rows.append(ProvenanceRecord(
+        locator = data.get("locator") if isinstance(data.get("locator"), dict) else None
+        prov_rows.append(dict(
             project_id=project_id,
             target_type=target_type,
             target_id=target_id,
@@ -167,9 +168,9 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
             evidence_text=evidence or None,
             char_start=int(cs) if isinstance(cs, int) else None,
             char_end=int(ce) if isinstance(ce, int) else None,
-            extraction_method="llm_ner",
+            extraction_method="json" if (locator or {}).get("kind") == "json" else "llm_ner",
             checksum=sha256_hex(f"{data.get('source_document')}|{chunk_index}||{evidence}"),
-            locator=data.get("locator") if isinstance(data.get("locator"), dict) else None,
+            locator=locator,
         ))
         n_prov += 1
 
@@ -185,8 +186,8 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
             _prov_target(data, "relation", rel_row.id)
 
     if prov_rows:
-        db.add_all(prov_rows)
-        db.flush()
+        # 溯源不依赖返回的自增 ID，批量写入，避免每条证据单独往返数据库。
+        db.bulk_insert_mappings(ProvenanceRecord, prov_rows, render_nulls=True)
     return {"entities": n_entities, "relations": n_relations,
             "provenance": n_prov, "skipped_edges": skipped_edges,
             "skipped_prov": skipped_prov}

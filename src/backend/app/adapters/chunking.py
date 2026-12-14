@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+from itertools import islice
+
 from pydantic import BaseModel, Field
+
+from app.adapters.structured_records import record_windows
 
 # 中文优先的分隔符序列（recursive 策略；注意句号后无空格 —— 修复缺陷 #13）
 CHINESE_SEPARATORS = ["\n\n", "\n", "。", "！", "？", "；", ".", " "]
@@ -15,6 +19,9 @@ CHINESE_SEPARATORS = ["\n\n", "\n", "。", "！", "？", "；", ".", " "]
 # 单切片更小，远程 LLM 单次推理更快返回，超时命中率下降；代价是切片数增多）
 DEFAULT_CHUNK_SIZE = 1200
 DEFAULT_CHUNK_OVERLAP_RATIO = 0.15
+# MySQL TEXT 和 Milvus VARCHAR 均以字节限长。按 utf8mb4 最坏情况限定窗口，
+# 即使手动重解析指定超大 chunk_size，也不会切开 Unicode 字符或溢出。
+MAX_CHUNK_CHARS = 65_535 // 4
 
 # 中文分句状态机的终结符与引号处理（04 §2.3 伪代码落地）
 _SENTENCE_ENDINGS = "。！？；"
@@ -78,21 +85,36 @@ def chunk_text(text: str, params: ChunkParams | None = None) -> list[Chunk]:
     （溯源 char 定位与前端高亮的硬前提）。
     """
     p = params or ChunkParams()
-    size = max(1, int(p.chunk_size))
-    overlap = max(0, int(size * p.overlap_ratio))
+    size = min(MAX_CHUNK_CHARS, max(1, int(p.chunk_size)))
+    overlap = int(size * min(0.5, max(0.0, p.overlap_ratio)))
     if not text or not text.strip():
         return []
 
     blocks = _structural_blocks(text)
     spans: list[tuple[int, int, str | None, str | None]] = []  # (start, end, kind, header)
+    records = {}
     for off, content, kind, header in blocks:
-        if kind == "table":
-            # 表格块：按行界窗口化，每片 meta 携带表头（列语义不再因切片丢失）
-            spans.extend((s, e, "table", header) for s, e in _table_spans(content, off, size, overlap))
-        elif kind is not None:
-            spans.extend((s, e, kind, None) for s, e in _hard_spans(content, off, size, overlap))
-        else:
-            spans.extend((s, e, None, None) for s, e in _recursive_spans(content, off, size, overlap))
+        cursor = off
+        if kind == "table" and header or kind is None:
+            for start, end, meta in record_windows(content, off, size, header, overlap):
+                # 结构化记录不参与跨行合并；行前只有表头时随首片保留。
+                prefix = text[cursor:start]
+                if prefix.strip():
+                    if (header and cursor == off and end - cursor <= size
+                            and header in prefix and not prefix.split(header, 1)[1].strip()):
+                        start = cursor
+                        meta["fragment_start"] = start
+                    else:
+                        spans.extend((s, e, kind, header) for s, e in
+                                     _table_spans(prefix, cursor, size, overlap))
+                records[start] = meta
+                spans.append((start, end, "record", None))
+                cursor = end
+        tail = text[cursor:off + len(content)]
+        if not tail.strip():
+            continue
+        split = _table_spans if kind == "table" else _hard_spans if kind else _recursive_spans
+        spans.extend((s, e, kind, header) for s, e in split(tail, cursor, size, overlap))
 
     # 合并相邻且表头相同的表格周期：解析层为避免续片丢列语义，会每 ~900 字符
     # 重发一次「Sheet 头+表头行」；不合并时每个周期都会变成一个独立 chunk，
@@ -102,13 +124,17 @@ def chunk_text(text: str, params: ChunkParams | None = None) -> list[Chunk]:
 
     chunks: list[Chunk] = []
     for s, e, kind, header in spans:
+        if kind == "record":
+            chunks.append(Chunk(text=text[s:e], start_index=s, end_index=e, meta=records[s]))
+            continue
         content = text[s:e].rstrip()
         if not content.strip():
             continue
         meta: dict = {}
         if kind:
             meta["structural"] = kind
-        if header:
+        # 超宽表头本身已经在切片正文里，避免在每个续片的 JSON 和抽取提示中复制大段原文。
+        if header and len(header) <= size:
             meta["table_header"] = header
         chunks.append(Chunk(text=content, start_index=s, end_index=s + len(content), meta=meta))
     for i, c in enumerate(chunks):
@@ -185,8 +211,10 @@ def _starts_new_table(lines: list[str], i: int, cur_cols: int | None = None) -> 
     时视为分页续片（docling 常丢表头，把首个数据行当表头），继续并入当前表；
     列数不同才结束当前表块。
     """
-    pipe_idxs = [k for k in range(i + 1, len(lines))
-                 if lines[k].lstrip().startswith("|") and lines[k].replace("|", "").strip()]
+    # 只检查接下来三行有效表格行，避免每个空行都重新扫描整份长文档。
+    candidates = (k for k in range(i + 1, len(lines))
+                  if lines[k].lstrip().startswith("|") and lines[k].replace("|", "").strip())
+    pipe_idxs = list(islice(candidates, 3))
     if not pipe_idxs:
         return False
     header_like = any(set(lines[k].replace("|", "").strip()) <= set("-: ")
@@ -421,7 +449,9 @@ def _window(spans: list[tuple[int, int]], size: int, overlap: int) -> list[tuple
         k = j + 1
         if overlap:
             limit = spans[j][1] - overlap
-            while k > i + 1 and spans[k - 1][0] > limit:
+            # 回看旧行的同时必须放得下下一行，否则会产生只包含重复内容的窗口。
+            while (k > i + 1 and spans[k - 1][0] > limit
+                   and spans[j + 1][1] - spans[k - 1][0] <= size):
                 k -= 1
         i = k
         while i < n and spans[i][0] <= s:  # 单片段超长等异常时的前进保证
@@ -430,74 +460,52 @@ def _window(spans: list[tuple[int, int]], size: int, overlap: int) -> list[tuple
 
 
 def _table_spans(text: str, base: int, size: int, overlap: int) -> list[tuple[int, int]]:
-    """markdown 表格块的行窗口化：切点全部落在行边界（行永不拦腰断），
-    窗口间带 overlap 行回看；整表 ≤ size 时单块保留。
+    """按逻辑行组窗。普通行保持完整，只有单行本身超限才在行内分段。"""
+    if len(text) <= size:
+        return [(base, base + len(text))]
 
-    逻辑行边界（346 修复）：md 表行含内嵌换行时（外部 md/docx 来源），物理行
-    ≠逻辑行——窗口尾推进到下一逻辑行起点（以 | 开头的行）或空行为止，宁可
-    超限不拦腰断；overlap 回看起点同样对齐逻辑行起点（行中起片是无上下文碎片）。
-    """
+    # 紧邻表格的标题、空行和表头作为一个前缀。非 | 续行（如图片注释）归前行。
     lines = text.split("\n")
-    offs: list[tuple[int, int, int]] = []  # (行起点偏移, 行终点偏移(不含\n), 行长含\n)
+    pipe_idxs = [i for i, line in enumerate(lines)
+                 if line.lstrip().startswith("|") and line.replace("|", "").strip()]
+    data_start = pipe_idxs[0] + 1 if pipe_idxs else 0
+    for k in pipe_idxs[1:3]:
+        if set(lines[k].replace("|", "").strip()) <= set("-: "):
+            data_start = k + 1
+            break
+
+    rows: list[tuple[int, int]] = []
     off = 0
-    for line in lines:
-        offs.append((off, off + len(line), len(line) + 1))
-        off += len(line) + 1
-    if not lines:
-        return []
+    for i, line in enumerate(lines):
+        end = off + len(line)
+        if line.strip():
+            if not rows or (i >= data_start and line.lstrip().startswith("|")):
+                rows.append((off, end))
+            else:
+                rows[-1] = (rows[-1][0], end)
+        off = end + 1
 
-    def _row_start(k: int) -> bool:
-        """物理行 k 是否逻辑行起点：以 | 开头（新 md 行）或为空行。"""
-        return lines[k].lstrip().startswith("|") or not lines[k].strip()
+    # 首行本身就要分段时，让第一段带上短表头，避免每行都多出一个孤立表头片。
+    if len(rows) > 1 and data_start and rows[0][1] < size and rows[1][1] - rows[1][0] > size:
+        rows[:2] = [(0, rows[1][1])]
 
-    # 数据行 = 表头行 + 分隔行之后的所有 | 行（块内容可能前置标题/空行/图片占位符）
-    pipe_idxs = [i for i, ln in enumerate(lines)
-                 if ln.lstrip().startswith("|") and ln.replace("|", "").strip()]
-    if not pipe_idxs:
-        return [(base, base + len(text.rstrip()))]
-    data_start = pipe_idxs[0] + 1
-    for k in range(1, min(3, len(pipe_idxs))):
-        cand = lines[pipe_idxs[k]].replace("|", "").strip()
-        if set(cand) <= set("-: "):
-            data_start = pipe_idxs[k] + 1
-            break
-    if len(text) <= size or data_start >= len(lines):
-        return [(base, base + len(text.rstrip()))]
-
-    out: list[tuple[int, int]] = []
-    i = data_start
-    n = len(lines)
-    first = True
-    while i < n:
-        if not lines[i].strip():
-            i += 1
-            continue
-        s_line = i
-        if first:
-            s_line = 0  # 首窗从块头开始：前置标题与表头入文（列语义完整）
-            first = False
-        j = i
-        while j + 1 < n and offs[j + 1][1] - offs[s_line][0] <= size:
-            j += 1
-        # 窗口尾推进到逻辑行边界：下一物理行是新 md 行/空行才算行界
-        while j + 1 < n and not _row_start(j + 1):
-            j += 1
-        out.append((base + offs[s_line][0], base + offs[j][1]))
-        if j + 1 >= n:
-            break
-        # overlap 行回看（使用调用方传入的 overlap；旧实现硬编码 0.15 且
-        # i=max(j+1-back, j+1) 恒等于 j+1，等于完全没有重叠）
-        _avg_row = max(1, (offs[j][1] - offs[s_line][0]) / max(1, j - s_line + 1))
-        back = int(round(overlap / _avg_row)) if overlap > 0 else 0
-        i = max(j + 1 - back, s_line + 1)
-        # 回看起点对齐逻辑行起点（行中起片的半行对抽取/QA 都是无上下文碎片）
-        while i <= j and not _row_start(i):
-            i += 1
-        while i < n and not lines[i].strip():
-            i += 1
-    if not out:
-        return [(base, base + len(text.rstrip()))]
-    return out
+    spans: list[tuple[int, int]] = []
+    for start, end in rows:
+        while end - start > size:
+            # 优先在后半窗的列界、列表或句界切开。找不到边界时按字符切，
+            # 不丢分隔符，且每次严格前进。偏移始终相对于原始 Markdown。
+            limit = start + size
+            mid = start + size // 2
+            cut = text.rfind(" | ", mid, limit)
+            if cut >= 0:
+                cut += 3
+            else:
+                delim = max(text.rfind(ch, mid, limit) for ch in "；。，,、\n")
+                cut = delim + 1 if delim >= 0 else limit
+            spans.append((base + start, base + cut))
+            start = cut - min(overlap, (cut - start) // 2)
+        spans.append((base + start, base + end))
+    return _window(spans, size, overlap)
 
 
 def _hard_spans(text: str, base: int, size: int, overlap: int) -> list[tuple[int, int]]:
@@ -510,20 +518,15 @@ def _hard_spans(text: str, base: int, size: int, overlap: int) -> list[tuple[int
     out = []
     j = 0
     while j < len(text):
-        span = text[j:j + size]
-        if not span.strip():
-            # 空白窗（超长空白/换行带）不能直接 break：那样后面的正文整段不再切，
-            # 等于静默丢内容。原地前进一格继续，最后一段纯空白自然收尾。
-            if j + 1 >= len(text):
-                break
-            j += 1
+        end = min(j + size, len(text))
+        if not text[j:end].strip():
+            j = end
             continue
-        end = j + size
         if end < len(text):
-            # 切点回退到最近行边界：end 处向前找 \n，切点放行尾（含该行）
-            nl = text.rfind("\n", j, end)
-            if nl > j:
-                end = nl  # 不含 \n 本身（下块从行首开始）
+            # 回看区内的换行已经处理过；回退到那里会反复生成同一行的后缀。
+            nl = text.rfind("\n", j + overlap + 1, end)
+            if nl >= 0:
+                end = nl
         content = text[j:end]
         if content.strip():
             out.append((base + j, base + end))

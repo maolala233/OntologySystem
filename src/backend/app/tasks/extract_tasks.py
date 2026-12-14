@@ -98,6 +98,11 @@ def _extract_worker_alive(timeout: float = 1.0) -> bool:
     返回 False 表示：无任何 worker / broker 不可达 / 无消费 extract 队列的 worker——
     调用方应降级为进程内执行，避免任务投进队列后无人消费。
     """
+    # 本机开发与容器共用中间件时，避免构建被旧镜像的 worker 取走。
+    import os
+
+    if os.getenv("ONTOLOGY_DEV_INLINE") == "1":
+        return False
     global _alive_cache
     now = time.monotonic()
     if _alive_cache is not None:
@@ -138,6 +143,8 @@ def _dispatch(task, args: tuple, kwargs: dict, project_id: int) -> dict:
         except Exception as e:  # noqa: BLE001 —— 派发失败降级进程内
             logger.warning(f"[extract dispatch] Celery 派发失败，降级进程内执行: {e}")
     task_id = f"inline-{uuid.uuid4().hex[:12]}"
+    set_task_progress(task_id, "queued", 0, "等待进程内执行", {"project_id": project_id},
+                      queue="extract")
 
     def _worker() -> None:
         try:
@@ -280,6 +287,8 @@ def run_schema_extraction(self, project_id: int,
             # meta 必须随行（表格感知切片的 table_header 在 meta 里）：丢失后
             # 表头语义进不了抽取 prompt、结构展开也无签名可用（2026-11-08 实测）
             chunks = [{"index": i, "text": r.text, "doc": fname,
+                       "document_id": r.document_id, "chunk_no": r.chunk_index,
+                       "char_start": r.char_start, "char_end": r.char_end,
                        "meta": (r.meta or {}) if isinstance(r.meta, dict) else {}}
                       for i, (r, fname) in enumerate(rows)]
             plan = _batch_plan(len(chunks), chunk_limit)
@@ -308,7 +317,12 @@ def run_schema_extraction(self, project_id: int,
             proj = db.query(Project).filter(Project.id == project_id).first()
             if proj is None:
                 raise RuntimeError(f"项目不存在: {project_id}")
-            prepared_for_maps = _chunk_iter(chunks)
+            from app.adapters.explicit_graph import ExplicitGraphs
+
+            graphs = ExplicitGraphs()
+            # 用户指定的严格抽取模板始终优先。混合资料保留原始全局序号用于溯源。
+            ordinary = chunks if strict_config else graphs.consume(chunks, cancel=_cancel_check)
+            prepared_for_maps = _chunk_iter(ordinary)
             seed_maps, seed_template_ids = mtpl_service.load_seed_maps(
                 db, proj, prepared_for_maps)
 
@@ -361,7 +375,7 @@ def run_schema_extraction(self, project_id: int,
                     {"phase": "stitch", "stitch_segment": si,
                      "stitch_segments": segs, **(extra or {})})
 
-            result = extract_schema(chunks, base_uri=f"urn:onto:{project_id}",
+            result = extract_schema(ordinary, base_uri=f"urn:onto:{project_id}",
                                     request_interval=request_interval,
                                     progress_cb=_progress, cancel_cb=_cancel_check,
                                     guidance=guidance,
@@ -370,6 +384,7 @@ def run_schema_extraction(self, project_id: int,
                                     stitch_progress_cb=_stitch_progress,
                                     phase_cb=_phase_progress,
                                     structure_maps_seed=seed_maps)
+            graphs.merge_schema(result)
 
             # 全部切片失败（如 LLM 连接中断）：不写画布，避免用空骨架覆盖已有图谱
             # 判据只看「切片抽取失败」类警告：伪个体剔除、结构映射跳过等守卫提示
@@ -545,6 +560,7 @@ def run_schema_extraction(self, project_id: int,
                 "business_rules": result.business_rules,
                 # 结构映射（表格/条款 → 行主体 + 列→关系/属性；实例阶段确定性展开用）
                 "structure_maps": result.structure_maps,
+                "explicit_graph": bool(graphs.records or (merge_base or {}).get("explicit_graph")),
                 # R27：确定性守卫汇总 + 映射模板/数据规则计数（详细内容在 pipeline_issues/data_rules 表）
                 "issues_summary": issues_summary,
                 "mapping_templates": template_stats,
@@ -558,6 +574,7 @@ def run_schema_extraction(self, project_id: int,
                 "extracted_at": int(time.time()),
             }
             proj.graph_data = gd
+            db.info["require_graph_rows"] = True
             flag_modified(proj, "graph_data")  # 就地改 JSON 列必须显式标记
             db.commit()  # 触发 graph-rows 监听器 → entities/relations 双写
             version_no = _auto_version(db, project_id, "schema", "Schema 抽取")
@@ -597,6 +614,7 @@ def run_schema_extraction(self, project_id: int,
                      "source_document_ids": sorted(active_doc_ids),
                      "version_no": version_no,
                      "schema_checks": checks.summary(),
+                     "explicit_graph": graphs.stats(),
                      "warnings": result.warnings[:10]}
             _stitch_count = _stitched_final if _stitched_flag else result.stitched_relations
             stitch_note = (f"（含跨段落缝合 {_stitch_count} 条/{result.stitch_segments} 段）"
@@ -773,6 +791,7 @@ def _tbox_from_graph(gd: dict) -> dict:
                  if str((dp or {}).get("label") or (dp or {}).get("name") or "").strip()
                  and not (dp or {}).get("domains")]
     return {"classes": classes, "object_properties": ops, "class_properties": class_props,
+            "explicit_graph": bool(schema.get("explicit_graph")),
             "class_parents": class_parents, "class_definitions": class_definitions,
             "suggested_properties": suggested[:40]}
 
@@ -813,6 +832,8 @@ def run_instance_extraction(self, project_id: int,
                                      stats={"project_id": project_id})
                 return {"status": "failed", "reason": "no_chunks"}
             chunks = [{"index": i, "text": r.text, "doc": fname,
+                       "document_id": r.document_id, "chunk_no": r.chunk_index,
+                       "char_start": r.char_start, "char_end": r.char_end,
                        "meta": (r.meta or {}) if isinstance(r.meta, dict) else {}}
                       for i, (r, fname) in enumerate(rows)]
 
@@ -909,8 +930,16 @@ def run_instance_extraction(self, project_id: int,
             _maps_pre = (source_schema_pre or {}).get("structure_maps") \
                 if isinstance(source_schema_pre, dict) else None
 
+            from app.adapters.explicit_graph import ExplicitGraphs
+
+            graphs = ExplicitGraphs()
+            ordinary = graphs.consume(chunks, tbox=tbox, cancel=_cancel_check)
+            from app.adapters.narrative import prose
+            from app.services.cq_service import repair_questions
+
+            questions = repair_questions(db, project_id) if prose(ordinary) else []
             result = extract_instances(
-                chunks, tbox, base_uri=f"urn:onto:{project_id}",
+                ordinary, tbox, base_uri=f"urn:onto:{project_id}",
                 strict_gate=strict_gate, promote_policy=promote_policy,
                 request_interval=request_interval,
                 progress_cb=_progress, cancel_cb=_cancel_check,
@@ -918,7 +947,7 @@ def run_instance_extraction(self, project_id: int,
                 model_config_id=model_config_id,
                 coref_enabled=bool(app_settings.COREF_ENABLED),
                 pattern_enabled=bool(app_settings.PATTERN_LAYER_ENABLED),
-                structure_maps=_maps_pre)
+                structure_maps=_maps_pre, questions=questions)
 
             # 结构化切片确定性展开（外部 get_* 登记表模式）：表格/条款按结构映射
             # 逐行实例化 + 登记表去重 + 引用列→关系边。零 LLM：模型故障时结构化
@@ -935,7 +964,7 @@ def run_instance_extraction(self, project_id: int,
                         expand_all, registry_entities, registry_relations,
                     )
 
-                    registry, exp_stats = expand_all(chunks, _maps)
+                    registry, exp_stats = expand_all(ordinary, _maps)
                     # 键 → 规范标签：LLM 已抽到的键以 LLM 版本为准，展开边端点改写其标签
                     canon: dict[tuple[str, str], str] = {}
                     for e in result.entities:
@@ -1051,6 +1080,8 @@ def run_instance_extraction(self, project_id: int,
             except Exception as _iq_err:  # noqa: BLE001 —— 守卫失败不阻塞抽取
                 result.warnings.append(f"实例名质量守卫执行失败（已跳过）：{_iq_err}")
 
+            graphs.merge_instances(result)
+
             # 全部切片失败（如 LLM 连接中断）：不写画布，避免用空实例覆盖已有图谱
             # 判据同 schema：只数「抽取失败」警告，守卫提示（伪个体剔除等）不算连接故障
             _inst_fail = sum(1 for _w in result.warnings if "抽取失败" in str(_w))
@@ -1092,14 +1123,8 @@ def run_instance_extraction(self, project_id: int,
                     {"instances": len(result.entities),
                      "relations": len(result.relations),
                      "expansion": expansion_stats})
-            _dbg_call = sum(1 for _r in result.relations if getattr(_r, "predicate", "") in ("调用", "联动交互接口"))
-            _dbg_hz = sum(1 for _r in result.relations if getattr(_r, "subject_label", "") == "合同签订")
-            print(f"[ABox-debug] result.relations={len(result.relations)} 调用类={_dbg_call} "
-                  f"主体合同签订={_dbg_hz} 实体={len(result.entities)} "
-                  f"含合同签订实体={sum(1 for _e in result.entities if _e.label == '合同签订')}")
             inst_nodes, label_ids, by_label = _build_instance_nodes(result.entities, chunks, [r[0] for r in rows])
             inst_edges = _build_instance_edges(result.relations, by_label, chunks, [r[0] for r in rows])
-            print(f"[ABox-debug] inst_nodes={len(inst_nodes)} inst_edges={len(inst_edges)}")
             proj = db.query(Project).filter(Project.id == project_id).first()
             if proj is None:
                 raise RuntimeError(f"项目不存在: {project_id}")
@@ -1132,11 +1157,13 @@ def run_instance_extraction(self, project_id: int,
             inst_nodes, inst_edges = _preserve_human_decisions(
                 db, project_id, old_nodes, all_old_edges, inst_nodes, inst_edges,
                 by_label, label_ids, class_nodes)
+            gd["narrative_stats"] = result.narrative_stats
             gd["nodes"] = class_nodes + inst_nodes
             gd["edges"] = old_edges + inst_edges + _build_type_edges(label_ids, class_nodes)
             if isinstance(source_schema, dict):
                 gd["schema"] = source_schema  # 收敛后的 TBox（含 collapsed_classes 留痕）
             proj.graph_data = gd
+            db.info["require_graph_rows"] = True
             flag_modified(proj, "graph_data")
 
             # 违例物化 review_items（04 §4.1/03 §8：promote/低置信/缺证据，各类型限额）
@@ -1193,8 +1220,10 @@ def run_instance_extraction(self, project_id: int,
                      "pattern_filled": result.pattern_filled_count,
                      "pattern_calibrated": result.pattern_calibrated_count,
                      "repair": repair_stats,
+                     "narrative": result.narrative_stats,
                      "drift_reviews_created": drift_count,
                      "cq_evaluation_id": cq_eval_id,
+                     "explicit_graph": graphs.stats(),
                      "warnings": result.warnings[:10]}
             exp_note = ""
             if expansion_stats and expansion_stats.get("entities_added"):
@@ -1464,6 +1493,7 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
     edges = []
     seen = set()
     skipped = 0
+    doc_by_idx = {c["index"]: c.get("doc") or "" for c in (chunks or [])}
     for r in relations:
         s = by_label.get(r.subject_label)
         o = by_label.get(r.object_label)
@@ -1475,13 +1505,14 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
             continue
         seen.add(key)
         data: dict[str, Any] = {"relation": r.predicate, "type": "ObjectProperty"}
+        if getattr(r, "props", None):
+            data["properties"] = r.props
         _loc = getattr(r, "locator", None)
         if _loc:
             data["locator"] = _loc
         if r.evidence:
             data["source_quote"] = r.evidence
-            data["source_document"] = next((c.get("doc") or "" for c in (chunks or [])
-                                            if c.get("index") == r.chunk_index), "")
+            data["source_document"] = doc_by_idx.get(r.chunk_index, "")
             data["source_chunk_index"] = r.chunk_index
             _row = chunk_rows[r.chunk_index] if (chunk_rows and isinstance(r.chunk_index, int)
                                                  and 0 <= r.chunk_index < len(chunk_rows)) else None
@@ -1798,7 +1829,10 @@ def _build_nodes(classes: list[dict], chunks: Optional[list] = None,
         if c.get("_source_doc"):
             data["source_document"] = c["_source_doc"]
             data["source_chunk_index"] = _idx
-        if c.get("definition"):
+        if c.get("locator") and c.get("evidence"):
+            data["locator"] = c["locator"]
+            data["source_quote"] = c["evidence"]
+        elif c.get("definition"):
             data["source_quote"] = str(c["definition"])[:1024]
         # 精确定位：优先在首现切片内定位 definition（多为 LLM 改写，常失败），退而定位类名逐字出现处
         if isinstance(_idx, int) and chunks and 0 <= _idx < len(chunks):
@@ -1842,6 +1876,8 @@ def _build_edges(object_properties: list[dict], id_by_class: dict[str, str],
             data["confidence"] = round(float(conf), 2)
         # 缝合关系的逐字证据 → 关系级溯源（graph_rows 落 ProvenanceRecord）
         evidence = str(op.get("evidence") or "").strip()
+        if op.get("locator"):
+            data["locator"] = op["locator"]
         if evidence:
             data["source_quote"] = evidence[:1024]
         if op.get("source_document_id") is not None and op.get("source_chunk_no") is not None:
