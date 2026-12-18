@@ -47,6 +47,8 @@ def main():
         ONTOLOGY_DEV_INLINE="1",
         PRESTART_INIT_DONE="1",
     )
+    # 共享库可能仍停留在容器镜像的旧版本。迁移失败时中止启动。
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
     os.execv(
         sys.executable,
         [sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", os.getenv("PORT", "3001")],

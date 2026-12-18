@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Iterator
@@ -124,6 +125,15 @@ class RetrievedSource(BaseModel):
     object_count: int | None = None  # 聚合关系事实的对象总数
     class_label: str | None = None
     entities: list[str] = Field(default_factory=list)
+    context_types: list[str] = Field(default_factory=list)
+    context_labels: list[str] = Field(default_factory=list)
+    path_details: list[dict] = Field(default_factory=list)
+    # 结构化事实包（指南 §5.1，2026-12-16）：共享关系等查询的确定性结论
+    # ——目标、共同对象、两侧路径、身份依据。模型组织语言、页面证据树与
+    # 答案校验器共用同一份；不参与检索/排序。
+    verified_claims: dict | None = None
+    topology: dict | None = None
+    path_chunks: list[int] = Field(default_factory=list)  # 分段 JSON 的节点和边可分居多个原文切片
 
 
 class QAResult(BaseModel):
@@ -141,12 +151,15 @@ class QAResult(BaseModel):
 
 
 class RetrievalQuery(BaseModel):
+    previous_scope: dict | None = Field(default=None, exclude=True)
     project_id: int
     question: str
     top_k: int = 12
     use_graph: bool = True
     use_inferred: bool = True  # 是否注入语义推理引用（来源标注区分，不与事实混排）
-    max_expansion_hops: int = 2
+    include_candidates: bool = True
+    graph_agent: bool = False
+    max_expansion_hops: int = 17  # 两侧各最多 8 跳，加一次身份匹配。普通邻域仍限两跳
     knowledge_domain: str | None = None  # 向量过滤表达式（权限隔离强制 project_id）
 
 
@@ -302,7 +315,8 @@ def _retrieval_trace(sources: list[RetrievedSource], question: str) -> list[dict
     sample=该步代表内容（截 80 字），前端卡片逐步渲染并可定位引用。"""
     groups: dict[str, list[int]] = {}
     for i, s in enumerate(sources):
-        groups.setdefault(s.ref_type, []).append(i + 1)
+        if not s.path_chunks and not s.path_details and s.predicate != "直接关系核对":
+            groups.setdefault(s.ref_type, []).append(i + 1)
     step_def = [
         ("tool_query", "查工具 · query_facts",
          "确定性清单/计数查询，返回 total 与翻页游标"),
@@ -326,6 +340,33 @@ def _retrieval_trace(sources: list[RetrievedSource], question: str) -> list[dict
         if ids:
             trace.append({"stage": rt, "what": "其它检索通道", "count": len(ids),
                           "refs": ids, "sample": str(sources[ids[0] - 1].quote or "")[:80]})
+    checks = [i for i, s in enumerate(sources, 1) if s.predicate == "直接关系核对"]
+    if checks:
+        trace.append({"stage": "直接关系核对", "what": "已检查两个方向",
+                      "count": 0, "refs": checks, "sample": "图谱未记录两者之间的直接关系"})
+    stages = {
+        "关联路径": ("图谱路径", "沿实际连接返回路径并对目标节点去重", "按原始连接方向展示"),
+        "间接路径": ("多跳路径", "沿原始关系追踪中间对象", "保留各段关系的方向"),
+        "共享资源候选": ("共同关联", "比对两侧路径与标识", "按共同节点或一致字段分组"),
+    }
+    path_refs = {}
+    for i, s in enumerate(sources, 1):
+        if i not in checks and (s.path_chunks or s.path_details):
+            key = s.predicate if s.predicate in stages else "关联路径"
+            path_refs.setdefault(key, []).append(i)
+    for key, refs in path_refs.items():
+        stage, what, sample = stages[key]
+        if key == "共享资源候选":
+            count = sources[refs[0] - 1].object_count
+            if count:
+                sample = f"共 {count} 组匹配，按共同节点或一致字段分组"
+        trace.append({"stage": stage, "what": what, "count": len(refs), "refs": refs, "sample": sample})
+    for number, src in enumerate(sources, 1):
+        if src.topology:
+            t = src.topology
+            trace.append({"stage": "端到端拓扑", "what": "按对端汇总，保留原始方向和匹配依据",
+                          "count": t["targets_total"], "refs": [number],
+                          "sample": f"展示 {len(t['routes'])} 条路线，其中仅有记录匹配的对端 {t['candidate_only']} 个"})
     trace.append({"stage": "大模型综合", "what": "融合全部引用接地生成答案",
                   "count": len(sources), "refs": list(range(1, len(sources) + 1)),
                   "sample": "结论先行 + 构成拆解 + [n] 溯源标注"})
@@ -412,12 +453,18 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
     """类锚定枚举事实（graph_node）：列出该类全部实例（少量带属性摘要，量大只列名）。
     作为一条独立引用参与融合——LLM 拿到它才能回答"有哪些 X"。"""
     out: list[RetrievedSource] = []
-    # 逐类来源构成（通用：认实例 source_quote 的文件前缀）；行表溯源为准，graph_data 聚合兜底
-    try:
-        _proj = db.get(Project, query.project_id)
-        _doc_dist = _cls_doc_dist(_proj.graph_data) if _proj is not None else {}
-    except Exception:  # noqa: BLE001
-        _doc_dist = {}
+    # Aggregate provenance in SQL without materializing the project canvas.
+    _doc_dist = {}
+    dist = (db.query(Entity.class_label, UploadedDocument.filename, func.count(func.distinct(Entity.id)))
+            .select_from(Entity).join(ProvenanceRecord, ProvenanceRecord.target_id == Entity.id)
+            .join(UploadedDocument, UploadedDocument.id == ProvenanceRecord.source_document_id)
+            .filter(Entity.project_id == query.project_id, Entity.is_class_node.is_(False),
+                    Entity.status != "rejected", ProvenanceRecord.target_type == "entity",
+                    ProvenanceRecord.project_id == query.project_id, UploadedDocument.project_id == query.project_id,
+                    UploadedDocument.deleted_at.is_(None))
+            .group_by(Entity.class_label, UploadedDocument.filename))
+    for cls, filename, count in dist:
+        _doc_dist.setdefault(cls, {})[filename] = count
     for label in class_labels[:2]:
         # ── 类族合并口径（计数题防碎片化）：类名碎片化（"接口"被同轮抽成
         # 前端接口/交互接口/BP接口/查询接口…）时单类计数严重偏少——锚定类的
@@ -669,17 +716,11 @@ def _class_inventory_sources(db: Session, query: RetrievalQuery,
 
 def _tbox_class_anchor(query: RetrievalQuery, db: Session) -> list[str]:
     """类锚定（向量回退）：问题没逐字提到类名时，用 TBox 索引语义匹配 top 类。
-    索引为空（老项目未同步）时先按当前画布骨架补建一次再查。"""
+    查询未命中也可能只是相似度低。索引刷新由构建任务负责。"""
     try:
-        from app.adapters.tbox_index import search_class_anchors, sync_tbox_index
+        from app.adapters.tbox_index import search_class_anchors
 
         anchors = search_class_anchors(query.question, query.project_id)
-        if not anchors:
-            from app.infrastructure.database import Project
-
-            proj = db.get(Project, query.project_id)
-            if proj is not None and sync_tbox_index(query.project_id, proj.graph_data) > 0:
-                anchors = search_class_anchors(query.question, query.project_id)
         return [label for label, _sim in anchors]
     except Exception as e:  # noqa: BLE001 —— 锚定失败不阻断检索
         logger.warning(f"[retrieval] TBox 类锚定向量回退失败：{e}")
@@ -748,11 +789,10 @@ def _axiom_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     排序按相关度：关系名命中权重 2（问谓词的场合关系公理最定向），
     类名命中权重 1；同分保持声明顺序。
     """
-    from app.infrastructure.database import Project
 
-    proj = db.get(Project, query.project_id)
-    schema = proj.graph_data.get("schema") \
-        if proj is not None and isinstance(proj.graph_data, dict) else None
+    schema = db.query(Project.graph_data["schema"]).filter_by(id=query.project_id).scalar()
+    if not isinstance(schema,dict):
+        return []
     axioms = _schema_axioms(schema)
     if not axioms:
         return []
@@ -806,13 +846,10 @@ def _rule_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     永远命中不到规则。这里按问题词项 + 目标类/字段名匹配，规则类意图即使
     词面弱也保底给出检索结论，避免模型编规则。
     """
-    from app.infrastructure.database import DataRule, OntologyRule, Project
+    from app.infrastructure.database import DataRule, OntologyRule
 
-    proj = db.get(Project, query.project_id)
-    if proj is None:
-        return []
-    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-    schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    schema = db.query(Project.graph_data["schema"]).filter_by(id=query.project_id).scalar()
+    schema = schema if isinstance(schema,dict) else {}
     question = query.question or ""
     # 「规则/约束/字段/什么」这类泛词几乎出现在每条规则里，参与打分会让所有规则都命中
     _RULE_STOP = {"规则", "约束", "字段", "什么", "哪些", "哪个", "怎么", "如何",
@@ -964,7 +1001,7 @@ def _rule_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
         try:
             from app.services.axiom_store import list_axioms as _list_axioms
 
-            _declared = _list_axioms(proj)
+            _declared = _list_axioms(Project(graph_data={"schema": schema}))
         except Exception:  # noqa: BLE001
             _declared = []
         if _declared:
@@ -1119,11 +1156,16 @@ def _prov_by_entity(db: Session, project_id: int, entity_ids: list[int]) -> dict
     return {r.target_id: r for r in rows}
 
 
-def _vector_sources(query: RetrievalQuery) -> list[RetrievedSource]:
-    """路径 A：Milvus 向量召回（强制 project_id 表达式）。"""
+def _vector_sources(query: RetrievalQuery, *, source_file: str | None = None,
+                    timeout: float | None = None) -> list[RetrievedSource]:
+    """路径 A：Milvus 向量召回（强制 project_id 表达式；可限定图谱锚点所在文档）。"""
     try:
         vm = VectorStoreManager()
-        hits = vm.search_with_expr(query.question, _milvus_expr(query), top_k=min(query.top_k, 20))
+        expr = _milvus_expr(query)
+        if source_file:
+            safe = str(source_file).replace("\\", "\\\\").replace('"', '\\"')
+            expr += f' and source_file == "{safe}"'
+        hits = vm.search_with_expr(query.question, expr, top_k=min(query.top_k, 20), timeout=timeout)
     except Exception as e:  # 向量库抖动不阻断（08 §3 观察项：Milvus 2.3.5 租约脆弱）
         logger.warning(f"[retrieval] 向量召回失败，仅图扩展：{e}")
         return []
@@ -1166,7 +1208,8 @@ def _question_terms(question: str) -> list[str]:
     return [t for t in terms if not (t in seen or seen.add(t))]
 
 
-def _keyword_sources_indexed(query: RetrievalQuery, db: Session) -> list[RetrievedSource] | None:
+def _keyword_sources_indexed(query: RetrievalQuery, db: Session, *,
+                             source_file: str | None = None) -> list[RetrievedSource] | None:
     """MySQL FULLTEXT(ngram) 关键词召回：返回 None 表示索引不可用，调用方回退旧扫描。"""
     global _FT_INDEX_AVAILABLE
     if _FT_INDEX_AVAILABLE is False:
@@ -1189,13 +1232,17 @@ def _keyword_sources_indexed(query: RetrievalQuery, db: Session) -> list[Retriev
         "JOIN uploaded_documents ud ON ud.id = dc.document_id "
         "WHERE ud.project_id = :pid AND ud.deleted_at IS NULL "
         "  AND MATCH(dc.text) AGAINST (:q IN NATURAL LANGUAGE MODE) "
-        "ORDER BY score DESC LIMIT :lim"
+        + ("  AND ud.filename = :filename " if source_file else "")
+        + "ORDER BY score DESC LIMIT :lim"
     )
+    params = {
+        "q": qtext, "pid": query.project_id,
+        "lim": min(max(query.top_k * 3, 20), 60),
+    }
+    if source_file:
+        params["filename"] = source_file
     try:
-        rows = db.execute(sql, {
-            "q": qtext, "pid": query.project_id,
-            "lim": min(max(query.top_k * 3, 20), 60),
-        }).mappings().all()
+        rows = db.execute(sql, params).mappings().all()
     except Exception as e:  # noqa: BLE001 —— 索引未建/方言不支持：下次直接走旧扫描
         _FT_INDEX_AVAILABLE = False
         logger.warning(f"[retrieval] FULLTEXT 关键词索引不可用，回退扫描：{str(e)[:160]}")
@@ -1225,13 +1272,14 @@ def _keyword_query_text(question: str) -> str:
     return text[:400]
 
 
-def _keyword_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
+def _keyword_sources(query: RetrievalQuery, db: Session, *,
+                     source_file: str | None = None) -> list[RetrievedSource]:
     """路径 B 兜底：关键词召回原文切片。
 
     优先用 MySQL FULLTEXT(ngram) 索引取 top-K；索引未建（SQLite/旧库）时回退
-    分批扫描计算 IDF，只为得分最高的记录载入引用。
+    分批扫描计算 IDF，只为得分最高的记录载入引用。source_file 用于图谱锚点限域。
     """
-    indexed = _keyword_sources_indexed(query, db)
+    indexed = _keyword_sources_indexed(query, db, source_file=source_file)
     if indexed is not None:
         return indexed
     import math
@@ -1252,6 +1300,8 @@ def _keyword_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource
             .yield_per(500)
         )
         for cid, text, fname in rows:
+            if source_file and fname != source_file:
+                continue
             n_docs += 1
             lower = (text or "").lower()
             hit = {t for t in terms if t in lower}
@@ -1419,7 +1469,7 @@ def _focus_quote(text: str, terms: list[str], cap: int = 1500) -> str:
     return clipped
 
 
-def _document_context(sources, query, db):
+def _document_context(sources, query, db, paths=()):
     """仅回查本项目有效文档，续片两侧最多各带 240 字，不跨记录。"""
     from sqlalchemy import tuple_
 
@@ -1430,12 +1480,30 @@ def _document_context(sources, query, db):
             for s in sources if s.source_document_id and s.chunk_index is not None
             for d in (-1, 0, 1) if s.chunk_index + d >= 0}
     if not keys:
+        if paths:
+            sources.clear()
         return
+    path_keys = {(s.source_document_id, i) for s in paths for i in s.path_chunks}
+    keys.update(path_keys)
     rows = db.query(DocumentChunk).join(
         UploadedDocument, DocumentChunk.document_id == UploadedDocument.id
     ).filter(UploadedDocument.project_id == query.project_id, UploadedDocument.deleted_at.is_(None),
              tuple_(DocumentChunk.document_id, DocumentChunk.chunk_index).in_(keys))
     chunks = {(c.document_id, c.chunk_index): c for c in rows}
+    if paths:
+        # Recall may rank a different system's JSON first just because both rows
+        # mention "virtual machine". Only keep graph rows backing these paths.
+        allowed = {(key[0], (chunks[key].meta or {}).get("record_start"))
+                   for key in path_keys if key in chunks}
+
+        def relevant(s):
+            row = chunks.get((s.source_document_id, s.chunk_index))
+            if not row:
+                return False
+            meta = row.meta or {}
+            return (meta.get("record_format") not in ("graph", "incomplete")
+                    or (row.document_id, meta.get("record_start")) in allowed)
+        sources[:] = [s for s in sources if relevant(s)]
     terms = _focus_terms(query.question)
     for source in sources:
         doc, idx = source.source_document_id, source.chunk_index
@@ -1454,10 +1522,50 @@ def _document_context(sources, query, db):
                 if d > 0 and other.char_start <= c.char_end <= other.char_end:
                     text += other.text[c.char_end - other.char_start:][:240]
         ctx = record_context(meta)
+        if meta.get("record_format") == "incomplete":
+            ctx += "，源记录不完整，不能据此断言完整关系"
         source.quote = (f"【{ctx}】\n" if ctx else "") + _focus_quote(text, terms)
 
 
-def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[RetrievedSource]:
+def _path_rules(query, db, paths):
+    """Apply enabled class/predicate implications only on witnessed, directed edges."""
+    from app.infrastructure.database import OntologyRule
+
+    if not query.use_inferred or not isinstance(db, Session):
+        return []
+    witnessed = {}
+    for src in paths:
+        # A rule on a branch describes its own endpoints, not the queried pair.
+        if src.predicate in ("间接路径", "共享资源候选"):
+            continue
+        for path in src.path_details:
+            for a, edge, b in zip(path["nodes"], path["edges"], path["nodes"][1:]):
+                if edge["reverse"]:
+                    a,b = b,a
+                witnessed[(a["id"],edge["predicate"],b["id"])] = a,edge,b
+    if not witnessed:
+        return []
+    by_condition = {}
+    rules = db.query(OntologyRule).filter_by(project_id=query.project_id,enabled=True).order_by(OntologyRule.id)
+    for rule in rules:
+        by_condition.setdefault((rule.if_subject_class,rule.if_predicate,rule.if_object_class),[]).append(rule)
+    proofs = []
+    for a,edge,b in witnessed.values():
+        key = (a["ontology_class"],edge["predicate"],b["ontology_class"])
+        for rule in by_condition.get(key,()):
+            if (a["id"],rule.then_predicate,b["id"]) in witnessed:
+                continue
+            quote = (f"依据规则「{rule.name}」和文档中的 {a['name']} —{edge['predicate']}→ {b['name']}，"
+                     f"推导 {a['name']} —{rule.then_predicate}→ {b['name']}。该结论属于规则推导。")
+            proofs.append(RetrievedSource(doc_file=edge["file"],source_document_id=edge["doc"],
+                chunk_index=edge["chunk"],ref_type="inference",evidence_kind="inference",
+                subject=a["name"],predicate=rule.then_predicate,object=b["name"],quote=quote,score=0.8))
+            if len(proofs)>=MAX_INFERRED_RESERVED:
+                return proofs
+    return proofs
+
+
+def retrieve(query: RetrievalQuery, db: Session | None = None, *, path_only: bool = False) -> list[RetrievedSource]:
     """双路召回 + proximity 融合（07 §4）。db 为 None 时仅向量路径。
 
     融合规则：文本证据（向量 + 关键词兜底）按分数排满剩余名额，图事实最多占
@@ -1470,7 +1578,20 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
     rule_hits: list[RetrievedSource] = []
     _intent, _profile = _intent_profile(query.question)
     facts: list[dict] = []
-    if db is not None:
+    paths = []
+    if db is not None and query.use_graph and _intent not in ("rule", "rule_list"):
+        from app.adapters.graph_paths import path_sources
+
+        paths = path_sources(db, query, explain_gap=path_only)
+        if any(s.topology or s.predicate == "连通范围核对" for s in paths):
+            return paths
+        if paths:
+            paths = paths + _path_rules(query,db,paths)
+        if paths and (_intent == "emergency" or re.search("影响|风险|故障|异常|传播", query.question)):
+            return paths + _rule_sources(query, db)[:2]
+        if path_only and _paths_sufficient(query.question, paths):
+            return paths
+    if db is not None and not paths:
         # 类锚定枚举：词法优先（问题逐字含类名），未命中走 TBox 向量回退
         class_labels = _match_class_labels(db, query) if query.use_graph else []
         if class_labels:
@@ -1588,12 +1709,12 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
             for f in singles:
                 edge_sources.append(_single_fact(f))
             sources.extend(edge_sources)
-    if not class_labels and query.use_graph and db is not None and not facts:
+    if not paths and not class_labels and query.use_graph and db is not None and not facts:
         vec_labels = _tbox_class_anchor(query, db)
         if vec_labels:
             sources.extend(_class_inventory_sources(db, query, vec_labels))
     # 属性分布聚合：计数/构成题才跑（349 修复）
-    if query.use_graph and db is not None and _profile["prop"]:
+    if not paths and query.use_graph and db is not None and _profile["prop"]:
         sources.extend(_prop_distribution_sources(db, query))
     sources.extend(_vector_sources(query))
     # 关键词兜底始终参与融合（混合检索）：向量相似度对短段落/专有词弱的场景由
@@ -1647,15 +1768,15 @@ def retrieve(query: RetrievalQuery, db: Session | None = None) -> list[Retrieved
                          + _rule_part
                          + _dedup(graph_facts)[:graph_cap]
                          + axiom_hits[:_profile["axioms"]])
-    graph_taken = graph_ordered[:graph_budget]
+    graph_taken = paths or graph_ordered[:graph_budget]
     selected = text_pool[:source_cap - len(graph_taken)]
     if db is not None:
-        _document_context(selected, query, db)
+        _document_context(selected, query, db, paths)
     result = graph_taken + selected
     # 语义推理引用垫底补充（不与事实混排）：
     # 推理引用有保留名额——事实满额时压缩事实到 8 条，保证层级/归属类问题
     # 能拿到推理证据；事实不足时推理最多补 MAX_INFERRED_SOURCES 条
-    if db is not None and query.use_inferred and _profile["infer"]:
+    if not paths and db is not None and query.use_inferred and _profile["infer"]:
         try:
             inferred = _inference_sources(query, db)
         except Exception as e:
@@ -1675,10 +1796,10 @@ _QA_SYSTEM_PROMPT = """你是一位熟悉这套业务系统的数据分析同事
 - 不要每次都套同一副骨架，让结构跟随问题本身。
 
 【硬约束】（任何情况下不可违反）
-1. 只根据上下文回答，不编造；上下文没有就直说没有，并给出最接近的相关信息，不要空泛拒答。
+1. 只回答所问的事实。当两个对象有共同关联或间接路径时，概述这些事实并单独回答所问关系，明确区分关系类型和方向。仅查到核对记录时只说“当前资料未记录……”并点明具体对象和关系。不得把未记录说成不存在。不要追加猜测、免责声明、查询建议或客套话。
 2. 引用标注 [1][2][3] 放在相关语句的末尾。
 3. 说业务人话：不出现"实例/类节点/锚定/通道/概览引用"这类实现词汇；类名可以直接用，但句子要像人在解释数据。
-4. 引用里写"共 N 个/共 N 项"但只列出其中一部分时，**必须明确说出总数**，并说明"当前列出的是其中 M 个/示例"，不得把已列项当成全集；需要完整清单时提示到图谱或原始文档查看。
+4. 引用里写"共 N 个/共 N 项"但只列出其中一部分时，**必须明确说出总数**，并说明"当前列出的是其中 M 个/示例"，不得把已列项当成全集。
 5. 来源标注为"本体图谱 · query_facts（确定性查询）"的引用是工具查出的全集/计数，**优先于**其它图谱摘要；清单/字段题必须按它的 items 逐项或按业务分组列全（total > 200 时列前 50 并说明剩余），不得用"等"省略，也不得说"工具没给/去图谱查"。
 
 【计数与构成】（仅计数、统计、构成类问题适用）
@@ -1771,9 +1892,60 @@ def _build_user_prompt(question: str, sources: list[RetrievedSource]) -> str:
             if len(quote) > allowed:
                 quote = quote[:allowed].rstrip() + "…"
         budget -= len(quote)
-        lines.append(f"[{i + 1}] 来源：{s.doc_file}（{s.ref_type}）\n    内容：{quote}")
+        label = s.predicate if s.predicate in ("直接关系核对", "间接路径", "共享资源候选", "关联路径") else s.ref_type
+        lines.append(f"[{i + 1}] 来源：{s.doc_file}（{label}）\n    内容：{quote}")
     context = "\n\n".join(lines)
+    for number, src in enumerate(sources, 1):
+        if src.topology:
+            from app.adapters.connectivity import render_context
+            context = render_context(src.topology, number) + "\n\n" + context[:5000]
+            break
+        if src.predicate == "连通范围核对":
+            context += "\n按核对范围说明结果。需要消歧时列出可选名称和 #编号 请用户指定，不猜测所指记录。"
+    direct_gap = bool(sources) and all(s.predicate == "直接关系核对" for s in sources)
+    if _path_hits(sources) and not direct_gap:
+        context += "\n明确区分原文、身份匹配候选与规则推导，推导结论需写明规则及前提。只陈述当前证据支持的事实。故障分析区分路径可达、规则适用前提与实际影响。无明确规则时只列可能相关对象。"
+    if direct_gap:
+        context += ("\n用一句话回答，格式为「当前图谱未记录 A 与 B 之间的关系名称 [1]。」"
+                    "A、B 沿用问题中的称呼，关系名称替换为用户所问的具体关系，引用使用实际编号。"
+                    "仅输出这句，省略核对过程、解释和补充说明。")
+    elif any(s.predicate in ("共享资源候选", "间接路径", "直接关系核对") for s in sources):
+        context += ("\n综合各组证据，分别标注引用。先陈述已证实的关联及数量，再明确回答所问关系。"
+                    "直接关系只看两个对象之间语义符合问题、方向正确的原始边或原文明示。"
+                    "反向关系按原方向说明。其他类型的边只描述其实际含义。"
+                    "间接路径交代关键中间对象，不把多段关系合成直接关系。"
+                    "共同节点与跨记录字段一致要区分，写明类别、数量及匹配依据。不同文档的同组统计只计一次。"
+                    "共同关联不能单独证明调用、依赖、归属或因果。"
+                    "所问直接关系无记录时简述当前资料未记录该关系。不要追加推测、免责声明或建议。")
+    elif _path_hits(sources):
+        context += ("\n只回答所问关系并标注引用，不要逐行照抄证据。逐边核对关系含义与方向，反向关系不可倒置。仅有其他类型关系时如实说明，所问关系未记录。请按路径中的节点类别和箭头回答，区分直接连接和经由中间节点的路径。"
+                    "只有连接证据时只能说连接，禁止推断部署、运行、挂载或调用。不要把同类型其他系统的节点混入结果。角色标签只表明标记，不能证明正在运行、"
+                    "存在独立软件节点或具体库名。数量以相应路径统计为准，未完整列出时标明仅为示例。")
     return f"【用户问题】\n{question}\n\n【参考信息列表】\n{context}{_ANSWER_TAIL}"
+
+
+def _path_hits(sources):
+    return [s for s in sources if s.path_chunks or s.path_details]
+
+
+_TOPOLOGY_PREDICATES = ("关联路径", "间接路径", "共享资源候选",
+                        "直接关系核对", "关系核对", "连通范围核对")
+
+
+def _topology_hits(sources) -> bool:
+    """是否存在确定性拓扑/关系证据（用于决定是否让 graph_agent 接管）。"""
+    return any(getattr(s, "predicate", "") in _TOPOLOGY_PREDICATES
+               for s in (sources or []))
+
+
+def _paths_sufficient(question, paths):
+    """Skip extra recall for path lookups, never skip model synthesis."""
+    if any(s.predicate == "直接关系核对" for s in paths):
+        return True
+    if not paths or re.search(r"为什么|原因|解释|分析|建议|区别|比较|是否|能否|风险|怎么|如何|时间|多久|何时", question):
+        return False
+    return any(s.predicate in ("路径核对", "共享资源候选") for s in paths) or bool(re.search(
+        r"拓扑|路径|链路|关联|联系|连接|关系|属于|对应|下沉|挂载|部署|承载|在哪|上游|下游|依赖", question))
 
 
 def _fallback_answer(question: str, sources: list[RetrievedSource]) -> str:
@@ -1784,6 +1956,9 @@ def _fallback_answer(question: str, sources: list[RetrievedSource]) -> str:
     """
     if not sources:
         return "未检索到足够的相关信息，无法回答该问题。"
+    if _path_hits(sources):
+        return "\n\n".join(f"[{i}] {s.quote}" for i, s in enumerate(sources, 1)
+                            if s.path_chunks)
     if _EMERGENCY_RE.search(question or ""):
         terms = [t for t in _question_terms(question or "") if len(t) >= 2]
         cands: list[tuple[int, int, str]] = []
@@ -1887,7 +2062,7 @@ def _augment_with_qa_tools(query: RetrievalQuery, sources: list[RetrievedSource]
                            db: Session | None, llm: LLMClient | None
                            ) -> tuple[list[RetrievedSource], list[dict], int, list[dict]]:
     """清单/计数类问题先走 query_facts 工具；失败静默回落原检索。"""
-    if db is None or llm is None or not query.use_graph:
+    if db is None or llm is None or not query.use_graph or _path_hits(sources) or any(s.predicate == "连通范围核对" for s in sources):
         return sources, [], 0, []
     try:
         from app.services.qa_tool_loop import run_qa_tool_loop, should_use_tools
@@ -1927,6 +2102,155 @@ def _augment_with_qa_tools(query: RetrievalQuery, sources: list[RetrievedSource]
         return sources, [], 0, []
 
 
+_SHARED_PREDICATE = "共享资源候选"
+
+
+def _shared_claims(sources) -> dict | None:
+    for s in sources:
+        c = getattr(s, "verified_claims", None)
+        if isinstance(c, dict) and c.get("operation") == "shared_meeting":
+            return c
+    return None
+
+
+def _shared_meeting_labels(sources) -> list[str]:
+    """共享证据里两侧都经过的共同节点名称（每个 group 的路径末端）。"""
+    claims = _shared_claims(sources)
+    if claims:
+        out: list[str] = []
+        for g in claims.get("groups") or []:
+            out.extend(g.get("meetings") or [])
+        return list(dict.fromkeys(out))
+    counts: dict[str, int] = {}
+    for s in sources:
+        if getattr(s, "predicate", "") != _SHARED_PREDICATE:
+            continue
+        for det in (s.path_details or []):
+            if not isinstance(det, dict):
+                continue
+            nodes = det.get("nodes") or []
+            if not nodes:
+                continue
+            name = str((nodes[-1] or {}).get("name") or "")
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+    shared = [k for k, n in counts.items() if n >= 2]
+    return shared or list(counts)
+
+
+def _shared_answer_violation(question: str, sources, answer: str) -> str:
+    """共享关系答案的一致性校验（指南 §5.3，确定性零 LLM）。
+
+    只检查两件高置信、可判定的事：
+    1. 回答必须覆盖至少一个已验证的共同资源（否则证据没被用上）；
+    2. 共享资源不得被表述成两个对象之间的直接调用/连接（否定句允许）。
+    返回空串表示通过；否则返回用于重生成的约束说明。
+    """
+    if str(os.getenv("SHARED_ANSWER_GUARD_ENABLED", "1")).strip().lower() in (
+            "0", "false", "off", "no"):
+        return ""
+    citations = [int(n) for n in re.findall(r"\[(\d{1,8})\]", answer or "")]
+    if any(n < 1 or n > len(sources) for n in citations):
+        return "引用编号越界，请仅引用本次检索提供的证据。"
+    cited = [sources[n - 1] for n in citations]
+    for number, src in enumerate(sources, 1):
+        if src.topology:
+            from app.adapters.connectivity import answer_violation
+            error = answer_violation(src.topology, answer, citations, number)
+            if error:
+                return error
+    if "直接" in question and "调用" in question:
+        for clause in re.split(r"[。；;！？\n]", answer or ""):
+            if "调用" not in clause or re.search(r"无|没有|未|不存在|不能|无法|不支持|间接", clause):
+                continue
+            if not any(s.predicate == "关联路径" and any(
+                    len(d.get("edges", [])) == 1 and "调用" in d["edges"][0]["predicate"]
+                    for d in s.path_details) for s in cited):
+                return "直接调用须引用有向调用边，普通关联和共享路径无法证明调用。"
+    if not any(getattr(s, "predicate", "") == _SHARED_PREDICATE for s in sources):
+        return ""
+    text = (answer or "").strip()
+    if not text:
+        return ""
+    # 覆盖断言只对"共同/共享"意图生效：直接关系问题可以只回答"没有"，
+    # 不能因为它没重复共享资源就判失败（指南 §5.2 语义）。
+    from app.adapters.shared_paths import shared_intent
+
+    if shared_intent(question):
+        meetings = _shared_meeting_labels(sources)
+        if meetings and not any(m in text for m in meetings[:8]):
+            return ("回答未提及任何已验证的共同资源（" + "、".join(meetings[:3]) +
+                    "），请按证据列出共同对象及其两侧路径。")
+        claims = _shared_claims(sources)
+        if claims:
+            peers: list[str] = []
+            for g in claims.get("groups") or []:
+                peers.extend(g.get("peers") or [])
+            peers = list(dict.fromkeys(peers))
+            confirmed = [p for g in claims.get("groups", []) if g.get("confirmed") for p in g["peers"]]
+            if confirmed and re.search(r"(?:没有|未记录|不存在|未发现|没有找到)[^。，；\n]{0,45}(?:共用|共享|共同)", text):
+                return "已有共同对象的事实，不能否定共同关系。请按原文端点类型列出：" + "、".join(confirmed[:10])
+            if confirmed and len(confirmed) <= 8 and any(p not in text for p in confirmed):
+                return "请列出已核验的全部目标对象：" + "、".join(confirmed)
+            if peers and not any(p in text for p in peers[:8]):
+                return ("回答未提及共同关系中的目标对象（" + "、".join(peers[:3]) +
+                        "），请按证据说明目标是谁。")
+    claims = _shared_claims(sources)
+    direct_total = 0
+    if claims:
+        dr = claims.get("direct_relation")
+        if isinstance(dr, dict):
+            direct_total = int(dr.get("total") or 0)
+        # 数量覆盖：回答若写了"共 N 组"，必须与事实包一致（指南 P0-4）。
+        groups_total = int(claims.get("groups_total") or 0)
+        if groups_total:
+            nums = re.findall(r"共\s*(\d+)\s*组|(\d+)\s*组(?:资源|匹配|共享)", text)
+            claimed = {int(a or b) for a, b in nums if (a or b)}
+            if claimed and groups_total not in claimed:
+                return (f"回答中的组数（{'、'.join(str(n) for n in sorted(claimed))}）"
+                        f"与已验证事实（{groups_total} 组）不一致，请按证据纠正。")
+        # 引用覆盖：共享事实必须带至少一个 [n] 角标（指南 §5.3）。
+        if shared_intent(question) and not re.search(r"\[\d+\]", text):
+            return "回答缺少引用编号 [n]，请为每条共享事实标注来源。"
+    if citations and shared_intent(question) and not any(s.predicate == _SHARED_PREDICATE for s in cited):
+        return "共享结论须引用相应的共享路径证据。"
+    for clause in re.split(r"[。；;！!？?\n]", text):
+        if "直接" not in clause or not re.search(r"调用|连接|关联|关系|依赖|链路", clause):
+            continue
+        if re.search(r"没有|无|未|不存在|0\s*条|零|不能|无法|不是|并非|而非|非原文|非直接|不算|不应|不属于|不代表|不表示|不构成|不说明|不意味|不证明|候选|仅(?:表示|为|是|有)", clause):
+            continue
+        if not direct_total:
+            return "共享资源只能说明共同关联，不能表述为两个对象之间的直接调用/连接。"
+        edges = claims["direct_relation"].get("edges", [])
+        for verb in ("调用", "依赖", "投资", "签署"):
+            if verb not in clause:
+                continue
+            supported = any(verb in e["predicate"] and e["subject"] in clause and e["object"] in clause
+                            and clause.index(e["subject"]) < clause.index(e["object"]) for e in edges)
+            if not supported:
+                return f"没有匹配当前主体、客体和方向的直接{verb}证据。"
+    return ""
+
+
+def _checked_answer(query, sources, llm, answer, system_prompt=None, temperature=None):
+    """Retry once over the same evidence. Never publish a rejected draft."""
+    violation = _shared_answer_violation(query.question, sources, answer)
+    if not violation:
+        return answer, False
+    try:
+        resp = llm.call_llm_text(
+            system_prompt=(system_prompt or _QA_SYSTEM_PROMPT) + "\n\n" + violation,
+            user_prompt=_build_user_prompt(query.question, sources), stream=None,
+            timeout=getattr(llm, "qa_timeout", 60.0), max_retries=1,
+            temperature=temperature, max_tokens=2200)
+        revised = (resp.get("content", "") if isinstance(resp, dict) else str(resp or "")).strip()
+        if revised and not _shared_answer_violation(query.question, sources, revised):
+            return revised, True
+    except Exception:
+        logger.warning("[retrieval] answer validation retry failed")
+    return "", True
+
+
 def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
                          llm: LLMClient | None = None,
                          system_prompt: str | None = None,
@@ -1937,7 +2261,19 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
     替换内置 _QA_SYSTEM_PROMPT；None 用内置。temperature 同理（缺省 0.1）。
     """
     t0 = time.time()
-    sources = retrieve(query, db=db)
+    if query.graph_agent and query.use_graph:
+        # 本体智能体是唯一执行路径（ReAct，工具受图谱/规则约束）；
+        # 仅当它失败或无有效产出时回退到确定性接地检索。
+        from app.services.graph_agent import run_agent
+        try:
+            result = run_agent(query, db, llm, instructions=system_prompt)
+            if result is not None and (result.answer or result.sources) and not result.failed:
+                return result
+            logger.warning("[retrieval] graph_agent 无有效产出，回退接地检索")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[retrieval] graph_agent 失败，回退接地检索：{e}")
+    sources = (retrieve(query, db=db, path_only=True) if db is not None and not system_prompt
+               else retrieve(query, db=db))
     sources, tool_calls, tool_source_count, tool_meta = _augment_with_qa_tools(
         query, sources, db, llm)
     # 推理路径 = 真实检索过程（通道构成+锚定类），不再是泛化描述
@@ -1955,6 +2291,10 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
                          f"（total/next_offset 可用于翻页）")
     if anchored:
         reasoning.append(f"类锚定命中：{'、'.join(anchored[:4])}（实例清单/分布概览 {len(inv)} 条）")
+    elif sources and all(s.predicate == "直接关系核对" for s in sources):
+        reasoning.append("已核对两个方向，直接关系 0 条")
+    elif _path_hits(sources):
+        reasoning.append("沿已验证的实例连接追踪路径，按目标节点去重")
     else:
         reasoning.append("未命中类锚定，走文本通道")
     if axm:
@@ -1968,16 +2308,27 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
                 system_prompt=system_prompt or _QA_SYSTEM_PROMPT,
                 user_prompt=_build_user_prompt(query.question, sources),
                 stream=None,  # 跟随模型行 params.streaming_enabled（349 修复：硬编码 False 使行配置对 QA 不生效）
-                timeout=300.0,
+                timeout=getattr(llm, "qa_timeout", 60.0), max_retries=1,
                 temperature=temperature,
                 max_tokens=2200,
             )
             answer = (resp.get("content", "") if isinstance(resp, dict) else str(resp)).strip()
             model_name = getattr(llm, "model", None)
             reasoning.append("LLM 接地生成：结论先行 + 口径构成推理 + [n] 溯源标注")
+            answer, retried = _checked_answer(query, sources, llm, answer, system_prompt, temperature)
+            if retried:
+                reasoning.append("已按原证据重新核验回答")
+                if not answer:
+                    return QAResult(answer="回答未通过证据核验，请查看原始引用。", failed=True,
+                                    sources=sources, reasoning_path=reasoning, confidence=0,
+                                    latency_ms=int((time.time() - t0) * 1000))
         except Exception as e:
             logger.error(f"[retrieval] LLM 生成失败：{e}")
-            reasoning.append(f"LLM 生成失败，回退引用聚合（{e}）")
+            reasoning.append("LLM 生成失败")
+    if sources and not answer:
+        return QAResult(answer="模型未生成回答，请检查模型连接或稍后重试。", failed=True,
+                        sources=sources, reasoning_path=reasoning, confidence=0,
+                        latency_ms=int((time.time() - t0) * 1000))
     if not answer:
         answer = _fallback_answer(query.question, sources)
     return QAResult(
@@ -2000,7 +2351,8 @@ def retrieve_structured(query: RetrievalQuery, db: Session | None = None) -> dic
     与问答模式的差异：无 answer/reasoning_path，纯来源数据，适合 Agent 二次加工。
     """
     t0 = time.time()
-    sources = retrieve(query, db=db)
+    sources = (retrieve(query, db=db, path_only=True) if "直接" in query.question
+               else retrieve(query, db=db))
     results = [{
         "rank": i + 1,
         "ref_type": src.ref_type,
@@ -2018,6 +2370,11 @@ def retrieve_structured(query: RetrievalQuery, db: Session | None = None) -> dic
         "object_count": src.object_count,
         "class_label": src.class_label,
         "entities": src.entities,
+        "path_chunks": src.path_chunks,
+        "path_details": src.path_details,
+        "verified_claims": src.verified_claims,
+        "topology": src.topology,
+        "chunk_index": src.chunk_index,
     } for i, src in enumerate(sources)]
     return {"results": results, "total": len(results),
             "mode": "retrieve",
@@ -2038,8 +2395,10 @@ def query_with_repair(query: RetrievalQuery, db: Session | None = None,
     """
     t0 = time.time()
     result = query_with_reasoning(query, db=db, llm=llm)
+    if query.graph_agent and query.use_graph:
+        return result
     llm_failed = any("LLM 生成失败" in r for r in result.reasoning_path)
-    if not _is_failed(result, llm_failed):
+    if result.failed or _path_hits(result.sources) or not _is_failed(result, llm_failed):
         return result
 
     strategies = [
@@ -2047,13 +2406,13 @@ def query_with_repair(query: RetrievalQuery, db: Session | None = None,
         RetrievalQuery(project_id=query.project_id,
                        question=_core_question(query.question),
                        top_k=min(30, max(query.top_k * 2, 20)),
-                       use_graph=query.use_graph, use_inferred=False,
+                       use_graph=query.use_graph, use_inferred=False, include_candidates=query.include_candidates,
                        max_expansion_hops=query.max_expansion_hops,
                        knowledge_domain=query.knowledge_domain),
         # R2：最宽召回（原始问题 + 推理引用）
         RetrievalQuery(project_id=query.project_id,
                        question=query.question, top_k=30,
-                       use_graph=True, use_inferred=True,
+                       use_graph=query.use_graph, use_inferred=query.use_inferred, include_candidates=query.include_candidates,
                        max_expansion_hops=query.max_expansion_hops,
                        knowledge_domain=query.knowledge_domain),
     ]
@@ -2096,12 +2455,14 @@ def _friendly_llm_error(e: Exception) -> str:
     """供应商报错 → 可操作的人话（429"流式生成未完成"这类黑话用户没法行动）。"""
     msg = str(e)
     if _is_rate_limit(e):
-        return ("模型限流（429）：请求过于频繁或账号配额暂时超限，已自动重试仍未成功。"
+        return ("模型限流（429）：请求过于频繁或账号配额暂时超限。"
                 "请稍等一两分钟再问，或在右上「对话模型」里换一个模型。")
     if "401" in msg or "Unauthorized" in msg or "Authentication" in msg:
         return "模型鉴权失败（401）：请到「系统配置→模型配置」检查该模型的 API Key。"
     if "timeout" in msg.lower() or "timed out" in msg.lower():
         return "模型响应超时：请稍后重试，或更换更快的对话模型。"
+    if "connection" in msg.lower():
+        return "无法连接对话模型，请检查模型服务或切换对话模型。"
     return f"模型调用失败：{msg[:200]}"
 
 
@@ -2118,45 +2479,54 @@ def iter_answer(query: RetrievalQuery, db: Session | None = None,
     引用先检索再生成（引用集合在 token 流期间不变，done 事件一次性下发）。
     """
     t0 = time.time()
-    sources = retrieve(query, db=db)
+    if query.graph_agent and query.use_graph:
+        from app.services.graph_agent import iter_agent
+        produced = False
+        try:
+            for item in iter_agent(query, db, llm):
+                produced = True
+                yield item
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[retrieval] graph_agent 流式失败，回退接地检索：{e}")
+        if produced:
+            return
+    sources = retrieve(query, db=db, path_only=True) if db is not None else retrieve(query, db=db)
     sources, tool_calls, tool_source_count, tool_meta = _augment_with_qa_tools(
         query, sources, db, llm)
     yield ("meta", {"source_count": len(sources)})
     # 检索过程先行：LLM 生成前就把步骤卡发给前端（用户先看到"怎么查"，再看到答案）
-    trace = _retrieval_trace(sources, query.question)
-    yield ("trace", trace)
+    yield ("trace", _retrieval_trace(sources, query.question))
+    if any(s.topology for s in sources):
+        yield ("sources", sources)
     if not sources or llm is None:
         result = query_with_reasoning(query, db=db, llm=llm)
-        result.failed = not result.sources  # O3-B16：空引用问答计失败轨迹
+        result.failed = result.failed or not result.sources  # O3-B16：空引用问答计失败轨迹
         yield ("token", result.answer)
         yield ("done", result)
         return
+    # Keep drafts private until the citations and predicates are checked.
     answer_parts: list[str] = []
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            for delta in llm.call_llm_stream(
-                system_prompt=_QA_SYSTEM_PROMPT,
-                user_prompt=_build_user_prompt(query.question, sources),
-                timeout=300.0,
-                max_tokens=2200,
-            ):
-                answer_parts.append(delta)
-                yield ("token", delta)
-            break
-        except Exception as e:  # 流中断：把已收内容聚合返回，不静默吞
-            # 限流（429）且尚未吐字：退避后整段重试一次（已有增量不能重试——会重复输出）
-            if _is_rate_limit(e) and not answer_parts and attempt == 1:
-                logger.warning("[retrieval] 模型限流（429），30s 后自动重试一次")
-                time.sleep(30)
-                continue
-            logger.error(f"[retrieval] 流式生成中断：{e}")
-            yield ("error", _friendly_llm_error(e))
-            if not answer_parts:
-                return
-            break
-    answer = "".join(answer_parts).strip() or "（模型未返回内容）"
+    try:
+        for delta in llm.call_llm_stream(
+            system_prompt=_QA_SYSTEM_PROMPT,
+            user_prompt=_build_user_prompt(query.question, sources),
+            timeout=getattr(llm, "qa_timeout", 60.0),
+            max_tokens=2200,
+        ):
+            answer_parts.append(delta)
+    except Exception as e:
+        logger.error(f"[retrieval] 流式生成中断：{e}")
+        yield ("error", _friendly_llm_error(e))
+        return
+    answer = "".join(answer_parts).strip()
+    if not answer:
+        yield ("error", "模型未返回内容，请稍后重试。")
+        return
+    answer, _ = _checked_answer(query, sources, llm, answer)
+    if not answer:
+        yield ("error", "回答未通过证据核验，请查看原始引用。")
+        return
+    yield ("token", answer)
     # 推理路径 = 真实检索过程（与 query_with_reasoning 同款细粒度）
     inv = [s for s in sources if s.ref_type == "graph_node"]
     axm = [s for s in sources if s.ref_type == "axiom"]
@@ -2166,6 +2536,10 @@ def iter_answer(query: RetrievalQuery, db: Session | None = None,
     rp: list[str] = []
     if anchored:
         rp.append(f"类锚定命中：{'、'.join(anchored[:4])}（实例清单/分布概览 {len(inv)} 条）")
+    elif sources and all(s.predicate == "直接关系核对" for s in sources):
+        rp.append("已核对两个方向，直接关系 0 条")
+    elif _path_hits(sources):
+        rp.append("沿已验证的实例连接追踪路径，按目标节点去重")
     else:
         rp.append("未命中类锚定，走文本通道")
     if axm:

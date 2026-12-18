@@ -16,7 +16,9 @@
 import { Button } from 'antd';
 import { FileTextOutlined } from '@ant-design/icons';
 import type { QaSource } from '../../api/qa';
-import { cleanQuote, ontologyCitationView, toCitationMarkdown } from './quoteText';
+import RelationEvidence, { relationList } from './RelationEvidence';
+import PathEvidence from './PathEvidence';
+import { ontologyCitationView, toCitationMarkdown } from './quoteText';
 import MarkdownAnswer from './MarkdownAnswer';
 import Tip from '../../shared/Tip';
 
@@ -24,6 +26,7 @@ export const REF_TYPE_LABEL: Record<string, string> = {
     vector_chunk: '向量切片',
     graph_edge: '图关系',
     graph_node: '图节点',
+    entity_evidence: '本体节点对应的原文',
     tool_query: '工具查询',
     keyword_chunk: '关键词切片',
     inference: '语义推理',
@@ -93,10 +96,36 @@ export function tripleTitle(source: QaSource): { subject: string; predicate: str
     return { subject, predicate, tail };
 }
 
-export default function SourceCard({ index, source, highlighted }: {
+// Only interpret the layout of a quoted section. Text, links and images in
+// an uploaded file remain inert, including bracketed numbers in a table.
+function SectionQuote({quote}: {quote: string}) {
+    const blocks: string[][] = [];
+    for (const line of quote.split('\n')) {
+        const table = /^\|.*\|$/.test(line);
+        const previous = blocks[blocks.length - 1];
+        if (table && previous && /^\|.*\|$/.test(previous[0])) previous.push(line);
+        else blocks.push([line]);
+    }
+    return <blockquote className="mt-1 max-h-72 overflow-auto border-l-2 border-[#c6dafa] pl-2 [overflow-wrap:anywhere]">
+        {blocks.map((lines, i) => {
+            const line = lines[0];
+            if (/^#{1,6}\s+/.test(line)) return <strong key={i} className="block">{line.replace(/^#{1,6}\s+/, '')}</strong>;
+            if (!/^\|.*\|$/.test(line)) return <p key={i} className="whitespace-pre-wrap">{line}</p>;
+            return <table key={i} className="my-1 w-full border-collapse text-left text-xs leading-5">
+                <tbody>{lines.map((row, j) => <tr key={j} className="odd:bg-[#f4f8ff]">
+                    {row.slice(1, -1).split('|').map((value, k) =>
+                        <td key={k} className="min-w-16 border border-[#d8e4fb] px-2 py-1 align-top">{value.trim()}</td>)}
+                </tr>)}</tbody>
+            </table>;
+        })}
+    </blockquote>;
+}
+
+export default function SourceCard({ index, source, highlighted, projectId }: {
     index: number;
     source: QaSource;
     highlighted?: boolean;
+    projectId?: number;
 }) {
     const openDetail = () => {
         if (source.doc_url) window.open(source.doc_url, '_blank');
@@ -106,23 +135,26 @@ export default function SourceCard({ index, source, highlighted }: {
     // 不再把 query_facts 参数、长串实例分布直接糊给用户
     const isOntologyStructured = source.ref_type === 'graph_node' || source.ref_type === 'tool_query';
     const ontologyView = isOntologyStructured ? ontologyCitationView(source.quote, source.ref_type) : null;
-    const quote = cleanQuote(source.quote);
-    const md = ontologyView ? '' : toCitationMarkdown(source.quote);
+    const shared = source.predicate === '共享资源候选';
+    const pathView = shared || !!source.path_details?.length;
+    const list = pathView ? undefined : relationList(source);
+    const excerpt = source.ref_type === 'entity_evidence';
+    const md = list || pathView || ontologyView || excerpt ? '' : toCitationMarkdown(source.quote);
 
     // 每条证据独立成卡：白底 + 细描边 + 轻间距，1/2/3 条在视觉上能分开；
     // 高亮仍用左侧品牌竖条 + 淡蓝底，不改变卡片尺寸。
     const cardCls = highlighted
         ? 'border-[#5B8DEF] bg-[rgba(91,141,239,0.08)] shadow-[inset_2px_0_0_0_#5B8DEF]'
-        : 'border-[rgba(91,141,239,0.16)] bg-white/80 hover:border-[rgba(91,141,239,0.28)] hover:bg-white';
+        : 'border-[rgba(91,141,239,0.16)] bg-white/85 shadow-[0_1px_2px_rgba(37,73,128,0.03)] hover:border-[rgba(91,141,239,0.28)] hover:bg-white';
     const toneCls = REF_TYPE_TONE[source.ref_type] === 'violet' ? 'tk-chip tk-chip--violet' : 'tk-chip';
     const kind = source.evidence_kind || KIND_BY_REF[source.ref_type] || '';
-    const kindLabel = EVIDENCE_KIND_LABEL[kind] || REF_TYPE_LABEL[source.ref_type] || source.ref_type;
-    const triple = tripleTitle(source);
+    const kindLabel = source.predicate === '直接关系核对' ? '图谱核对' : shared ? "资源匹配" : EVIDENCE_KIND_LABEL[kind] || REF_TYPE_LABEL[source.ref_type] || source.ref_type;
+    const triple = list || pathView ? null : tripleTitle(source);
 
     return (
         <div className={`rounded-[10px] border px-3 py-2.5 text-[12px] transition-colors ${cardCls}`}>
             <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                <span className="tk-chip tk-chip--quiet tk-mono !px-1.5">[{index + 1}]</span>
+                <span className="tk-mono inline-flex items-center rounded-[5px] bg-[#eef4ff] px-1.5 py-[1px] text-[11px] font-semibold text-[#2f5fb3]">[{index + 1}]</span>
                 <Tip text={`检索通道：${REF_TYPE_LABEL[source.ref_type] ?? source.ref_type}`}>
                     <span className={toneCls}>{kindLabel}</span>
                 </Tip>
@@ -132,7 +164,7 @@ export default function SourceCard({ index, source, highlighted }: {
                     <FileTextOutlined className="shrink-0 text-[#8A94AB]" />
                     <span className="truncate">{source.doc_file || '未知文件'}</span>
                 </span>
-                {source.score > 0 && (
+                {source.ref_type === "vector_chunk" && source.score > 0 && (
                     <Tip text="检索相似度">
                         <span className="tk-mono ml-auto shrink-0 text-[11px] text-[#A3ADC2]">
                             {(source.score * 100).toFixed(0)}%
@@ -153,7 +185,16 @@ export default function SourceCard({ index, source, highlighted }: {
                     <span className="text-[#3B4A63]">{triple.tail}</span>
                 </div>
             )}
-            {ontologyView ? (
+            {excerpt ? (
+                <section aria-label="节点原文" className="pl-1 leading-6 text-[#334563]">
+                    <div className="flex flex-wrap items-center gap-x-2">
+                        <strong>{source.verified_claims?.heading || source.subject}</strong>
+                        {source.chunk_index != null && <span className="text-[#637696]">切片 {source.chunk_index}</span>}
+                        {source.verified_claims?.partial && <span className="text-amber-700">仅核对部分出处</span>}
+                    </div>
+                    <SectionQuote quote={source.quote} />
+                </section>
+            ) : list ? <RelationEvidence source={source} list={list} /> : pathView ? <PathEvidence source={source} projectId={projectId} /> : ontologyView ? (
                 /* 本体结构化引用：标题 + markdown 列表；长列表卡内滚动 */
                 <div className="pl-1">
                     {ontologyView.title && (
@@ -170,13 +211,16 @@ export default function SourceCard({ index, source, highlighted }: {
                 md && (
                     /* 引用原文：展开即全文，长内容卡内滚动（关掉 [n] 角标解析——
                        原文里的方括号是正文） */
-                    <div className="max-h-[360px] overflow-auto pl-1">
-                        <MarkdownAnswer content={md} sourceCount={0} onCite={() => {}} dense citations={false} />
+                    <div className="pl-1">
+                        <div className="mb-1 text-[10.5px] font-medium tracking-[0.08em] text-[#93a2b8]">原文片段</div>
+                        <div className="max-h-[360px] overflow-auto">
+                            <MarkdownAnswer content={md} sourceCount={0} onCite={() => {}} dense citations={false} />
+                        </div>
                     </div>
                 )
             )}
             {(source.doc_url || source.char_start != null) && (
-                <div className="mt-1 flex flex-wrap items-center gap-x-3 pl-1">
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 border-t border-[#eef2f8] pl-1 pt-1.5">
                     {source.doc_url && (
                         <Button size="small" type="link" className="!h-auto !px-0 !text-[11px]" onClick={openDetail}>
                             打开原文

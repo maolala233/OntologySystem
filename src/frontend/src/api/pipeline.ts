@@ -132,6 +132,7 @@ export interface AxiomItem {
 }
 
 export interface BuildSummary {
+    path_acceptance?: { total: number; passed: number };
     schema: {
         classes_total: number;
         archived_total?: number;

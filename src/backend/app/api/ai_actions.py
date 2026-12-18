@@ -633,6 +633,7 @@ def build_step_details(project_id: int, stage: str, step: str,
             title += f"（本轮 {_reported} 条，可逐条追溯 {len(stitched)} 条）"
     elif stage == "instances" and step in ("extract", "enrich"):
         exp_labels: list[str] = []
+        exp_added = 0
         if step == "enrich":
             try:
                 from app.tasks.pipeline_tasks import get_task_progress
@@ -642,17 +643,27 @@ def build_step_details(project_id: int, stage: str, step: str,
                 exp = ((sub or {}).get("stats") or {}).get("expansion") or {}
                 if isinstance(exp, dict):
                     exp_labels = [str(x) for x in (exp.get("entity_labels") or []) if str(x)]
+                    exp_added = int(exp.get("entities_added") or 0)
             except Exception:  # noqa: BLE001
                 exp_labels = []
         _q = (db.query(Entity)
               .filter(Entity.project_id == project_id,
                       Entity.is_class_node.is_(False),
                       Entity.status != "rejected"))
-        if exp_labels:
+        # 旧构建的 entity_labels 被截断到 300 条：按截断标签过滤会把 917 条压成 298 条。
+        # 标签完整时按标签过滤；截断时退回全部实例统计，并在标题说明口径。
+        labels_truncated = bool(step == "enrich" and exp_added and len(exp_labels) < exp_added)
+        if exp_labels and not labels_truncated:
             _q = _q.filter(Entity.label.in_(exp_labels))
-        total = _q.count()
+        matched = _q.count()
+        total = matched
         ents = _q.limit(limit).all()
         title = "整理归属时补充的数据" if step == "enrich" else "具体数据"
+        if step == "enrich" and exp_added and matched and exp_added != matched:
+            note = f"展开新增 {exp_added}，现存 {matched}"
+            if labels_truncated:
+                note += "；旧构建标签已截断，按全部实例展示"
+            title += f"（{note}）"
         _classes_by_label = {
             str(c.get("label")): c for c in (schema.get("classes") or [])
             if isinstance(c, dict) and c.get("label")}

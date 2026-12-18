@@ -55,6 +55,19 @@ def _merge_evidence(base_ev: dict | None, llm_ev: dict | None) -> dict:
     return ev
 
 
+def _drop_transitive_feature_conflicts(candidates: list[dict], schema: dict | None) -> list[dict]:
+    """传递闭包会让一个主体出现多个下游；functional/inverse_functional 与 transitive 互斥。"""
+    trans = {str(c.get("predicate") or "") for c in candidates
+             if c.get("kind") == "transitive"}
+    trans |= {str(o.get("label") or "") for o in ((schema or {}).get("object_properties") or [])
+              if isinstance(o, dict) and o.get("transitive")}
+    if not trans:
+        return candidates
+    return [c for c in candidates
+            if not (c.get("kind") in ("functional", "inverse_functional")
+                    and str(c.get("predicate") or "") in trans)]
+
+
 def _merge_dual_channel(statistical: list[dict],
                         llm: list[dict]) -> tuple[list[dict], int]:
     """O4-B20 双通道同目标合并：source=both，证据两侧并列。
@@ -209,6 +222,7 @@ def run_axiom_suggestions(db: Session, project_id: int,
 
     # O4-B20 双通道合并（channel=statistical 时 llm 为空表，合并退化为透传）
     candidates, merged_both = _merge_dual_channel(stat_candidates, llm_candidates)
+    candidates = _drop_transitive_feature_conflicts(candidates, schema)
 
     # 文档证据锚定：候选涉及的类/关系名回到文档切片找原文共现语句，
     # 挂 evidence.doc_evidence（审核员在卡片上直接看到业务原文表述）

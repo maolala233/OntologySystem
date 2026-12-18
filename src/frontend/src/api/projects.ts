@@ -60,6 +60,15 @@ export interface InstanceExtractionRequest {
     disable_think?: boolean;
 }
 
+export interface ProjectGraphData {
+    nodes?: any[];
+    edges?: any[];
+    schema?: any;
+    identity_map?: { objects: unknown[]; conflicts: unknown[]; missing: unknown[] };
+    identity_candidates?: { groups: unknown[] };
+    fact_audit?: {total: number; anchored: number; incompatible: number; cardinality: number; missing_endpoints: number; undeclared: number};
+}
+
 export const projectsApi = {
     // 获取我的项目列表
     getMyProjects: async (scope?: 'mine' | 'all'): Promise<ProjectData[]> => {
@@ -92,9 +101,9 @@ export const projectsApi = {
 
     // 原始 graph_data（画布 Tab 专用）：后端把库里的 JSON 文本直接回传，
     // 不走 ORM/Pydantic 反序列化；大图谱（项目 409 约 34MB）因此能快数倍。
-    getGraphData: async (projectId: number): Promise<{ nodes?: any[]; edges?: any[]; schema?: any }> => {
+    getGraphData: async (projectId: number): Promise<ProjectGraphData> => {
         const r = await apiClient.get(`/api/projects/${projectId}/graph-data`);
-        return (r.data || {}) as { nodes?: any[]; edges?: any[]; schema?: any };
+        return (r.data || {}) as ProjectGraphData;
     },
 
     // 创建新项目

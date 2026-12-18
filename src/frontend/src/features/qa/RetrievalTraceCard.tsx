@@ -3,7 +3,7 @@
 // 每次查询动态不同；可折叠（默认展开，头部点击收起只留摘要行）。
 // 头部与「溯源引用」用同一套小标题语言（彩条 + 标题 + 等宽摘要），
 // 命中数从 antd 彩色 Tag 换成冷调小胶囊（2026-11-19）。
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
     ApartmentOutlined,
     ApiOutlined,
@@ -31,14 +31,15 @@ const STAGE_ICON: Record<string, JSX.Element> = {
     '大模型综合': <ApiOutlined />,
 };
 
-export default function RetrievalTraceCard({ trace, streaming }: {
+export default function RetrievalTraceCard({ trace, streaming, onCite }: {
+    onCite?: (ref: number) => void;
     trace: QaTraceStep[];
     /** 流式生成中：最后一步显示"综合中"转圈而非完成勾 */
     streaming?: boolean;
 }) {
     const [collapsed, setCollapsed] = useState(false);
     if (!trace?.length) return null;
-    const last = trace[trace.length - 1];
+    if (trace.some(st => st.state)) return <AgentTrace steps={trace} streaming={!!streaming} onCite={onCite} />;
     const totalRefs = trace.reduce((acc, st) => (st.stage !== '大模型综合' ? acc + (st.refs?.length || 0) : acc), 0);
     return (
         <div className="mt-1 rounded-xl border border-[rgba(91,141,239,0.16)] bg-[#EDF3FE] p-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.7)]">
@@ -81,7 +82,7 @@ export default function RetrievalTraceCard({ trace, streaming }: {
                                         </span>
                                         <span className="text-[11px] text-[#8A94AB]">{st.what}</span>
                                         <span className={isLast ? 'tk-chip' : 'tk-chip tk-chip--quiet'}>
-                                            {isLast ? (streaming ? '综合中…' : `综合 ${st.count} 条引用`) : `命中 ${st.count} 条`}
+                                            {isLast ? (streaming ? '综合中…' : `综合 ${st.count} 条引用`) : st.stage === '直接关系核对' ? `直接关系 ${st.count} 条` : `命中 ${st.count} 条`}
                                         </span>
                                     </div>
                                     {st.sample && (
@@ -99,4 +100,69 @@ export default function RetrievalTraceCard({ trace, streaming }: {
             )}
         </div>
     );
+}
+
+function Elapsed() {
+    const [seconds, setSeconds] = useState(0);
+    useEffect(() => {
+        const start = Date.now();
+        const timer = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+        return () => clearInterval(timer);
+    }, []);
+    return <span className="tabular-nums">{seconds}s</span>;
+}
+
+function AgentTrace({ steps, streaming, onCite }: {
+    steps: QaTraceStep[]; streaming: boolean; onCite?: (ref: number) => void;
+}) {
+    const [collapsed, setCollapsed] = useState(false);
+    const calls = steps.filter(t => t.tool && t.state === 'done').length;
+    const refs = new Set(steps.flatMap(t => t.refs));
+    const last = steps[steps.length - 1];
+    return <section aria-label="智能体执行过程" className="mt-1 rounded-xl border border-[#d8e4fb] bg-[#f5f8ff] p-3">
+        <button type="button" onClick={() => setCollapsed(!collapsed)} aria-expanded={!collapsed}
+            className="flex w-full flex-wrap items-center gap-2 text-xs text-[#627597]">
+            <span className="font-semibold text-[#22447c]"><ApartmentOutlined /> 本体智能体</span>
+            <span>{calls} 次工具调用 · {refs.size} 条证据</span>
+            <span className="ml-auto text-[#2856b5]">{streaming ? last.stage : last.state === 'error' ? '未完成' : last.stage === '按已检索证据作答' ? '证据摘要' : last.state === 'partial' ? '证据有限' : collapsed ? '查看过程' : '收起过程'}</span>
+            {collapsed ? <DownOutlined /> : <UpOutlined />}
+        </button>
+        {!collapsed && <ol className="mt-3 space-y-2" aria-live="polite">
+            {steps.map((step, index) => {
+                const running = step.state === 'running' && streaming;
+                const warn = step.state === 'retry' || step.state === 'error' || step.state === 'partial';
+                const rows = step.rows || [];
+                return <li key={index + step.stage} className="relative flex items-start gap-2.5">
+                    {index < steps.length - 1 && <span className="absolute -bottom-2 left-[9px] top-[18px] w-px bg-[#cad9f7]" />}
+                    <span className={`z-[1] grid h-5 w-5 shrink-0 place-items-center rounded-full bg-white text-xs ${warn ? 'text-amber-700' : 'text-[#3867c8]'}`}>
+                        {running ? <LoadingOutlined /> : warn ? '!' : <CheckCircleFilled />}
+                    </span>
+                    <div className="min-w-0 flex-1 text-xs leading-5">
+                        <div className="flex flex-wrap items-baseline gap-x-2">
+                            <strong className="text-[#244371]">{step.stage}</strong>
+                            <span className="max-w-full text-[#647898] [overflow-wrap:anywhere]">{step.what}</span>
+                            {step.tool && !running && <span className="text-[#315dcc]">{step.tool === 'evidence' ? `${step.count} 段原文` : `命中 ${step.count}`}</span>}
+                            <span className="ml-auto text-[11px] text-[#647898]">
+                                {running ? <Elapsed /> : step.elapsed_ms != null && step.elapsed_ms > 0
+                                    ? step.elapsed_ms < 1000 ? step.elapsed_ms + 'ms' : (step.elapsed_ms / 1000).toFixed(1) + 's' : ''}
+                            </span>
+                        </div>
+                        {rows.length > 0 && <details className="mt-1 rounded-lg border border-[#e0e8fa] bg-white px-2 py-1">
+                            <summary className="cursor-pointer text-[#355784] [overflow-wrap:anywhere]">
+                                {rows[0]}{rows.length > 1 && <span className="ml-2 text-[#5978ac]">查看 {rows.length} 项</span>}
+                            </summary>
+                            <ul className="max-h-44 overflow-auto text-[#496187]">
+                                {rows.slice(1).map((row, i) => <li key={i} className="border-t border-slate-100 py-1 [overflow-wrap:anywhere]">{row}</li>)}
+                                {rows.length < step.count && <li>仅展示部分结果</li>}
+                            </ul>
+                        </details>}
+                        {step.tool && step.refs?.length > 0 && <div className="mt-1 flex flex-wrap gap-1">
+                            {step.refs.map(ref => <button key={ref} type="button" className="rounded bg-[#e5edff] px-1.5 text-[11px] text-[#2553ab]"
+                                onClick={() => onCite?.(ref)}>证据 [{ref}]</button>)}
+                        </div>}
+                    </div>
+                </li>;
+            })}
+        </ol>}
+    </section>;
 }

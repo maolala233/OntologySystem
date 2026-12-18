@@ -33,6 +33,7 @@ export interface ReviewItem {
 
 export const reviewsApi = {
     listByProject: async (projectId: number, filters?: {
+        auto_only?: boolean;
         status?: string; type?: string; priority?: string;
         limit?: number; offset?: number;
     }): Promise<{ items: ReviewItem[]; total: number; limit?: number; offset?: number }> => {

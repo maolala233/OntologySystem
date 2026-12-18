@@ -291,6 +291,9 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
     # 事实谓词去重集：规则推导不重复已存在的事实
     fact_keys = {(r.subject_id, r.predicate, r.object_id) for r in rels}
 
+    by_predicate = {}
+    for rule in rules:
+        by_predicate.setdefault(rule.if_predicate, []).append(rule)
     closure_cache: dict[str, set[str]] = {}
     produced: set[tuple[int, int, str, int]] = set()  # (rule_id, s, then_p, o) 同规则去重
     results: list[dict] = []
@@ -298,8 +301,10 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
     def _emit(rule: OntologyRule, s_ent: Entity, o_ent: Entity) -> None:
         s_cls = s_ent.class_label or ""
         o_cls = o_ent.class_label or ""
-        s_closure = closure_cache.setdefault(s_cls, _class_closure(s_cls, parent_map))
-        o_closure = closure_cache.setdefault(o_cls, _class_closure(o_cls, parent_map))
+        for cls in (s_cls, o_cls):
+            if cls not in closure_cache:
+                closure_cache[cls] = _class_closure(cls, parent_map)
+        s_closure, o_closure = closure_cache[s_cls], closure_cache[o_cls]
         if rule.if_subject_class not in s_closure or rule.if_object_class not in o_closure:
             return
         key = (rule.id, s_ent.id, rule.then_predicate, o_ent.id)
@@ -321,9 +326,8 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
         s_ent, o_ent = ent_by_id.get(r.subject_id), ent_by_id.get(r.object_id)
         if not s_ent or not o_ent:
             continue
-        for rule in rules:
-            if r.predicate == rule.if_predicate:
-                _emit(rule, s_ent, o_ent)
+        for rule in by_predicate.get(r.predicate, ()):
+            _emit(rule, s_ent, o_ent)
 
     # 链式：蕴含三元组（实例级）继续触发规则
     for t in (entailment_triples or []):
@@ -331,9 +335,8 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
         o_ent = ent_by_uri.get(t.get("object_uri") or "")
         if not s_ent or not o_ent:
             continue
-        for rule in rules:
-            if t.get("predicate_label") == rule.if_predicate:
-                _emit(rule, s_ent, o_ent)
+        for rule in by_predicate.get(t.get("predicate_label"), ()):
+            _emit(rule, s_ent, o_ent)
     return results
 
 

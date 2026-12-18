@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import re
+import threading
 from enum import Enum
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 class ParseBackend(str, Enum):
@@ -319,6 +324,61 @@ def _parse_docling(content: bytes, filename: str, ocr: bool = False) -> Optional
     return ParsedDocument(full_text_md=md, backend=ParseBackend.DOCLING_OCR if ocr else ParseBackend.DOCLING)
 
 
+def parse_capability_signature() -> dict:
+    """解析能力签名：视觉开关 / VL 模型变化必须让已解析文档失效。
+
+    385 实测：视觉模型接通后重建仍复用旧的纯文本切片，因为旧指纹只含
+    sha256/backend/chunk 参数，不包含解析能力配置。
+    """
+    sig = {"image_vision_first": _image_vision_first()}
+    try:
+        from app.adapters.provider import ModelPurpose, resolve_provider
+        from app.infrastructure.database import SessionLocal
+
+        with SessionLocal() as db:
+            vl = resolve_provider(ModelPurpose.VL, db=db)
+            sig.update({"vl_model": vl.model_name, "vl_base_url": vl.base_url})
+    except Exception:  # noqa: BLE001 —— 无视觉模型时仍用开关状态
+        pass
+    return sig
+
+
+def _parse_pdf_vl(content: bytes, filename: str) -> str:
+    """VL full-document parse with an outer budget; slow VL must not pin parse forever."""
+    import tempfile
+
+    from app.services.vl_parser import parse_file_with_vl
+
+    max_seconds = float(os.getenv("VL_PARSE_MAX_SECONDS", "180") or 180)
+    result: dict = {}
+
+    def _run() -> None:
+        suffix = os.path.splitext(filename)[1] or ".pdf"
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        try:
+            tmp.write(content)
+            tmp.close()
+            result["md"] = parse_file_with_vl(tmp.name) or ""
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = exc
+        finally:
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
+
+    th = threading.Thread(target=_run, name="pdf-vl-parse", daemon=True)
+    th.start()
+    th.join(max_seconds)
+    if th.is_alive():
+        logger.warning(f"[parse] PDF VL 解析超过 {max_seconds:.0f}s，回退文本/OCR 路径: {filename}")
+        return ""
+    if result.get("error"):
+        logger.warning(f"[parse] PDF VL 解析失败，回退文本/OCR 路径: {result['error']}")
+        return ""
+    return str(result.get("md") or "")
+
+
 def _parse_pdf_auto(content: bytes, filename: str) -> ParsedDocument:
     """PDF（04 §2.2）：pymupdf 每页快速文本层 → 扫描件/图文混排判定 → docling_ocr，纯文本 → docling/native。
 
@@ -335,6 +395,20 @@ def _parse_pdf_auto(content: bytes, filename: str) -> ParsedDocument:
     scanned = looks_like_scanned(pages_text, image_ratio)
     background = looks_like_background_image(pages_text, image_ratio)
     mixed = (not scanned) and (not background) and image_ratio > 0.05
+    # 视觉开关打开且 PDF 确实带图（混合/扫描/整页背景图）时优先 VL。
+    # 385 实测：整页图 PDF 文字层完整但 docling 因 CUDA OOM 只保留封面；
+    # 只看 scanned/mixed 会漏掉 background 页，仍复用残缺解析。
+    if _image_vision_first() and image_ratio > 0.05:
+        vl_md = _parse_pdf_vl(content, filename)
+        if vl_md.strip():
+            doc = ParsedDocument(
+                full_text_md=vl_md,
+                pages=[ParsedPage(page_no=i + 1, text_md=t)
+                       for i, t in enumerate(pages_text)],
+                backend=ParseBackend.VL_MODEL,
+                page_count=len(pages_text),
+            )
+            return _finalize(doc, filename)
     if scanned or mixed:
         doc = _parse_docling(content, filename, ocr=True)
         if doc is not None:

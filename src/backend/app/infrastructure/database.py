@@ -558,6 +558,7 @@ MODULE_SEEDS = [
     {"code": "ppt",             "name": "PPT生成",         "description": "基于本体的主题演示文稿（PPT）", "is_default_on": False, "sort_order": 16},
     {"code": "builder_pro",     "name": "专家构建工作台",   "description": "多 Tab 专家模式（文档/骨架/实例/时间轴/审核细粒度操作），未授权用户仅使用新版一键详情页", "is_default_on": False, "sort_order": 17},
     {"code": "quality",         "name": "质量评估",         "description": "构建结果页的本体质量评估卡（综合评分/结构/目标/约束/覆盖率），默认关闭，需管理员在模块授权中开通", "is_default_on": False, "sort_order": 18},
+    {"code": "data_ontology",   "name": "结构化数据构建",   "description": "接入 CSV/Excel/SQLite/MySQL/PostgreSQL 构建数据本体；未授权用户看不到该入口", "is_default_on": False, "sort_order": 19},
 ]
 
 
@@ -602,7 +603,7 @@ def init_knowledge_domains(db):
 # 数据库连接 —— M0 统一走 settings.DATABASE_URL（src/backend/.env 环境变量驱动，
 # 删除原来的 os.getenv 重复拼接逻辑，docs/design/02 §3）
 DB_URL = settings.DATABASE_URL
-print(f"🔧 [Database] Using connection URL: {DB_URL}")
+
 
 # 根据数据库类型选择合适的参数
 if DB_URL.startswith("mysql"):
@@ -911,6 +912,18 @@ def _register_graph_rows_listener() -> None:
 
     @event.listens_for(SASession, "before_flush")
     def _on_before_flush(session, flush_context, instances):  # noqa: ANN001
+        # Recompute declared mappings on edits and restores as well as extraction.
+        from app.adapters.object_identity import identity_map, policies
+        for obj in session.dirty:
+            if not isinstance(obj, Project) or not inspect(obj).attrs.graph_data.history.has_changes():
+                continue
+            gd = obj.graph_data
+            if isinstance(gd, dict):
+                if policies(gd.get("schema")):
+                    gd["identity_map"] = identity_map(gd.get("nodes") or [], gd["schema"], obj.id)
+                else:
+                    gd.pop("identity_map", None)
+
         # 项目删除 → 行表清理（entities.project_id 无 FK，孤儿行需显式删；
         # 放 before_flush：session.deleted 在此处保证可见）+ outbox 下线事件
         deleted_ids = [obj.id for obj in session.deleted if isinstance(obj, Project)]

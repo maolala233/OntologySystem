@@ -578,8 +578,7 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
     llm = _llm_for_adjudication(db, project_id)
     if llm is None:
         return {"llm_adjudicated": 0, "skipped": "llm_unavailable"}
-    proj = db.query(Project).filter(Project.id == project_id).first()
-    schema = ((proj.graph_data or {}).get("schema") or {}) if proj else {}
+    schema = db.query(Project.graph_data["schema"]).filter(Project.id == project_id).scalar() or {}
     classes = [str(c.get("label")) for c in (schema.get("classes") or [])
                if isinstance(c, dict) and c.get("label")]
     props = [str(o.get("label")) for o in (schema.get("object_properties") or [])
@@ -595,7 +594,7 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
         user_prompt = ("【本体类清单】" + "、".join(classes[:150]) +
                        "\n【关系清单】" + "、".join(props[:150]) +
                        "\n【待审核项】\n" +
-                       json.dumps([_slim_item(i) for i in batch], ensure_ascii=False))
+                       json.dumps(batch, ensure_ascii=False))
         verdicts = None
         try:
             resp = llm.call_llm(system_prompt=ADJUDICATOR_SYSTEM_PROMPT,
@@ -619,30 +618,44 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
                 verdicts = None
         return batch, verdicts if isinstance(verdicts, list) else None
 
-    batches = [items[i:i + ADJUDICATOR_MAX_ITEMS]
+    snapshots = [_slim_item(i) for i in items]
+    batches = [snapshots[i:i + ADJUDICATOR_MAX_ITEMS]
                for i in range(0, len(items), ADJUDICATOR_MAX_ITEMS)]
-    results: list[tuple[list, list | None]] = []
+    results: list[tuple[int, tuple[list, list | None]]] = []
     if batches:
         # 并发抓取模型判断，落盘仍在主线程串行（db session 不跨线程）。
         from concurrent.futures import ThreadPoolExecutor
 
         _workers = min(4, len(batches))
         with ThreadPoolExecutor(max_workers=_workers) as ex:
-            futs = []
-            for batch in batches:
-                if budget_left_fn is not None and budget_left_fn() <= 0:
-                    break
-                futs.append(ex.submit(_call_batch, batch))
-            for f in futs:
-                results.append(f.result())
+            from concurrent.futures import FIRST_COMPLETED, wait
 
-    for batch, verdicts in results:
+            inflight = {}
+            cursor = 0
+            while inflight or cursor < len(batches):
+                while cursor < len(batches) and len(inflight) < _workers:
+                    if budget_left_fn is not None and budget_left_fn() <= 0:
+                        cursor = len(batches)
+                        break
+                    inflight[ex.submit(_call_batch, batches[cursor])] = cursor
+                    cursor += 1
+                if inflight:
+                    done, _ = wait(inflight, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        results.append((inflight.pop(future), future.result()))
+
+    for _, (batch, verdicts) in sorted(results):
+        allowed = {entry["id"] for entry in batch}
         if not isinstance(verdicts, list):
             failed += len(batch)
             continue
         for v in verdicts:
             try:
-                item = item_by_id.get(int(v.get("id")))
+                decision_id = int(v.get("id"))
+                if decision_id not in allowed:
+                    continue
+                allowed.remove(decision_id)
+                item = item_by_id.get(decision_id)
                 if item is None or item.status != "pending":
                     continue
                 # 键名容错：json_object 降级下模型常写 verdict/decision 代替 action
@@ -714,16 +727,31 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             db_deferred = False
         from app.infrastructure.database import ReviewItem
 
-        pending = (db.query(ReviewItem)
-                   .filter(ReviewItem.project_id == project_id,
-                           ReviewItem.status == "pending")
-                   .all())
-        if item_types:
-            _allow = {str(x) for x in item_types}
-            pending = [it for it in pending if it.item_type in _allow]
-        if skip_priority:
-            _skip = set(skip_priority)
-            pending = [it for it in pending if it.priority not in _skip]
+        def eligible_items():
+            q = db.query(ReviewItem).filter_by(project_id=project_id, status="pending")
+            if item_types:
+                q = q.filter(ReviewItem.item_type.in_(list(item_types)))
+            if skip_priority:
+                q = q.filter(~ReviewItem.priority.in_(list(skip_priority)))
+            eligible = []
+            for it in q.order_by(ReviewItem.id):
+                payload = it.payload or {}
+                if payload.get("cq_repair"):
+                    continue
+                if it.item_type == "entity_merge":
+                    if payload.get("identity_conflicts"):
+                        continue
+                    cluster = payload.get("cluster") or {}
+                    # Legacy rows without names cannot establish a weak match
+                    # or be safely rebound after row ids have changed.
+                    if (not cluster.get("member_labels") and
+                            float(payload.get("similarity") or cluster.get("similarity") or 0)
+                            < AUTO_MERGE_MIN_SIMILARITY):
+                        continue
+                eligible.append(it)
+            return eligible
+
+        pending = eligible_items()
         merge_candidate_ids = [it.id for it in pending
                                if it.item_type == "entity_merge"]
         rules = dict(CONSERVATIVE_RULES)
@@ -814,16 +842,7 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             except Exception:  # noqa: BLE001
                 db.rollback()
             db.expire_all()
-            leftover = (db.query(ReviewItem)
-                        .filter(ReviewItem.project_id == project_id,
-                                ReviewItem.status == "pending")
-                        .all())
-            if item_types:
-                _allow = {str(x) for x in item_types}
-                leftover = [it for it in leftover if it.item_type in _allow]
-            if skip_priority:
-                _skip = set(skip_priority)
-                leftover = [it for it in leftover if it.priority not in _skip]
+            leftover = eligible_items()
             leftover_before = len(leftover)
             # 过期合并项先关闭，别送进 LLM（否则模型批准后会触发已删除实体合并）
             stale_items = [it for it in leftover if _is_stale_merge(db, it)]
@@ -857,16 +876,7 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             except Exception:  # noqa: BLE001
                 db.rollback()
             db.expire_all()
-            still_pending = (db.query(ReviewItem)
-                             .filter(ReviewItem.project_id == project_id,
-                                     ReviewItem.status == "pending")
-                             .all())
-            if item_types:
-                _allow = {str(x) for x in item_types}
-                still_pending = [it for it in still_pending if it.item_type in _allow]
-            if skip_priority:
-                _skip = set(skip_priority)
-                still_pending = [it for it in still_pending if it.priority not in _skip]
+            still_pending = eligible_items()
             decide3 = _decide_item_fn()
             for item in still_pending:
                 try:
@@ -896,18 +906,9 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
         # 悬置合并簇/公理违例等）由 LLM 逐条判断并直接落盘——用户不再需要懂审核
         llm_res: dict = {}
         if lvl == "llm":
-            from app.infrastructure.database import ReviewItem as _RI
 
-            remaining = (db.query(_RI)
-                         .filter(_RI.project_id == project_id,
-                                 _RI.status == "pending")
-                         .all())
-            if item_types:
-                _allow = {str(x) for x in item_types}
-                remaining = [it for it in remaining if it.item_type in _allow]
-            if skip_priority:
-                _skip = set(skip_priority)
-                remaining = [it for it in remaining if it.priority not in _skip]
+            remaining = eligible_items()
+            remaining = [it for it in remaining if it.priority not in ("high", "critical")]
             llm_res = _llm_adjudicate(db, project_id, remaining,
                                       budget_left_fn=_budget_left)
             by_type.update(llm_res.pop("by_type", {}) or {})

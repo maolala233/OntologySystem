@@ -97,6 +97,8 @@ const DocBuildResultPage: React.FC = () => {
 
     // 只读图谱（数据源 = 项目 graph_data）
     const [graphNodes, setGraphNodes] = useState<any[]>([]);
+    const [audit, setAudit] = useState<import('../api/projects').ProjectGraphData['fact_audit']>();
+    const [identity, setIdentity] = useState<number[] | null>(null);
     const [graphEdges, setGraphEdges] = useState<any[]>([]);
     const [expandedNodeIds, setExpandedNodeIds] = useState<Set<string>>(new Set());
     const [selectedNode, setSelectedNode] = useState<{ type: 'node'; id: string } | null>(null);
@@ -122,12 +124,16 @@ const DocBuildResultPage: React.FC = () => {
             const [project, graphData, summaryData] = await Promise.all([
                 projectsApi.getProject(pid, { lean: true }).catch(() => null),
                 projectsApi.getGraphData(pid).catch(() => null),
-                pipelineApi.buildSummary(pid).catch((e: any) => {
+                pipelineApi.buildSummary(pid, { lean: true }).catch((e: any) => {
                     notifyError(e, '加载构建结果失败');
                     return null;
                 }),
             ]);
             if (project) {
+                setAudit(graphData?.fact_audit);
+                const ids = graphData?.identity_map;
+                const candidates = graphData?.identity_candidates?.groups?.length ?? 0;
+                setIdentity(ids || candidates ? [ids?.objects?.length ?? 0, ids?.conflicts?.length ?? 0, ids?.missing?.length ?? 0, candidates] : null);
                 setGraphNodes(graphData?.nodes || []);
                 setGraphEdges(graphData?.edges || []);
                 void loadProject(pid, project);
@@ -146,6 +152,8 @@ const DocBuildResultPage: React.FC = () => {
     // 切到别的项目时先清掉上一个项目的摘要与图谱，避免路由参数直切时短暂显示旧数据
     useEffect(() => {
         setSummary(null);
+        setIdentity(null);
+        setAudit(undefined);
         setGraphNodes([]);
         setGraphEdges([]);
         setSelectedNode(null);
@@ -154,7 +162,7 @@ const DocBuildResultPage: React.FC = () => {
 
     // 与资产中心/实例探索同规则：类节点常显；实例仅在其所属类被展开后显示
     const nodeById = useMemo(() => new Map(graphNodes.map(n => [String(n.id), n])), [graphNodes]);
-    const expandedGraph = useMemo(() => {
+    const { classNodes, classToInstances } = useMemo(() => {
         const classToInstances = new Map<string, string[]>();
         const instanceToClass = new Map<string, string>();
         graphEdges.forEach((e) => {
@@ -183,60 +191,32 @@ const DocBuildResultPage: React.FC = () => {
                 }
             }
         });
-        const visible = new Set<string>();
-        graphNodes.forEach((n) => {
-            const t = (n.data || {}).type;
-            if (CLASS_TYPES.has(t)) {
-                visible.add(String(n.id));
-                if (expandedNodeIds.has(String(n.id))) {
-                    (classToInstances.get(String(n.id)) || []).forEach((iid) => visible.add(iid));
-                }
-            } else if (t === 'owl:NamedIndividual') {
-                const owner = instanceToClass.get(String(n.id));
-                if (owner && expandedNodeIds.has(owner)) visible.add(String(n.id));
-            }
-        });
+        const classNodes = graphNodes.filter(n => CLASS_TYPES.has(n.data?.type));
+        return { classNodes, classToInstances };
+    }, [graphNodes, graphEdges, nodeById]);
+
+    const expandedGraph = useMemo(() => {
+        const visible = new Set(classNodes.map(n => String(n.id)));
+        for (const id of expandedNodeIds) {
+            for (const iid of classToInstances.get(id) || []) visible.add(iid);
+        }
         return {
             displayNodes: graphNodes.filter((n) => visible.has(String(n.id))),
             displayEdges: graphEdges.filter((e) => visible.has(String(e.source))
                 && visible.has(String(e.target))),
         };
-    }, [graphNodes, graphEdges, expandedNodeIds]);
+    }, [graphNodes, graphEdges, classNodes, classToInstances, expandedNodeIds]);
     const { displayNodes, displayEdges, pageControls } = useCanvasPage(expandedGraph, selectedNode?.id);
 
     // ── 左侧列表树（与资产中心同款：类 → 实例）──
-    const buildTreeData = useCallback(() => {
-        const classNodes = graphNodes.filter((n) => CLASS_TYPES.has((n.data || {}).type));
-        const classToInstances: Record<string, string[]> = {};
-        const linkedInstances = new Set<string>();
-        graphEdges.forEach((e) => {
-            const label = e.label || e.data?.label || e.data?.relation || '';
-            if ((label === 'rdf:type' || e.data?.relation === 'instance_of')
-                && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
-                const classId = String(e.target);
-                (classToInstances[classId] = classToInstances[classId] || []).push(String(e.source));
-                linkedInstances.add(String(e.source));
-            }
-        });
-        const classIdByLabel: Record<string, string> = {};
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (CLASS_TYPES.has(d.type) && d.label) classIdByLabel[String(d.label)] = String(n.id);
-        });
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (d.type === 'owl:NamedIndividual' && !linkedInstances.has(String(n.id))) {
-                const cid = classIdByLabel[String(d.class_label || '')];
-                if (cid) (classToInstances[cid] = classToInstances[cid] || []).push(String(n.id));
-            }
-        });
-        const q = treeSearchQuery.toLowerCase();
-        const nodes = classNodes.map((classNode) => {
+    const treeNodes = useMemo(() => {
+        if (!isLeftPanelExpanded) return [];
+        return classNodes.map((classNode) => {
             const title = classNode.data?.label || '未命名类';
             const classKey = String(classNode.id);
             // 同一实例可能多类归属（多条 instance_of）：去重 + 组合 key，
             // 否则 antd Tree 会报 "Same 'key' exist in the Tree"
-            const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
+            const children = Array.from(new Set(classToInstances.get(classKey) || [])).map((iid) => {
                 const inst = nodeById.get(String(iid));
                 return {
                     title: inst?.data?.label || '未命名实例',
@@ -256,6 +236,11 @@ const DocBuildResultPage: React.FC = () => {
                 searchableTitle: title,
             };
         });
+    }, [classNodes, classToInstances, nodeById, isLeftPanelExpanded]);
+
+    const listTreeData = useMemo(() => {
+        const nodes = treeNodes;
+        const q = treeSearchQuery.trim().toLowerCase();
         if (!q) return nodes;
         return nodes
             .map((n: any) => {
@@ -265,12 +250,16 @@ const DocBuildResultPage: React.FC = () => {
                 return { ...n, children: self ? n.children : children };
             })
             .filter(Boolean);
-    }, [graphNodes, graphEdges, treeSearchQuery]);
+    }, [treeNodes, treeSearchQuery]);
 
-    // 列表树右上角只放一个「全部展开 / 全部收起」（2026-11-20）：按当前是否已全展开切换。
-    // 面板收起时不计算树数据，省掉一次整图遍历。
-    const listTreeData = useMemo(() => isLeftPanelExpanded ? buildTreeData() : [], [isLeftPanelExpanded, buildTreeData]);
-    // 只看有子节点的类：没有实例的类展开不了，不该让按钮永远停在「全部展开」
+    useEffect(() => {
+        const q = treeSearchQuery.trim().toLowerCase();
+        if (!q) return;
+        const matches = listTreeData.filter((n: any) =>
+            n.children?.some((c: any) => c.searchableTitle?.toLowerCase().includes(q)));
+        setManualExpandedKeys(new Set(matches.map((n: any) => n.key)));
+    }, [treeSearchQuery, listTreeData]);
+
     const listExpandableNodes = listTreeData.filter((n: any) => (n.children?.length ?? 0) > 0);
     const listTreeAllExpanded = listExpandableNodes.length > 0
         && listExpandableNodes.every((n: any) => manualExpandedKeys.has(n.key));
@@ -288,13 +277,8 @@ const DocBuildResultPage: React.FC = () => {
     }, [listTreeData, selectedNode]);
 
     const expandAllInstances = () => {
-        const classIdsWithInstances = new Set(
-            graphEdges
-                .filter((e) => (e.label === 'rdf:type' || e.data?.relation === 'instance_of')
-                    && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type))
-                .map((e) => String(e.target))
-        );
-        setExpandedNodeIds(new Set(classIdsWithInstances));
+        const classIdsWithInstances = new Set(classToInstances.keys());
+        setExpandedNodeIds(classIdsWithInstances);
         if (classIdsWithInstances.size === 0) message.info('当前没有实例节点');
     };
 
@@ -404,6 +388,7 @@ const DocBuildResultPage: React.FC = () => {
                                 {AP_STATS.map((k, i) => (
                                     <div
                                         key={k.key}
+                                        title={k.key === 'properties' ? '汇总各类与顶层声明的数据属性，按名称去重，不含关系类型' : undefined}
                                         className={i > 0 ? 'border-l pl-3' : ''}
                                         style={i > 0 ? { borderColor: AP_DIV } : undefined}
                                     >
@@ -422,6 +407,29 @@ const DocBuildResultPage: React.FC = () => {
                             </div>
                         </div>
 
+                        {identity?.some(Boolean) && (
+                            <section className="border-b px-5 py-3.5" style={{ borderColor: AP_DIV }}>
+                                <h3 className="mb-2 text-[13px] font-semibold text-[#E6EAF2]">对象身份核验</h3>
+                                <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-[#B5C3DD]">
+                                    {['按键映射', '冲突组', '缺键记录', '候选组'].map((name, i) =>
+                                        <div key={name} className="flex justify-between">{name}<b>{identity[i]}</b></div>)}
+                                </div>
+                                <p className="mt-2 text-[11px] text-[#94A6C6]">按类定义的身份键映射。候选组仅供核对。</p>
+                            </section>
+                        )}
+                        {audit && (
+                            <section className="border-b px-5 py-3.5 text-xs leading-6 text-[#B5C3DD]" style={{ borderColor: AP_DIV }}>
+                                <h3 className="text-[13px] font-semibold text-[#E6EAF2]">抽取时关系核验</h3>
+                                <div title="两端对象和关系均有引文，且来源切片存在">证据可定位 {audit.anchored} / {audit.total}</div>
+                                <div>端点缺失 {audit.missing_endpoints} · 类型不符 {audit.incompatible}</div>
+                                <div>基数冲突 {audit.cardinality} · 未声明 {audit.undeclared}</div>
+                            </section>
+                        )}
+                        {summary.path_acceptance && (
+                            <div className="border-b px-5 py-3 text-xs text-[#B5C3DD]" style={{ borderColor: AP_DIV }}>
+                                最近 CQ 路径验收 {summary.path_acceptance.passed} / {summary.path_acceptance.total} 通过
+                            </div>
+                        )}
                         {/* 项目描述：有才渲染，没有就整段不出现（不摆"暂无描述"占位） */}
                         {projectReady && projectDescription && (
                             <div className="border-b px-5 py-3.5" style={{ borderColor: AP_DIV }}>

@@ -62,10 +62,13 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
     db.query(Entity).filter(Entity.project_id == project_id).delete(synchronize_session=False)
     db.flush()
 
-    # 1) 节点 → entities（批量 add + 一次 flush；旧实现逐节点 flush，
-    #    5K 节点=5K 次 DB 往返，是重建行表的主要耗时）
-    id_map: dict[str, int] = {}
-    class_map: dict[str, bool] = {}
+    return append_graph_rows(db, project_id, nodes, edges, {})
+
+
+def append_graph_rows(db, project_id, nodes, edges, existing):
+    """Append a verified delta in the caller transaction without resetting row IDs or decisions."""
+    id_map = {k: v[0] for k, v in existing.items()}
+    class_map = {k: v[1] for k, v in existing.items()}
     n_entities = 0
     node_rows: list[tuple[str, Entity]] = []
     for node in nodes:
@@ -184,6 +187,9 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
     for rel_row, data in relation_prov:
         if data.get("source_quote"):
             _prov_target(data, "relation", rel_row.id)
+        for ref in data.get("additional_sources") or []:
+            if isinstance(ref, dict) and ref.get("source_quote"):
+                _prov_target(ref, "relation", rel_row.id)
 
     if prov_rows:
         # 溯源不依赖返回的自增 ID，批量写入，避免每条证据单独往返数据库。

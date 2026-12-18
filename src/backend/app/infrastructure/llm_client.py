@@ -340,7 +340,7 @@ class LLMClient:
     def __init__(self, api_key: str = None, base_url: str = None, model: str = None,
                  think_mode: str = None, default_timeout: float = None,
                  default_max_retries: int = None,
-                 streaming_enabled: bool = None):
+                 streaming_enabled: bool = None, interactive: bool = False):
         from app.core.config import settings as _settings
 
         self.api_key = api_key if api_key is not None else _settings.LLM_API_KEY
@@ -379,6 +379,13 @@ class LLMClient:
         # 永远不超时。必须在 httpx 客户端自身上设传输层超时兜底。
         # 300s：流式 QA 每次读间隙远小于它；非流式抽取调用另有 180s per-request 上限
         self._httpx_timeout = httpx.Timeout(300.0, connect=15.0)
+
+        if interactive:
+            self.qa_timeout = float(default_timeout or 60)
+            default_timeout = self.qa_timeout
+            default_max_retries = 1
+            self._httpx_timeout = httpx.Timeout(self.qa_timeout, connect=min(5, self.qa_timeout))
+            client_kwargs.update(timeout=self._httpx_timeout, max_retries=0)
 
         headers = {}
         if self.api_key and self.api_key != "EMPTY":
@@ -612,6 +619,8 @@ class LLMClient:
                 api_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
 
         if timeout is not None:
+            # 调用方给了明确预算就以它为准；此前交互式客户端被 _httpx_timeout(60s)
+            # 覆盖，导致 agent 的 22s 单轮预算形同虚设。
             api_kwargs["timeout"] = timeout
 
         if json_schema and self._json_schema_supported:
@@ -669,7 +678,10 @@ class LLMClient:
         抽取/裁决任务卡死、"停止"按钮永远等不到分块检查点（248/252 实测）。
         守护线程发起调用 + join(hard) 硬闸：超时弃车（线程自然消亡，不 join 回收），
         上层重试循环接手（重试耗尽走正常失败路径）。"""
-        hard = (timeout or 300.0) + 30
+        # 硬闸只留很短的收尾缓冲：此前固定 +30s 让 22s 的智能体单轮实际可拖到
+        # 52s，三次调用就把 75s 总预算拖成 105s。
+        budget = float(timeout or 300.0)
+        hard = budget + min(2.0, max(0.5, budget * 0.1))
         box: Dict[str, Any] = {}
 
         def _run():
@@ -1070,6 +1082,19 @@ class LLMClient:
         clean = re.sub(r'```$', '', clean, flags=re.MULTILINE)
         clean = clean.strip()
 
+        # A model may emit prose (including "{}") before its actual extraction.
+        # Decode whole JSON objects so braces in quoted evidence do not end a record.
+        if not clean.startswith(("{", "[")):
+            decoder = json.JSONDecoder()
+            for match in list(re.finditer(r'\{\s*"(?:entities|instances|relations|relationships)"\s*:', clean))[-8:][::-1]:
+                try:
+                    payload, _ = decoder.raw_decode(clean, match.start())
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(payload, dict) and any(isinstance(payload.get(k), list)
+                                                     for k in ("entities", "instances", "relations", "relationships")):
+                    return payload
+
         if clean.lower().startswith(('hello', 'hi ', 'i ', 'the ', 'this ', 'that ', 'yes', 'no', 'ok', 'sure', 'sorry', 'cannot', 'unable')):
             logger.warning(f"检测到非 JSON 内容：{clean[:100]}...，返回默认结构")
             return {'classes': [], 'instances': [], 'object_types': [], 'link_types': [], 'links': []}
@@ -1077,7 +1102,7 @@ class LLMClient:
         try:
             return json.loads(clean)
         except json.JSONDecodeError as e:
-            logger.warning(f"检测到 JSON 解析错误，原始内容：{clean[:200]}..., 正在尝试自动修复...")
+            logger.warning("检测到 JSON 解析错误，尝试恢复结构化内容")
             logger.debug(f"JSON 解析错误详情：{e}")
 
             # ★ O4 公理建议通道：模型在 json_object 降级模式下可能先输出大段分析
@@ -1512,6 +1537,8 @@ class LLMClient:
             else:
                 api_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         if timeout is not None:
+            # 调用方给了明确预算就以它为准；此前交互式客户端被 _httpx_timeout(60s)
+            # 覆盖，导致 agent 的 22s 单轮预算形同虚设。
             api_kwargs["timeout"] = timeout
 
         logger.info(f"[LLM] 流式生成开始：model={api_kwargs['model']}，user_prompt={len(user_prompt)} 字符")
@@ -1546,7 +1573,7 @@ class LLMClient:
     def call_llm_text(self, system_prompt: str, user_prompt: str, max_retries: int = 3, stream: Optional[bool] = None,
                       timeout: Optional[float] = None, task_id: Optional[str] = None,
                       temperature: Optional[float] = None,
-                      max_tokens: int = 16000) -> Dict[str, Any]:
+                      max_tokens: int = 16000, tools: Optional[list] = None) -> Dict[str, Any]:
         from app.infrastructure.task_manager import task_manager
         model_name = getattr(self, 'model', 'unknown-model')
         call_start_time = time.time()
@@ -1588,7 +1615,10 @@ class LLMClient:
                         api_kwargs["extra_body"] = {
                             "chat_template_kwargs": {"enable_thinking": False}}
 
+                if tools and not stream:
+                    api_kwargs["tools"] = tools
                 if timeout is not None:
+                    # 同上：显式 timeout 优先，否则智能体单轮 22s 会被 60s 传输超时覆盖。
                     api_kwargs["timeout"] = timeout
 
                 # 硬闸与 call_llm 同款：自定义 http_client 下 SDK 超时不可靠，
@@ -1662,6 +1692,8 @@ class LLMClient:
                     if len(response.choices) == 0:
                         logger.warning("LLM 响应中 choices 为空，返回空字符串")
                         return {"content": ""}
+                    if tools and getattr(response.choices[0].message, "tool_calls", None):
+                        return {"tool_calls": [call.model_dump() for call in response.choices[0].message.tool_calls]}
                     message_content = response.choices[0].message.content
                     if message_content is None:
                         logger.warning("LLM 响应内容为空，返回空字符串")

@@ -7,15 +7,18 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.adapters.provider import build_legacy_llm_config
+from app.adapters.connectivity import history_sources
+from app.services.qa_paths import previous_scope
 from app.adapters.retrieval import QAResult, RetrievalQuery, iter_answer, query_with_repair
 from app.core.config import settings
 from app.core.deps import get_current_user, get_db, require_module
@@ -45,7 +48,8 @@ MAX_HISTORY = 50
 def _ensure_qa_access(db: Session, project_id: int, user: User) -> Project:
     """[M:qa] + [Pub+]：已发布项目对全部开通 qa 模块的用户开放；未发布需项目成员。
     R11：仅超级管理员（username='admin'）跨租户直通，普通管理员按成员规则。"""
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    proj = (db.query(Project).options(load_only(Project.id, Project.owner_id, Project.status))
+            .filter(Project.id == project_id).first())
     if proj is None:
         raise APIError("项目不存在", code="PROJECT_NOT_FOUND", http_status=404)
     from app.core.deps import is_super_admin
@@ -79,13 +83,13 @@ def _build_llm(db: Session, project_id: int,
         # thinking 结构体方言关思考，否则长 prompt 缝合调用稳超 330s 硬闸/吐空壳响应）；
         # llm_timeout/max_retries 作客户端级缺省——QA/诊断等未显式传的调用统一受配置管
         params = row.params or {}
-        return LLMClient(api_key=api_key, base_url=row.base_url, model=row.model_name,
+        return LLMClient(interactive=True, api_key=api_key, base_url=row.base_url, model=row.model_name,
                          think_mode="disabled" if params.get("disable_think") else None,
                          default_timeout=params.get("llm_timeout"),
                          default_max_retries=params.get("max_retries"),
                          streaming_enabled=params.get("streaming_enabled"))
     cfg = build_legacy_llm_config(db, project_id)
-    return LLMClient(api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
+    return LLMClient(interactive=True, api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
                      model=cfg.get("model"),
                      think_mode="disabled" if cfg.get("disable_think") else None,
                      default_timeout=cfg.get("llm_timeout"),
@@ -102,10 +106,39 @@ class QaRequest(BaseModel):
     top_k: int = Field(default=12, ge=1, le=30)
     use_graph: bool = True
     use_inferred: bool = True  # 注入语义推理引用（来源标注区分，不与事实混排）
+    include_candidates: bool = True
+    graph_agent: bool = True
     stream: bool = True
     knowledge_domain: str | None = None  # 可选知识域过滤（表达式内强制 project_id）
     conversation_id: str | None = None  # 对话分组（R8）：同会话多轮归属一个 uuid
     model_config_id: int | None = None  # 问答模型选择（R8）：缺省用项目/全局默认
+
+
+_FOLLOWUP_REF = re.compile(
+    r"(?:这些|那些|这条路径|它们|上述|刚才|上面|前面|之前|其中|这几个|这几台"
+    r"|逐项|逐一|分别介绍|每一项|每个(?:系统|对象|数据库|服务|项)|逐个"
+    r"|继续(?:介绍|说明|列)?|进一步(?:介绍|说明|列)?|再说(?:说)?)"
+)
+
+
+def _followup(question, sources):
+    """Carry verified graph anchors only. Never promote answer text to evidence."""
+    cleaned = re.sub(r"^\s*(?:\d+[.、)）]\s*)?", "", question)
+    if not _FOLLOWUP_REF.search(cleaned):
+        return question
+    for source in sources or []:
+        if not isinstance(source,dict) or source.get("predicate") not in ("关联路径","共享资源候选","间接路径"):
+            continue
+        labels = source.get("context_labels") or [source.get("subject")]
+        if not all(isinstance(x,str) and x and x!="多个起点" for x in labels):
+            continue
+        # 去掉“我指的是上面的…”这类指代外壳，保留真正要问的动作。
+        cleaned = re.sub(r"^\s*(?:我|我们)?(?:指的|说的|问的)?(?:就)?是?\s*", "", cleaned)
+        cleaned = re.sub(r"^(?:上面的|上述的|刚才的|前面的)\s*", "", cleaned)
+        scope = "共享候选" if source["predicate"]=="共享资源候选" else "关联对象"
+        types = "、".join(source.get("context_types") or [])
+        return f"围绕「{'、'.join(labels)}」的{scope}{types}，{cleaned}"
+    return question
 
 
 @router.post("/{project_id}/qa", dependencies=[Depends(require_module("qa"))])
@@ -116,7 +149,7 @@ def ask_question(
     user: User = Depends(get_current_user),
 ):
     """本体问答（03 §15）：stream=true → SSE（token/sources/done），否则 JSON 聚合。"""
-    proj = _ensure_qa_access(db, project_id, user)
+    _ensure_qa_access(db, project_id, user)
     question = body.question.strip()
     if not question:
         raise APIError("问题不能为空", code="QA_EMPTY_QUESTION", http_status=400)
@@ -126,23 +159,36 @@ def ask_question(
             c.isalnum() or c == "-" for c in conversation_id):
         raise APIError("conversation_id 格式非法", code="QA_BAD_CONVERSATION", http_status=400)
 
+    scope = None
+    search_question = question
+    if body.use_graph and body.conversation_id and _FOLLOWUP_REF.search(question):
+        # 有会话就取上一轮可核验锚点；是否真的是追问交给 _followup 判断，
+        # 不再要求固定开头（“能具体每一项介绍一下吗/我指的是上面的…”此前被漏掉）。
+        previous = (db.query(QaHistory.sources)
+                    .filter_by(project_id=project_id, user_id=user.id, conversation_id=conversation_id)
+                    .filter(QaHistory.status.in_(("ok", "repaired")))
+                    .order_by(QaHistory.id.desc()).first())
+        search_question = _followup(question, previous[0] if previous else [])
+        if previous and search_question != question and body.graph_agent:
+            scope = previous_scope(question, previous[0])
+
     query = RetrievalQuery(
         project_id=project_id,
-        question=question,
+        question=search_question, previous_scope=scope,
         top_k=max(1, min(body.top_k, 30)),
         use_graph=body.use_graph,
-        use_inferred=body.use_inferred,
+        use_inferred=body.use_inferred, include_candidates=body.include_candidates, graph_agent=body.graph_agent,
         knowledge_domain=body.knowledge_domain,
     )
     llm = _build_llm(db, project_id, body.model_config_id)
 
     if not body.stream:
-        t0 = time.time()
         result = query_with_repair(query, db=db, llm=llm)
         hist = _save_history(db, project_id, user.id, question, result,
                              conversation_id=conversation_id)
         log_action(db, user.id, "qa.ask", resource_type="project", resource_id=str(project_id),
                    detail={"latency_ms": result.latency_ms, "sources": len(result.sources),
+                           "quality": _quality(result.retrieval_trace, result.failed),
                            "conversation_id": conversation_id})
         db.commit()  # log_action 同事务写入，请求会话 close 不 commit，须显式落盘
         return {
@@ -150,10 +196,12 @@ def ask_question(
             "sources": _sources_out(result),
             "confidence": result.confidence,
             "reasoning_path": result.reasoning_path,
+            "retrieval_trace": result.retrieval_trace,
             "model": result.model,
             "latency_ms": result.latency_ms,
             "repair_rounds": result.repair_rounds,
             "failed": result.failed,
+            "quality": _quality(result.retrieval_trace, result.failed),
             "history_id": hist.id,
             "conversation_id": conversation_id,
         }
@@ -165,13 +213,24 @@ def ask_question(
     )
 
 
+def _quality(trace, failed=False):
+    if failed:
+        return "failed"
+    last = (trace or [{}])[-1]
+    if last.get("quality") in ("partial", "fallback", "failed", "complete"):
+        return last["quality"]
+    if last.get("stage") == "按已检索证据作答":
+        return "fallback"
+    return "partial" if last.get("state") == "partial" else "complete"
+
+
 def _save_history(db: Session, project_id: int, user_id: int | None,
                   question: str, result: QAResult,
                   conversation_id: str | None = None) -> QaHistory:
     # O3-B15/B16：status 记录 ok/repaired/failed——failed 是 B16 进化分析的数据源
     if result.failed:
         status = "failed"
-    elif result.repair_rounds > 0:
+    elif result.repair_rounds > 0 or _quality(result.retrieval_trace) != "complete":
         status = "repaired"
     else:
         status = "ok"
@@ -198,12 +257,12 @@ def _save_history(db: Session, project_id: int, user_id: int | None,
 
 def _save_failed_history(db: Session, project_id: int, user_id: int | None,
                          question: str, error: str,
-                         conversation_id: str | None = None) -> None:
+                         conversation_id: str | None = None, sources=None) -> None:
     """SSE 中断等异常路径也要落失败轨迹（B16 数据源完整性）。"""
     try:
         db.add(QaHistory(project_id=project_id, user_id=user_id,
                          conversation_id=conversation_id,
-                         question=question[:2000], answer=None, sources=None,
+                         question=question[:2000], answer=None, sources=sources,
                          status="failed", error=str(error)[:2000]))
         db.commit()
     except Exception as exc:  # noqa: BLE001 —— 记录失败不掩盖原异常
@@ -213,7 +272,7 @@ def _save_failed_history(db: Session, project_id: int, user_id: int | None,
 
 def _save_stopped_history(db: Session, project_id: int, user_id: int | None,
                           question: str, partial: str,
-                          conversation_id: str | None = None) -> None:
+                          conversation_id: str | None = None, sources=None, trace=None) -> None:
     """用户中途「停止生成」也要留一条会话痕迹（2026-12-11）。
 
     原来只有流跑完才落库：点了停止 → 这次问答在左侧历史里彻底消失，
@@ -225,7 +284,7 @@ def _save_stopped_history(db: Session, project_id: int, user_id: int | None,
                          conversation_id=conversation_id,
                          question=question[:2000],
                          answer=(partial or "")[:20000] or None,
-                         sources=None, status="stopped",
+                         sources=sources, retrieval_trace=trace, status="stopped",
                          error="用户已停止生成"))
         db.commit()
     except Exception as exc:  # noqa: BLE001 —— 记录失败不掩盖原异常
@@ -242,6 +301,8 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
     """SSE 生成器（07 §4）：event: token（增量）→ event: done（sources/confidence/耗时）。"""
     answer_parts: list[str] = []
     result: QAResult | None = None
+    early_sources = []
+    current_trace = []
     t0 = time.time()
     try:
         for kind, payload in iter_answer(query, db=db, llm=llm):
@@ -251,9 +312,16 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
             elif kind == "meta":
                 yield _sse("meta", payload)
             elif kind == "trace":
+                current_trace = payload
                 yield _sse("trace", payload)
+            elif kind == "sources":
+                early_sources = [s.model_dump() for s in payload]
+                yield _sse("sources", {"sources": early_sources})
             elif kind == "error":
+                _save_failed_history(db, project_id, user.id, question, str(payload),
+                                     conversation_id=conversation_id, sources=early_sources or None)
                 yield _sse("error", {"message": str(payload)})
+                return
             elif kind == "done":
                 result = payload
         if result is None:  # 生成器异常退出且未产生 done
@@ -263,16 +331,20 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
                              conversation_id=conversation_id)
         log_action(db, user.id, "qa.ask", resource_type="project", resource_id=str(project_id),
                    detail={"stream": True, "latency_ms": result.latency_ms,
+                           "quality": _quality(result.retrieval_trace, result.failed),
                            "sources": len(result.sources),
                            "conversation_id": conversation_id})
         db.commit()  # log_action 同事务写入，SSE 生成器结束会话 close 不 commit
-        yield _sse("sources", {"sources": _sources_out(result)})
+        if not early_sources:
+            yield _sse("sources", {"sources": _sources_out(result)})
         yield _sse("done", {
             "answer": result.answer,
             "confidence": result.confidence,
             "reasoning_path": result.reasoning_path,
             "retrieval_trace": result.retrieval_trace,
             "model": result.model,
+            "failed": result.failed,
+            "quality": _quality(result.retrieval_trace, result.failed),
             "latency_ms": int((time.time() - t0) * 1000),
             "history_id": hist.id,
             "conversation_id": conversation_id,
@@ -281,12 +353,13 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
         # 客户端断开（点了停止 / 关页面）：流式生成器被 close，走不到上面的落库。
         # 已产出的内容按 stopped 记一条，会话才不会凭空消失。
         _save_stopped_history(db, project_id, user.id, question,
-                              "".join(answer_parts), conversation_id=conversation_id)
+                              "".join(answer_parts), conversation_id=conversation_id,
+                              sources=early_sources or None, trace=current_trace or None)
         raise
     except Exception as e:  # SSE 已发出 200，只能以 error 事件收尾
         logger.error(f"[qa] SSE 流失败：{e}")
         _save_failed_history(db, project_id, user.id, question, str(e),
-                             conversation_id=conversation_id)
+                             conversation_id=conversation_id, sources=early_sources or None)
         yield _sse("error", {"message": f"问答服务异常：{e}"})
 
 
@@ -297,6 +370,8 @@ class RetrievalRequest(BaseModel):
     top_k: int = Field(default=12, ge=1, le=30)
     use_graph: bool = True
     use_inferred: bool = True
+    include_candidates: bool = True
+    graph_agent: bool = True
     knowledge_domain: str | None = None
     system_prompt: str | None = Field(default=None, max_length=8000,
                                       description="问答模式自定义提示词；retrieve 模式忽略")
@@ -346,7 +421,7 @@ def standard_retrieval(project_id: int, body: RetrievalRequest, request: Request
         raise APIError("question 不能为空", code="EMPTY_QUESTION", http_status=400)
     query = RetrievalQuery(
         project_id=project_id, question=question, top_k=body.top_k,
-        use_graph=body.use_graph, use_inferred=body.use_inferred,
+        use_graph=body.use_graph, use_inferred=body.use_inferred, include_candidates=body.include_candidates, graph_agent=body.graph_agent,
         knowledge_domain=(body.knowledge_domain or None),
     )
     if body.mode == "retrieve":
@@ -361,7 +436,7 @@ def standard_retrieval(project_id: int, body: RetrievalRequest, request: Request
     if cfg.get("api_key") and cfg.get("base_url"):
         from app.infrastructure.llm_client import LLMClient
 
-        llm = LLMClient(api_key=cfg["api_key"], base_url=cfg["base_url"],
+        llm = LLMClient(interactive=True, api_key=cfg["api_key"], base_url=cfg["base_url"],
                         model=cfg.get("model"),
                         think_mode="disabled" if cfg.get("disable_think") else None)
     from app.adapters.retrieval import query_with_reasoning
@@ -373,6 +448,7 @@ def standard_retrieval(project_id: int, body: RetrievalRequest, request: Request
             "confidence": result.confidence,
             "sources": [s.model_dump() for s in result.sources],
             "reasoning_path": result.reasoning_path,
+            "retrieval_trace": result.retrieval_trace,
             "latency_ms": result.latency_ms}
 
 
@@ -396,11 +472,13 @@ def qa_history(
                 "id": r.id,
                 "question": r.question,
                 "answer": r.answer,
-                "sources": r.sources or [],
+                "sources": history_sources(r.sources),
                 "retrieval_trace": getattr(r, "retrieval_trace", None),
                 "model": r.model,
                 "latency_ms": r.latency_ms,
                 "confidence": float(r.confidence) if r.confidence is not None else None,
+                "status": r.status,
+                "quality": _quality(r.retrieval_trace, r.status == "failed") if r.status != "stopped" else "stopped",
                 "created_at": r.created_at.isoformat() if r.created_at else None,
             }
             for r in rows
@@ -505,12 +583,13 @@ def qa_conversation_detail(
                 "id": r.id,
                 "question": r.question,
                 "answer": r.answer,
-                "sources": r.sources or [],
+                "sources": history_sources(r.sources),
                 "retrieval_trace": getattr(r, "retrieval_trace", None),
                 "model": r.model,
                 "latency_ms": r.latency_ms,
                 "confidence": float(r.confidence) if r.confidence is not None else None,
                 "status": r.status,
+                "quality": _quality(r.retrieval_trace, r.status=="failed") if r.status!="stopped" else "stopped",
                 # 结构化问答的步骤 / SQL / 结果表：回看时按原来的答案卡渲染（R46）
                 "structured": getattr(r, "structured", None),
                 "created_at": r.created_at.isoformat() if r.created_at else None,

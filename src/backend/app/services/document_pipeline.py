@@ -11,7 +11,7 @@ import time
 from sqlalchemy.orm import Session
 
 from app.adapters.chunking import ChunkParams, chunk_text
-from app.adapters.parsing import ParseBackend, parse_document
+from app.adapters.parsing import ParseBackend, parse_capability_signature, parse_document
 from app.core.config import settings
 from app.core.logging import logger
 from app.infrastructure.database import DocumentChunk, SessionLocal, UploadedDocument
@@ -125,7 +125,7 @@ def _default_chunk_params(project_id: int | None = None) -> ChunkParams:
 # 的空行；孤立图片占位符不再单独成 10 token 碎片。旧 v8 切片需重解析。
 # v10：稀疏宽表不再把所有行补到最宽列，超长表格行分段，偏移和向量需随之更新。
 # v11：按结构化记录边界分片，允许抽取和检索按原始偏移关联同一条记录。
-PARSE_FINGERPRINT_VERSION = 11
+PARSE_FINGERPRINT_VERSION = 13
 
 
 def _hash_signature(payload: dict) -> str:
@@ -152,6 +152,7 @@ def build_parse_fingerprint(doc: UploadedDocument, params: ChunkParams,
         "sha256": doc.sha256 or "",
         "ext": _file_ext(doc.filename),
         "backend": backend,
+        "parser": parse_capability_signature(),
         "chunk_size": int(params.chunk_size),
         "chunk_overlap": round(float(params.overlap_ratio), 6),
         "chunk_strategy": params.strategy,

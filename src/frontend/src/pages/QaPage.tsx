@@ -48,6 +48,7 @@ import dataOntologyApi, {
 import type { ProjectData } from '../types/ontology';
 import MarkdownAnswer from '../features/qa/MarkdownAnswer';
 import SourceCard from '../features/qa/SourceCard';
+import { ConnectionMaps } from '../features/qa/ConnectionMap';
 import StructuredAnswerCard from '../features/qa/StructuredAnswerCard';
 import StructuredWait from '../features/qa/StructuredWait';
 import RetrievalTraceCard from '../features/qa/RetrievalTraceCard';
@@ -99,7 +100,14 @@ function collectEntityChips(sources: QaSource[]): string[] {
 /** 溯源区构成条（参考 qOntology「已引用 N 条本体来源」）：本体/规则/文档分开数 */
 function sourceBreakdown(sources: QaSource[]): { label: string; count: number }[] {
     const buckets: Record<string, number> = { fact: 0, rule: 0, inference: 0, document: 0, tool: 0 };
+    let candidates = 0;
+    let paths = 0;
     for (const s of sources) {
+        if (s.predicate === '共享资源候选') {
+            candidates = Math.max(candidates, s.object_count ?? 0);
+            paths += s.path_details?.length ?? (s.quote.match(/^组\d+/gm) ?? []).length;
+            continue;
+        }
         const kind = s.evidence_kind
             || (s.ref_type === 'axiom' ? 'rule'
                 : s.ref_type === 'inference' ? 'inference'
@@ -109,6 +117,8 @@ function sourceBreakdown(sources: QaSource[]): { label: string; count: number }[
         if (kind in buckets) buckets[kind] += 1;
     }
     return [
+        { label: '匹配组', count: candidates },
+        { label: '代表路径', count: paths },
         { label: '本体', count: buckets.fact },
         { label: '规则', count: buckets.rule },
         { label: '推理', count: buckets.inference },
@@ -477,6 +487,7 @@ export default function QaPage() {
                     model: m.model,
                     latency_ms: m.latency_ms ?? 0,
                     history_id: m.id,
+                    quality: m.quality,
                 },
                 streaming: false,
                 // R45：被用户停止的轮次在回放时也标出来，不然只有半句话看不出发生过什么
@@ -1202,6 +1213,7 @@ export default function QaPage() {
                                 )}
                                 <span className="mx-1 h-4 w-px shrink-0 bg-[#E4EBF7]" aria-hidden />
                                 <div className="flex min-w-0 items-center gap-1.5 px-1">
+                                    {!structMode && <span className="shrink-0 rounded-full bg-[#eaf1ff] px-2 py-1 text-xs font-medium text-[#315dcc]">本体智能体</span>}
                                     <span className="shrink-0 text-[13px] font-semibold text-[#3D4B66]">对话模型</span>
                                     <Select
                                         value={modelId ?? undefined}
@@ -1299,8 +1311,17 @@ export default function QaPage() {
                         <div className="max-w-3xl mx-auto">
                             {turns.map((turn, i) => {
                                 const meta = turn.done;
-                                const entityChips = collectEntityChips(turn.sources);
+                                // Keep all tool results addressable by their original reference numbers.
+                                // An exploratory neighborhood is not necessarily part of the final answer.
+                                const cited = new Set(Array.from((turn.answer || '').matchAll(/\[(\d+)\]/g), m => Number(m[1])));
+                                const citedSources = turn.sources.filter((_, index) => cited.has(index + 1));
+                                const scopeDocument = citedSources.some(s => s.ref_type === 'entity_evidence');
+                                const displayed = scopeDocument ? citedSources : turn.sources;
+                                const entityChips = collectEntityChips(displayed);
                                 const breakdown = sourceBreakdown(turn.sources);
+                                const currentStep = turn.trace?.[turn.trace.length - 1];
+                                const hasTopology = displayed.some(s => s.topology?.routes?.length);
+                                const preview = displayed.find(s => s.ref_type === 'graph_edge' && s.object_count && s.subject);
                                 return (
                                 <div key={i} className="pt-4">
                                     {/* 提问气泡：品牌淡蓝底 + 深墨字。原来是品牌渐变 + 发光投影——
@@ -1337,10 +1358,14 @@ export default function QaPage() {
                                                     {(turn.trace?.length || meta?.retrieval_trace?.length) ? (
                                                         <RetrievalTraceCard
                                                             trace={(turn.trace?.length ? turn.trace : meta?.retrieval_trace) as QaTraceStep[]}
+                                                            onCite={n => handleCite(i, n)}
                                                             streaming={turn.streaming && !turn.answer}
                                                         />
                                                     ) : null}
                                                     <div className={turn.trace?.length || meta?.retrieval_trace?.length ? 'mt-2.5 border-t border-dashed border-[rgba(91,141,239,0.16)] pt-2.5' : ''}>
+                                                        {meta?.quality === 'fallback' && <div className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                                                            证据摘要 · 请结合原始引用查看。
+                                                        </div>}
                                                         {turn.structured ? (
                                                             <StructuredAnswerCard data={turn.structured} />
                                                         ) : turn.structuredProgress ? (
@@ -1395,7 +1420,7 @@ export default function QaPage() {
                                                         className={`flex items-center gap-2 px-4 pb-3 text-xs text-[#8A94AB] ${turn.answer ? 'pt-2.5' : ''}`}
                                                     >
                                                         <LoadingOutlined className="text-[#5B8DEF]" />
-                                                        <span>{turn.answer ? '正在生成…' : (turn.trace?.length ? '正在综合检索结果…' : '正在检索本体图谱…')}</span>
+                                                        <span>{turn.answer ? '正在生成…' : (currentStep?.state === 'running' ? currentStep.stage + '…' : turn.trace?.length ? '正在综合检索结果…' : '正在检索本体图谱…')}</span>
                                                     </div>
                                                 )}
                                                 {/* 元信息收进卡片底部：模型 / 延迟是这条回答自身的属性，
@@ -1410,6 +1435,12 @@ export default function QaPage() {
                                                     </div>
                                                 )}
                                             </div>
+                                        )}
+                                        {hasTopology && (
+                                            <ConnectionMaps sources={turn.sources} cited={scopeDocument ? cited : undefined} onQuery={value => {
+                                                setQuestion(value);
+                                                requestAnimationFrame(() => inputRef.current?.focus());
+                                            }} />
                                         )}
                                         {turn.sources.length > 0 && (
                                             /* 溯源证据区：把「引用」和「答案正文」分成两层。
@@ -1429,7 +1460,9 @@ export default function QaPage() {
                                                 >
                                                     <span className="tk-mark" aria-hidden />
                                                     <span className="font-medium text-[#3B4A63]">溯源引用</span>
-                                                    <span className="tk-mono text-[10.5px] text-[#8A94AB]">{turn.sources.length} 条证据</span>
+                                                    <span className="tk-mono text-[10.5px] text-[#8A94AB]">
+                                                        {scopeDocument ? `${citedSources.length} 条引用 · ${turn.sources.length} 条检索证据` : `${turn.sources.length} 条引用`}
+                                                    </span>
                                                     {breakdown.length > 0 && (
                                                         /* 构成条（参考 qOntology「已引用 N 条本体来源」）：
                                                            让用户先看到证据的组成，再决定要不要展开 */
@@ -1444,6 +1477,13 @@ export default function QaPage() {
                                                         <span>{turn.sourcesOpen ? '收起引用' : '展开引用'}</span>
                                                     </span>
                                                 </button>
+                                                {!turn.sourcesOpen && preview && (
+                                                    <button type="button" onClick={() => toggleSourcesSection(i)}
+                                                        className="mt-2 flex w-full items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 text-left text-xs text-[#234679]">
+                                                        <span className="min-w-0 truncate">{preview.subject} · {preview.predicate === '共享资源候选' ? '资源匹配' : preview.predicate} · {preview.object_count} {preview.predicate === '共享资源候选' ? '组' : preview.object || (preview.quote.includes('个主体：') ? '个主体' : '个对象')}</span>
+                                                        <span className="shrink-0 text-[#2454bc]">查看关系明细 →</span>
+                                                    </button>
+                                                )}
                                                 {turn.sourcesOpen && (
                                                 <div className="mt-2 space-y-2">
                                                     {turn.sources.map((s, k) => (
@@ -1451,6 +1491,7 @@ export default function QaPage() {
                                                             <SourceCard
                                                                 index={k}
                                                                 source={s}
+                                                                projectId={projectId ?? undefined}
                                                                 highlighted={highlightSource?.turn === i && highlightSource.n === k + 1}
                                                             />
                                                         </div>

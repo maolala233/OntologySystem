@@ -67,7 +67,7 @@ export function errorText(err: any, fallback = '操作失败'): string {
     const envelope = err?.response?.data?.error?.message;
     if (typeof envelope === 'string' && envelope.trim()) return envelope;
 
-    // 网关超时（nginx /api proxy_read_timeout 300s 截断）响应体是 HTML，没有 error 包络；
+    // 网关超时（nginx /api proxy_read_timeout 660s 截断）响应体是 HTML，没有 error 包络；
     // 不单独给文案就会落到调用方的兜底句（如「生成失败」），用户看不出是等太久
     if (err?.response?.status === 504) return '服务端处理超时，请稍后重试';
 

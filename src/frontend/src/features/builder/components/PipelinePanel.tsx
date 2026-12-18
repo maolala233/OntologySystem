@@ -1546,7 +1546,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                         </Button>
                     )}
                 >
-                    {`有 ${s.reviews.pending_total} 个待审结果将由大模型裁决，完成后自动留痕，无需人工确认`}
+                    {`有 ${s.reviews.pending_total} 个结果待审核，请检查需要人工确认的项目`}
                 </InlineNotice>
             ) : null}
         </Card>

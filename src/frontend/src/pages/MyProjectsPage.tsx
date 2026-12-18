@@ -145,6 +145,8 @@ const MyProjectsPage: React.FC = () => {
 
     // R11：超级管理员（username=admin）可查看/编辑全部用户的项目；普通管理员与普通用户只看自己相关的
     const me = useAuthStore((s) => s.user);
+    const modules = useAuthStore((s) => s.modules);
+    const canUseStructuredData = me?.role === 'admin' || modules.includes('data_ontology');
     const isSuperAdmin = me?.role === 'admin' && me?.username === 'admin';
     const [scope, setScope] = useState<'mine' | 'all'>('mine');
     const apiScope = isSuperAdmin ? scope : undefined;
@@ -1221,7 +1223,9 @@ const MyProjectsPage: React.FC = () => {
                     <Form.Item name="build_target" label="构建方式" initialValue="document">
                         <Radio.Group optionType="button" buttonStyle="solid">
                             <Radio.Button value="document">从文档构建</Radio.Button>
-                            <Radio.Button value="structured">使用结构化数据构建</Radio.Button>
+                            {canUseStructuredData && (
+                                <Radio.Button value="structured">使用结构化数据构建</Radio.Button>
+                            )}
                         </Radio.Group>
                     </Form.Item>
                     <Form.Item noStyle shouldUpdate={(a, b) => a.build_target !== b.build_target}>

@@ -551,7 +551,8 @@ def run_schema_extraction(self, project_id: int,
                 for key in ("locked", "imported", "imported_at", "lock_source"):
                     if key in merge_base:
                         schema_meta[key] = merge_base[key]
-            gd["schema"] = {
+            _old_schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else None
+            _new_schema = {
                 **schema_meta,
                 "classes": result.classes,
                 "object_properties": result.object_properties,
@@ -561,6 +562,7 @@ def run_schema_extraction(self, project_id: int,
                 # 结构映射（表格/条款 → 行主体 + 列→关系/属性；实例阶段确定性展开用）
                 "structure_maps": result.structure_maps,
                 "explicit_graph": bool(graphs.records or (merge_base or {}).get("explicit_graph")),
+                "layered_graph": bool(graphs.records or (merge_base or {}).get("layered_graph")),
                 # R27：确定性守卫汇总 + 映射模板/数据规则计数（详细内容在 pipeline_issues/data_rules 表）
                 "issues_summary": issues_summary,
                 "mapping_templates": template_stats,
@@ -573,6 +575,19 @@ def run_schema_extraction(self, project_id: int,
                 "task_id": task_id,
                 "extracted_at": int(time.time()),
             }
+            if _old_schema and not merge_base:
+                # 全量重建会重写 schema；已申报公理（审核资产）按类/关系名保留，不能丢失
+                try:
+                    from app.core.logging import logger
+                    from app.services.axiom_store import carry_over_axioms
+
+                    _carried = carry_over_axioms(_old_schema, _new_schema)
+                    if _carried.get("op_axioms") or _carried.get("class_axioms"):
+                        logger.info(f"[extract] 重建保留公理 project={project_id}: {_carried}")
+                except Exception as _carry_err:  # noqa: BLE001 —— 保留失败不阻断抽取
+                    from app.core.logging import logger
+                    logger.warning(f"[extract] 保留公理失败 project={project_id}: {_carry_err}")
+            gd["schema"] = _new_schema
             proj.graph_data = gd
             db.info["require_graph_rows"] = True
             flag_modified(proj, "graph_data")  # 就地改 JSON 列必须显式标记
@@ -790,8 +805,10 @@ def _tbox_from_graph(gd: dict) -> dict:
                  for dp in schema.get("datatype_properties") or []
                  if str((dp or {}).get("label") or (dp or {}).get("name") or "").strip()
                  and not (dp or {}).get("domains")]
-    return {"classes": classes, "object_properties": ops, "class_properties": class_props,
+    from app.adapters.object_identity import policies
+    return {"identity_policies": policies(schema), "classes": classes, "object_properties": ops, "class_properties": class_props,
             "explicit_graph": bool(schema.get("explicit_graph")),
+            "layered_graph": bool(schema.get("layered_graph")),
             "class_parents": class_parents, "class_definitions": class_definitions,
             "suggested_properties": suggested[:40]}
 
@@ -988,7 +1005,7 @@ def run_instance_extraction(self, project_id: int,
                         canon[k] = ent["label"]
                         llm_keys.add(k)
                         added_e += 1
-                        if len(added_labels) < 300:
+                        if len(added_labels) < 2000:
                             added_labels.append(str(ent["label"]))
                     rel_seen = {(_nl(r.subject_label), _nl(r.predicate),
                                  _nl(r.object_label)) for r in result.relations}
@@ -1124,7 +1141,9 @@ def run_instance_extraction(self, project_id: int,
                      "relations": len(result.relations),
                      "expansion": expansion_stats})
             inst_nodes, label_ids, by_label = _build_instance_nodes(result.entities, chunks, [r[0] for r in rows])
-            inst_edges = _build_instance_edges(result.relations, by_label, chunks, [r[0] for r in rows])
+            edge_stats = {}
+            inst_edges = _build_instance_edges(result.relations, by_label, chunks,
+                                                [r[0] for r in rows], stats=edge_stats)
             proj = db.query(Project).filter(Project.id == project_id).first()
             if proj is None:
                 raise RuntimeError(f"项目不存在: {project_id}")
@@ -1157,11 +1176,18 @@ def run_instance_extraction(self, project_id: int,
             inst_nodes, inst_edges = _preserve_human_decisions(
                 db, project_id, old_nodes, all_old_edges, inst_nodes, inst_edges,
                 by_label, label_ids, class_nodes)
-            gd["narrative_stats"] = result.narrative_stats
+            from app.adapters.shared_paths import identity_snapshot
+
+            gd["identity_candidates"] = identity_snapshot(inst_nodes)
+            gd["narrative_stats"] = {**(result.narrative_stats or {}),
+                                     "identity_groups": len(gd["identity_candidates"]["groups"])}
             gd["nodes"] = class_nodes + inst_nodes
             gd["edges"] = old_edges + inst_edges + _build_type_edges(label_ids, class_nodes)
             if isinstance(source_schema, dict):
                 gd["schema"] = source_schema  # 收敛后的 TBox（含 collapsed_classes 留痕）
+            from app.services.fact_audit import project_audit
+            gd["fact_audit"] = project_audit(db, project_id, gd)
+            gd["fact_audit"]["missing_endpoints"] += edge_stats["missing_endpoints"]
             proj.graph_data = gd
             db.info["require_graph_rows"] = True
             flag_modified(proj, "graph_data")
@@ -1483,15 +1509,16 @@ def _build_instance_nodes(entities: list, chunks: list,
 
 def _build_instance_edges(relations: list, by_label: dict[str, str],
                           chunks: Optional[list] = None,
-                          chunk_rows: Optional[list] = None) -> list[dict]:
+                          chunk_rows: Optional[list] = None, *, stats: Optional[dict] = None) -> list[dict]:
     """实例关系 → 画布边（端点缺失跳过计数；同 (s,p,o) 去重）。
 
-    同组 (s,p,o) 保留首条的证据与溯源；chunks/chunk_rows 用于证据字符定位。
+    同组 (s,p,o) 保留各来源的证据与溯源；chunks/chunk_rows 用于证据字符定位。
     """
     from app.adapters.provenance import locate_quote
 
     edges = []
-    seen = set()
+    seen = {}
+    citations = set()
     skipped = 0
     doc_by_idx = {c["index"]: c.get("doc") or "" for c in (chunks or [])}
     for r in relations:
@@ -1501,9 +1528,10 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
             skipped += 1
             continue
         key = (s, r.predicate, o)
-        if key in seen:
+        citation = (key, r.chunk_index, r.evidence)
+        if citation in citations:
             continue
-        seen.add(key)
+        citations.add(citation)
         data: dict[str, Any] = {"relation": r.predicate, "type": "ObjectProperty"}
         if getattr(r, "props", None):
             data["properties"] = r.props
@@ -1523,9 +1551,17 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
                     pos = locate_quote(str((chunks or [])[r.chunk_index].get("text") or ""), r.evidence)
                     if pos is not None:
                         data["source_char_start"], data["source_char_end"] = pos
+        if key in seen:
+            if data.get("source_quote"):
+                seen[key].setdefault("additional_sources", []).append(
+                    {k: v for k, v in data.items() if k.startswith("source_") or k == "locator"})
+            continue
+        seen[key] = data
         edges.append({"id": f"e_{len(edges)}_{abs(hash(key)) % 100000}",
                       "source": s, "target": o, "type": "smoothstep",
                       "label": r.predicate, "data": data})
+    if stats is not None:
+        stats["missing_endpoints"] = skipped
     return edges
 
 

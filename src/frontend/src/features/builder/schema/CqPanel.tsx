@@ -25,6 +25,18 @@ const TRIGGER_META: Record<string, string> = {
     publish_gate: '发布门控',
 };
 
+/** 指南 P1-1/§6 缺口分流：失败位置 → 人话标签（动作与是否需重抽由后端给出） */
+const GAP_LABEL: Record<string, string> = {
+    invalid_spec: '验收条件格式',
+    anchor_missing: '起点未入库',
+    edge_missing: '缺关系边',
+    target_missing: '目标未入库',
+    targets_mismatch: '目标集合不符',
+    count_mismatch: '数量不符',
+    meeting_mismatch: '共同对象不符',
+    no_shared_fact: '未检索到共享事实',
+};
+
 interface Props {
     projectId: number;
     /** 抽屉打开时为 true，用于懒加载 */
@@ -45,6 +57,31 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
     const [evaluating, setEvaluating] = useState(false);
     // R27：目标覆盖（CQ → 类/关系 元素级支撑）
     const [coverage, setCoverage] = useState<CqCoverageReport | null>(null);
+    // P1-1：定向补抽（默认 dry-run；reextract 由后端开关控制）
+    const [repairResult, setRepairResult] = useState<Record<number, any>>({});
+    const [repairing, setRepairing] = useState<number | null>(null);
+
+    const runRepair = async (cqId: number, mode: 'dry_run' | 'reextract' | 'apply') => {
+        if (activeEvalId == null || activeEvalId !== evaluations[0]?.id) {
+            message.warning('请在最新评测报告中执行补抽');
+            return;
+        }
+        setRepairing(cqId);
+        try {
+            const res = await cqApi.repair(projectId, cqId, activeEvalId, mode);
+            setRepairResult((m) => ({ ...m, [cqId]: res }));
+            if (res.refused) message.warning(res.refused);
+            else if (res.error) message.error(res.error);
+            else if (res.stopped) message.info('本轮无新增候选');
+            else if (mode === 'dry_run') message.success(`预检：${res.chunks.length} 个切片，约 ${res.estimated_calls} 次调用`);
+            else if (mode === 'apply') message.success(`已写入补抽候选 ${res.staged_created ?? 0} 条`);
+            else message.success(`已重抽 ${res.recovered_count ?? 0} 条（staged，未写库）`);
+        } catch (e: any) {
+            notifyError(e, '补抽执行失败');
+        } finally {
+            setRepairing(null);
+        }
+    };
 
     const canEdit = true; // 编辑权限由后端 require_project_role 把关（403 时报错提示）
 
@@ -72,6 +109,8 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
     const activeEval = useMemo(
         () => evaluations.find((e) => e.id === activeEvalId) || null,
         [evaluations, activeEvalId]);
+
+    useEffect(() => setRepairResult({}), [activeEvalId, projectId]);
 
     // ── CRUD ──
 
@@ -330,6 +369,97 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                                         {r.missing && (
                                             <div>还缺：<span className="text-amber-700">{r.missing}</span></div>
                                         )}
+                                        {r.gap && (
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Tag color="orange">
+                                                    缺口：{GAP_LABEL[r.gap] || r.gap}
+                                                </Tag>
+                                                {r.action && <span>{r.action}</span>}
+                                                {r.needs_rebuild === true && (
+                                                    <Tag color="volcano">需要定向补抽</Tag>
+                                                )}
+                                                {r.needs_rebuild === false && (
+                                                    <Tag>无需重新抽取</Tag>
+                                                )}
+                                            </div>
+                                        )}
+                                        {r.repair_plan && (
+                                            <div className="rounded-md border border-amber-200 bg-amber-50/60 p-2">
+                                                <div className="font-medium text-amber-800">
+                                                    定向补抽计划：{r.repair_plan.action || r.gap}
+                                                </div>
+                                                {!!r.repair_plan.entities?.length && (
+                                                    <div className="mt-1 flex flex-wrap gap-1">
+                                                        {r.repair_plan.entities.slice(0, 8).map((e: any) => (
+                                                            <Tag key={`${e.id}-${e.kind}`} className="!m-0">
+                                                                {e.kind} · {e.name}
+                                                                {e.chunk != null ? `（切片 ${e.chunk}）` : ''}
+                                                            </Tag>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                                {r.repair_plan.note && (
+                                                    <div className="mt-1 text-xs text-gray-500">
+                                                        {r.repair_plan.note}
+                                                    </div>
+                                                )}
+                                                <div className="mt-2 flex flex-wrap items-center gap-2">
+                                                    <Button size="small"
+                                                        loading={repairing === r.cq_id}
+                                                        onClick={() => runRepair(r.cq_id, 'dry_run')}>
+                                                        预检补抽（dry-run）
+                                                    </Button>
+                                                    <Popconfirm
+                                                        title="真正触发重抽？"
+                                                        description="需后端开启 CQ_REPAIR_ALLOW_REEXTRACT=1；只重抽，不自动写库。"
+                                                        onConfirm={() => runRepair(r.cq_id, 'reextract')}>
+                                                        <Button size="small" danger
+                                                            loading={repairing === r.cq_id}>
+                                                            执行重抽
+                                                        </Button>
+                                                    </Popconfirm>
+                                                    <Popconfirm
+                                                        title="写入补抽候选队列？"
+                                                        description="需同时开启 CQ_REPAIR_ALLOW_REEXTRACT=1 与 CQ_REPAIR_PERSIST=1；送人工审核，批准后才写入图谱。"
+                                                        onConfirm={() => runRepair(r.cq_id, 'apply')}>
+                                                        <Button size="small" type="primary" ghost
+                                                            loading={repairing === r.cq_id}>
+                                                            写入补抽候选
+                                                        </Button>
+                                                    </Popconfirm>
+                                                </div>
+                                                {repairResult[r.cq_id] && (
+                                                    <div className="mt-1 text-xs text-gray-600">
+                                                        受影响切片 {repairResult[r.cq_id].chunks?.length ?? 0} 个
+                                                        {repairResult[r.cq_id].refused && (
+                                                            <span className="text-amber-700"> · {repairResult[r.cq_id].refused}</span>
+                                                        )}
+                                                        {repairResult[r.cq_id].error && (
+                                                            <span className="text-red-600"> · {repairResult[r.cq_id].error}</span>
+                                                        )}
+                                                        {repairResult[r.cq_id].mode === 'reextract'
+                                                            && !repairResult[r.cq_id].refused
+                                                            && !repairResult[r.cq_id].error && (
+                                                            <span>
+                                                                {' '}· 重抽 {repairResult[r.cq_id].recovered_count ?? 0} 条（未写库）
+                                                            </span>
+                                                        )}
+                                                        {repairResult[r.cq_id].mode === 'apply'
+                                                            && !repairResult[r.cq_id].refused
+                                                            && !repairResult[r.cq_id].error && (
+                                                            <span>
+                                                                {' '}· 写入候选 {repairResult[r.cq_id].staged_created ?? 0} 条
+                                                                （重复 {repairResult[r.cq_id].staged_existing ?? 0} 条）
+                                                                {repairResult[r.cq_id].stopped ? ' · 无新增已停止' : ''}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
+                                        {r.spec_kind === 'shared' && (
+                                            <div>验收方式：共享关系（双分支交点 + 身份等价记录）</div>
+                                        )}
                                         {r.criteria && (
                                             <div>答案要点：{r.criteria}</div>
                                         )}
@@ -489,7 +619,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                             </span>
                         }
                     >
-                        <Input placeholder="例如：需提到被投公司名称与投资关系" />
+                        <Input.TextArea autoSize={{ minRows: 2, maxRows: 8 }} placeholder="可填写文字或 JSON。共享关系支持 contains（包含）、exact（完整集合）和 min_count（最少数量）" />
                     </Form.Item>
                 </Form>
             </Modal>

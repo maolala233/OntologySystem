@@ -6,12 +6,97 @@ import type { QaAnswer } from './dataOntology';
 
 // ───────────────────────── 类型（03 §15 契约）
 
+export interface EvidencePath {
+    group: number | null;
+    basis: string;
+    nodes: { id: number; name: string; kind: string; doc: number; chunk: number | null }[];
+    edges: { predicate: string; reverse: boolean; doc: number; file: string; chunk: number | null; parts: number[]; quote: string }[];
+}
+
+/** 共享关系结构化事实包（后端 verified_claims，指南 §5.1）：目标/共同对象/路径。 */
+export interface VerifiedClaimGroup {
+    group: number;
+    /** up=共同下游资源；down=共同上游依赖；pair=显式双端点 */
+    direction?: 'up' | 'down' | 'pair' | string;
+    direction_label?: string;
+    basis?: string;
+    meetings?: string[];
+    peers?: string[];
+    confirmed?: boolean;
+    peer_count?: number;
+    path_count?: number;
+    anchors?: string[];
+    /** 两个端点之间的原始有向边数（共享不能替代直接调用证据） */
+    direct_edges?: number;
+    paths?: { from: string; to: string; length: number; edges: string[] }[];
+}
+
+export interface VerifiedClaims {
+    operation?: string;
+    heading?: string;
+    entity_id?: number;
+    anchor_chunk?: number;
+    partial?: boolean;
+    groups_total?: number;
+    meetings_total?: number;
+    targets_total?: number;
+    confirmed_total?: number;
+    candidate_total?: number;
+    endpoints_total?: number;
+    paths_total?: number;
+    groups_truncated?: boolean;
+    groups?: VerifiedClaimGroup[];
+    direct_relation?: unknown;
+    rule?: string;
+    rule_id?: number;
+    src?: number;
+    dst?: number;
+    premise?: string;
+    conclusion?: string;
+}
+
+export interface TopologyNode {
+    id: number;
+    name: string;
+    kind: string;
+    code: string;
+    ip: string;
+    doc: number;
+    chunk: number | null;
+}
+export interface TopologyRoute {
+    target: number;
+    nodes: number[];
+    // null marks a cross-record comparison. It must never become a directed graph edge.
+    edges: (number | null)[];
+    kind: 'direct' | 'chain' | 'mixed' | 'shared' | 'upstream' | 'identity' | 'candidate';
+    via: number | null;
+    basis: string;
+}
+export interface QaTopology {
+    historical?: boolean;
+    mode: 'pair' | 'peers' | 'neighborhood';
+    anchor: number;
+    nodes: TopologyNode[];
+    edges: (Omit<EvidencePath['edges'][number], 'reverse'> & {src: number; dst: number})[];
+    routes: TopologyRoute[];
+    targets_total: number;
+    candidate_only: number;
+    partial: boolean;
+    truncated: boolean;
+}
+
 export interface QaSource {
+    topology?: QaTopology | null;
+    path_chunks?: number[];
+    path_details?: EvidencePath[];
+    verified_claims?: VerifiedClaims | null;
     doc_file: string;
     quote: string;
     char_start: number | null;
     char_end: number | null;
-    ref_type: 'vector_chunk' | 'graph_edge' | 'graph_node' | 'keyword_chunk' | 'inference' | 'axiom' | 'tool_query';
+    ref_type: 'vector_chunk' | 'graph_edge' | 'graph_node' | 'keyword_chunk' | 'inference' | 'axiom' | 'tool_query' | 'entity_evidence';
+    chunk_index?: number | null;
     score: number;
     source_document_id: number | null;
     /** 展示层业务分层（2026-12-02）：fact/rule/inference/document/tool */
@@ -31,6 +116,10 @@ export interface QaSource {
 }
 
 export interface QaTraceStep {
+    state?: 'running' | 'done' | 'retry' | 'error' | 'partial';
+    tool?: string;
+    rows?: string[];
+    elapsed_ms?: number;
     stage: string;
     what: string;
     count: number;
@@ -38,7 +127,11 @@ export interface QaTraceStep {
     sample: string;
 }
 
+export type QaQuality = 'complete' | 'partial' | 'fallback' | 'failed' | 'stopped';
+
 export interface QaDonePayload {
+    quality?: QaQuality;
+    failed?: boolean;
     answer: string;
     confidence: number;
     reasoning_path: string[];
@@ -50,6 +143,7 @@ export interface QaDonePayload {
 }
 
 export interface QaHistoryItem {
+    quality?: QaQuality;
     id: number;
     question: string;
     answer: string;
@@ -89,6 +183,8 @@ export interface AskOptions {
     top_k?: number;
     use_graph?: boolean;
     use_inferred?: boolean;
+    include_candidates?: boolean;
+    graph_agent?: boolean;
     knowledge_domain?: string | null;
     conversation_id?: string | null;
     model_config_id?: number | null;
@@ -111,6 +207,8 @@ export async function askQuestionStream(
             top_k: options?.top_k ?? 12,
             use_graph: options?.use_graph ?? true,
             use_inferred: options?.use_inferred ?? true,
+            include_candidates: options?.include_candidates ?? true,
+            graph_agent: options?.graph_agent ?? true,
             ...(options?.knowledge_domain ? { knowledge_domain: options.knowledge_domain } : {}),
             ...(options?.conversation_id ? { conversation_id: options.conversation_id } : {}),
             ...(options?.model_config_id ? { model_config_id: options.model_config_id } : {}),
@@ -206,6 +304,8 @@ export async function askQuestionJson(
         top_k: options?.top_k ?? 12,
         use_graph: options?.use_graph ?? true,
         use_inferred: options?.use_inferred ?? true,
+        include_candidates: options?.include_candidates ?? true,
+        graph_agent: options?.graph_agent ?? true,
         ...(options?.knowledge_domain ? { knowledge_domain: options.knowledge_domain } : {}),
     });
     return resp.data;

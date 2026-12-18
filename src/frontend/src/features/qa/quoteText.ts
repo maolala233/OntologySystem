@@ -18,10 +18,6 @@ export function cleanQuote(raw: string | undefined | null): string {
         .replace(/[ \t]{2,}/g, ' ')
         .replace(/　{2,}/g, '　')
         .replace(/\n{2,}/g, '\n')
-        // 超长单元格/行截断（表格切片的说明列动辄数百字，撑爆引用卡）
-        .split('\n')
-        .map(l => (l.length > 100 ? l.slice(0, 100) + '…' : l))
-        .join('\n')
         .trim();
     return t;
 }

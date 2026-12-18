@@ -44,6 +44,10 @@ def decide_item(item, user, action: str, edited_payload: dict | None = None,
     """裁决（04 §7.2）：pending/claimed → approved|rejected|edited，并落地对应业务。"""
     if action not in ACTIONS:
         raise ReviewStateError(f"action 取值限 {ACTIONS}", code="INVALID_ACTION")
+    if (item.payload or {}).get("cq_repair"):
+        db.refresh(item, with_for_update=True)
+        if action == "edit" or edited_payload:
+            raise ReviewStateError("补抽候选须按原文批准或拒绝，不能修改证据")
     if item.status not in ("pending", "claimed"):
         raise ReviewStateError(f"终态不可再裁决（当前 {item.status}）")
     if item.status == "claimed" and item.assigned_to not in (None, user.id):
@@ -80,6 +84,9 @@ def decide_item(item, user, action: str, edited_payload: dict | None = None,
 def _apply_approval(item, user, payload: dict, db: Session) -> dict:
     """approve 的业务落地（按 item_type 分派）。"""
     kind = item.item_type
+    if (item.payload or {}).get("cq_repair"):
+        from app.services.cq_repair import approve_repair
+        return approve_repair(db, item)
     if kind == "entity_merge":
         return _approve_entity_merge(item, user, payload, db)
     if kind == "new_class":

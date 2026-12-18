@@ -327,6 +327,9 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
         buckets: dict[str, list[int]] = {}
         from pypinyin import lazy_pinyin
 
+        if all(_is_code_like(e["label"]) for e in members):
+            continue
+        shapes = {index_of[id(e)]: re.sub(r"\d+", "#", normalize_label(e["label"])) for e in members}
         for e in members:
             i = index_of[id(e)]
             keys = list(pinyin_keys(e["label"]) or [normalize_label(e["label"])[:1]])
@@ -336,10 +339,12 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
                 buckets.setdefault(k, []).append(i)
         seen_pairs: set[tuple[int, int]] = set()
         for bucket in buckets.values():
+            if len(bucket) < 2 or all(shapes[i] == shapes[bucket[0]] for i in bucket):
+                continue
             for x in range(len(bucket)):
                 for y in range(x + 1, len(bucket)):
                     i, j = bucket[x], bucket[y]
-                    if find(i) == find(j):
+                    if shapes[i] == shapes[j] or find(i) == find(j):
                         continue
                     pair = (min(i, j), max(i, j))
                     if pair in seen_pairs:
@@ -390,23 +395,32 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
     groups: dict[int, list[int]] = {}
     for i in range(len(ents)):
         groups.setdefault(find(i), []).append(i)
+    # Union is complete. Index once by the final root, preserving event order
+    # (ties retain the first layer). Avoid two global scans per cluster.
+    from app.adapters.shared_paths import conflicting_keys
+
+    events_by_root = {}
+    for event in events:
+        events_by_root.setdefault(find(event[0]), []).append(event)
     clusters: list[DuplicateCluster] = []
     for root, members in groups.items():
         if len(members) < 2:
             continue
-        member_set = set(members)
+        cluster_events = events_by_root.get(root, [])
+        direct = {}
         best_sim, best_layer = 0.0, "normalized"
-        for i, j, sim, layer in events:
-            if i in member_set and j in member_set and sim > best_sim:
+        for i, j, sim, layer in cluster_events:
+            if sim > best_sim:
                 best_sim, best_layer = sim, layer
+            if root == i or root == j:
+                other = j if root == i else i
+                direct[other] = max(sim, direct.get(other, 0.0))
         if best_sim <= 0.0:  # 簇必有 union 事件；防御缺省回 L1
             best_sim, best_layer = 1.0, "normalized"
         # 自动合并安全闸（2026-12-03 实测：单链接聚类会把 A~B~C 串成一大簇，
         # 最大相似度却按 A~B 计算 → 组内语义不同的成员被自动并掉）。要求：
         # ① 簇内所有 vector 边 ≥auto；② 每个成员与 canonical 有直接边且 ≥auto
         # （或与 canonical 归一化同名）。不满足则整簇转 AI/人工复核。
-        cluster_events = [(i, j, sim_, layer_) for i, j, sim_, layer_ in events
-                          if i in member_set and j in member_set]
         _vector_edges = [(i, j, sim_) for i, j, sim_, layer_ in cluster_events
                          if layer_ == "vector"]
         _safe = not any(sim_ < auto_threshold for _i, _j, sim_ in _vector_edges)
@@ -416,11 +430,12 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
                     continue
                 if normalize_label(ents[m]["label"]) == normalize_label(ents[root]["label"]):
                     continue
-                _direct = max((sim_ for i, j, sim_, _l in cluster_events
-                               if {i, j} == {root, m}), default=0.0)
+                _direct = direct.get(m, 0.0)
                 if _direct < auto_threshold:
                     _safe = False
                     break
+        if _safe and conflicting_keys(ents[i]["props"] for i in members):
+            _safe = False
         cluster = DuplicateCluster(
             canonical_label=ents[root]["label"],
             class_label=ents[root]["class_label"],

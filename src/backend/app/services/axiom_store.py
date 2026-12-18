@@ -389,9 +389,12 @@ def _record_axiom(gd: dict, payload: dict) -> None:
     if not key:
         return
     src = str(payload.get("source") or "").strip()
-    origin = src if src in ("llm", "statistical") else "manual"
-    if origin == "llm":
+    if src in ("llm", "both"):
         origin = "document"
+    elif src == "statistical":
+        origin = "statistical"
+    else:
+        origin = "manual"
     records = gd.setdefault("data", {}).setdefault("axiom_records", {})
     records[key] = {
         "origin": origin,
@@ -841,3 +844,69 @@ def _cascade_derived_axioms(gd: dict, keys: set[str]) -> int:
 
 
 __all__ = ["AXIOM_KINDS", "declare_axiom", "list_axioms", "remove_axiom"]
+
+
+_OP_AXIOM_FIELDS = ("functional", "transitive", "symmetric", "inverse_functional",
+                    "inverse_of", "subproperty_of")
+_CLASS_AXIOM_FIELDS = ("disjoint_with", "equivalent_to", "parent_classes")
+
+
+def carry_over_axioms(old_schema: dict | None, new_schema: dict) -> dict:
+    """全量重建骨架时保留已申报公理（用户/审核资产，不能随重建丢失）。
+
+    按类名 / 关系名匹配；新骨架里不存在的目标跳过（例如删档或改名）。
+    """
+    import copy
+
+    old = old_schema if isinstance(old_schema, dict) else {}
+    new = new_schema if isinstance(new_schema, dict) else {}
+    old_ops = {str(o.get("label") or ""): o for o in (old.get("object_properties") or [])
+               if isinstance(o, dict) and o.get("label")}
+    new_ops = {str(o.get("label") or ""): o for o in (new.get("object_properties") or [])
+               if isinstance(o, dict) and o.get("label")}
+    old_cls = {str(c.get("label") or ""): c for c in (old.get("classes") or [])
+               if isinstance(c, dict) and c.get("label")}
+    new_cls = {str(c.get("label") or ""): c for c in (new.get("classes") or [])
+               if isinstance(c, dict) and c.get("label")}
+    op_n = cls_n = 0
+    for label, src in old_ops.items():
+        dst = new_ops.get(label)
+        if dst is None:
+            continue
+        for key in _OP_AXIOM_FIELDS:
+            if src.get(key) and not dst.get(key):
+                dst[key] = copy.deepcopy(src[key])
+                op_n += 1
+        old_cards = [c for c in (src.get("cardinality_restrictions") or []) if isinstance(c, dict)]
+        if old_cards:
+            cur = dst.setdefault("cardinality_restrictions", [])
+            seen = {(str(c.get("class") or ""), c.get("min"), c.get("max")) for c in cur if isinstance(c, dict)}
+            for card in old_cards:
+                k = (str(card.get("class") or ""), card.get("min"), card.get("max"))
+                if k not in seen:
+                    cur.append(copy.deepcopy(card))
+                    seen.add(k)
+                    op_n += 1
+    for label, src in old_cls.items():
+        dst = new_cls.get(label)
+        if dst is None:
+            continue
+        for key in _CLASS_AXIOM_FIELDS:
+            val = src.get(key)
+            if not val:
+                continue
+            if key == "parent_classes":
+                if isinstance(val, str):
+                    val = [val]
+                cur = dst.setdefault("parent_classes", [])
+                for parent in val or []:
+                    if parent and parent not in cur:
+                        cur.append(parent)
+                        cls_n += 1
+            elif isinstance(val, list):
+                cur = dst.setdefault(key, [])
+                for peer in val:
+                    if peer and peer not in cur:
+                        cur.append(peer)
+                        cls_n += 1
+    return {"op_axioms": op_n, "class_axioms": cls_n}

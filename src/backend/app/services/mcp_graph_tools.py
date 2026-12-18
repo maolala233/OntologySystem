@@ -435,12 +435,20 @@ def semantic_search(db: Session, pid: int, args: dict) -> dict:
     top_k = max(1, min(int(args.get("topK") or 10), 30))
     payload = retrieve_structured(RetrievalQuery(
         project_id=pid, question=q, top_k=top_k, use_graph=True,
-        use_inferred=False), db=db)
+        use_inferred=args.get("includeInferred") is True,
+        include_candidates=args.get("includeCandidates", True) is True), db=db)
     items = []
     for r in payload.get("results") or []:
         items.append({"rank": r.get("rank"), "score": r.get("score"),
                       "refType": r.get("ref_type"), "quote": r.get("quote"),
-                      "docFile": r.get("doc_file"), "dataId": None})
+                      "docFile": r.get("doc_file"), "dataId": None,
+                      "sourceDocumentId": r.get("source_document_id"),
+                      "evidenceKind": r.get("evidence_kind"),
+                      "predicate": r.get("predicate"), "objectCount": r.get("object_count"),
+                      "chunkIndex": r.get("chunk_index"), "pathChunks": r.get("path_chunks", []),
+                      "paths": r.get("path_details", []),
+                      # 结构化事实包（指南 P2）：MCP 与网页共用同一份结论
+                      "verifiedClaims": r.get("verified_claims"), "topology": r.get("topology")})
     return {"items": items, "total": len(items), "query": q}
 
 

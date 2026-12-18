@@ -333,6 +333,8 @@ def _doc_graph_tool_specs() -> list[dict]:
              ["fromDataId", "toDataId"]),
         spec("semantic_search", "语义检索来源（不生成答案，可带类型/过滤条件）；要自然语言答案用 ask",
              {"queryText": {"type": "string"}, "topK": {"type": "integer", "default": 10},
+              "includeInferred": {"type": "boolean", "default": False, "description": "启用规则推导"},
+              "includeCandidates": {"type": "boolean", "default": True},
               "typeNameEns": {"type": "array", "items": {"type": "string"}},
               "filter": {"type": "string"}},
              ["queryText"]),
@@ -411,7 +413,7 @@ def _tool_specs(ctx: McpContext) -> list[dict]:
         },
         {
             "name": "ask",
-            "description": "基于本体的 GraphRAG 问答（问答场景）：向量 + 图扩展 + 溯源引用，"
+            "description": "基于本体的 ReAct 问答，使用图谱事实与已启用规则，"
                            "生成带 [n] 标注的自然语言答案。输出结构 = {answer, confidence, "
                            "sources[], reasoning_path, latency_ms}。支持自定义提示词与检索参数",
             "inputSchema": {
@@ -421,6 +423,8 @@ def _tool_specs(ctx: McpContext) -> list[dict]:
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 30, "default": 12},
                     "use_graph": {"type": "boolean", "default": True,
                                   "description": "是否做图谱扩展召回"},
+                    "graph_agent": {"type": "boolean", "default": True},
+                    "include_candidates": {"type": "boolean", "default": True},
                     "use_inferred": {"type": "boolean", "default": True,
                                      "description": "是否注入语义推理引用（独立标注不与事实混排）"},
                     "system_prompt": {"type": "string",
@@ -771,6 +775,8 @@ def _t_ask(ctx: McpContext, db: Session, args: dict) -> dict:
         top_k=max(1, min(int(args.get("top_k") or 12), 30)),
         use_graph=bool(args.get("use_graph", True)),
         use_inferred=bool(args.get("use_inferred", True)),
+        include_candidates=bool(args.get("include_candidates", True)),
+        graph_agent=bool(args.get("graph_agent", True)),
     )
     system_prompt = str(args.get("system_prompt") or "").strip() or None
     if system_prompt and len(system_prompt) > 8000:
@@ -785,6 +791,7 @@ def _t_ask(ctx: McpContext, db: Session, args: dict) -> dict:
         "answer": result.answer, "confidence": result.confidence,
         "sources": [s.model_dump() for s in result.sources],
         "reasoning_path": result.reasoning_path, "latency_ms": result.latency_ms,
+        "retrieval_trace": result.retrieval_trace, "failed": result.failed,
     })
 
 
@@ -798,6 +805,7 @@ def _t_retrieve(ctx: McpContext, db: Session, args: dict) -> dict:
         top_k=max(1, min(int(args.get("top_k") or 12), 30)),
         use_graph=bool(args.get("use_graph", True)),
         use_inferred=bool(args.get("use_inferred", True)),
+        include_candidates=bool(args.get("include_candidates", True)),
         knowledge_domain=(str(args.get("knowledge_domain")).strip()
                           if args.get("knowledge_domain") else None),
     )

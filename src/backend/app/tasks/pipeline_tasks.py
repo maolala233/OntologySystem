@@ -1857,12 +1857,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 project_id=project_id), "resolution")
             st["status"] = "done"
             _prog("resolution", "同义收敛完成")
+            _fresh_read()
+            _rec = {}
             # 索引表对账：LLM/结构展开可能漏行（3820 实测 152 行只建 151 个
             # 前端接口）。消解后按索引表补建/补多类成员，幂等；失败不阻断构建。
             try:
                 from app.services.index_reconcile import reconcile_frontend_index
 
-                _rec = reconcile_frontend_index(db, project_id, apply=True)
+                _rec = reconcile_frontend_index(db, project_id, apply=True) or {}
                 if _rec.get("created") or _rec.get("linked"):
                     st["detail"] = (f"{st.get('detail') or '完成'}；"
                                     f"索引对账补建 {len(_rec.get('created') or [])}、"
@@ -1871,9 +1873,10 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             except Exception as _rec_err:  # noqa: BLE001
                 from app.core.logging import logger as _logger
 
+                db.rollback()
                 _logger.warning(f"[pipeline] 索引表对账失败 project={project_id}: {_rec_err}")
             # 索引对账可能补建实例：再同步一次实例属性 → 类属性，保证子集关系
-            _props_added2 = _sync_instance_props_to_classes(db, project_id)
+            _props_added2 = _sync_instance_props_to_classes(db, project_id) if _rec.get("created") or _rec.get("linked") else 0
             if _props_added2:
                 summary["schema_props_added"] = int(summary.get("schema_props_added") or 0) + _props_added2
             profile_stage_end("resolution", status="done",
@@ -2515,6 +2518,26 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     _logger.warning(f"[pipeline] 建议项清理失败 project={project_id}: {_wr_err}")
             profile_stage_end("warning_repair", status="done", detail="完成")
 
+            # 治理/建议清理可能归档、合并类：同步“语义提炼”阶段口径，让阶段摘要
+            # 与明细弹窗、构建报告统一为终态 schema 数字（393 实测 359 vs 282）。
+            try:
+                _fresh_read()
+                _final_schema = (db.query(Project.graph_data["schema"])
+                                 .filter_by(id=project_id).scalar() or {})
+                _final_classes = [c for c in (_final_schema.get("classes") or [])
+                                  if isinstance(c, dict) and str(c.get("label") or "").strip()]
+                _final_ops = [o for o in (_final_schema.get("object_properties") or [])
+                              if isinstance(o, dict) and str(o.get("label") or "").strip()]
+                _st_schema = _stage(stages, "schema")
+                if _st_schema and _final_classes:
+                    _archived_n = int((_final_schema.get("quality") or {}).get("archived") or 0)
+                    _st_schema["detail"] = (
+                        f"{len(_final_classes)} 类 / {len(_final_ops)} 关系"
+                        + (f"（含 {_archived_n} 个已归档类）" if _archived_n else "")
+                    )
+            except Exception:  # noqa: BLE001 —— 仅展示口径同步
+                pass
+
             # 收尾再对账一次：治理/自检可能重写 graph_data，最后确认索引行和多类成员
             # 都在终态里（重复执行幂等，失败不阻断）。
             profile_stage_begin("index_reconcile", "索引对账", tracked=False)
@@ -2524,7 +2547,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _sub_stage_progress(task_id, "adjudicate", 100,
                                     "构建收尾：索引对账中…",
                                     steps=_final_steps)
-                _final_rec = reconcile_frontend_index(db, project_id, apply=True)
+                _final_rec = reconcile_frontend_index(db, project_id, apply=True) or {}
                 if _final_rec.get("created") or _final_rec.get("linked"):
                     summary["index_reconcile_final"] = {
                         "created": _final_rec.get("created"),

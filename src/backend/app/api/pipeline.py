@@ -63,14 +63,10 @@ def _reviews_summary(db: Session, project_id: int) -> dict:
             need_human += int(cnt)
         if status == "pending":
             pending_by_priority[priority] = pending_by_priority.get(priority, 0) + int(cnt)
-    auto_handled = 0
-    auto_rows = (db.query(ReviewItem)
-                 .filter(ReviewItem.project_id == project_id,
-                         ReviewItem.status.in_(("approved", "edited")))
-                 .all())
-    for r in auto_rows:
-        if (r.result_ref or {}).get("auto_rule"):
-            auto_handled += 1
+    auto_handled = (db.query(sa_func.count(ReviewItem.id))
+                    .filter(ReviewItem.project_id == project_id,
+                            ReviewItem.status.in_(("approved", "edited", "rejected")),
+                            ReviewItem.result_ref["auto_rule"].as_string() != "").scalar() or 0)
     return {"pending_by_priority": pending_by_priority,
             "pending_total": sum(pending_by_priority.values()),
             "need_human": need_human, "auto_handled": auto_handled}
@@ -454,38 +450,30 @@ def build_summary_endpoint(
     classes = [c for c in schema.get("classes") or []
                if isinstance(c, dict) and str(c.get("label")) not in _archived_labels]
     ops = [o for o in schema.get("object_properties") or [] if isinstance(o, dict)]
-    dprops = [d for d in schema.get("datatype_properties") or [] if isinstance(d, dict)]
+    # 文档抽取的属性挂在类下，导入的属性也可能同时出现在顶层。按骨架口径去重。
+    from app.services.skeleton_service import schema_counts
+
+    _, _, property_count = schema_counts({**schema, "classes": classes})
 
     inst_total = db.query(func_count()).filter(
         Entity.project_id == project_id,
         Entity.is_class_node.is_(False),
         Entity.status != "merged").scalar() or 0
-    rel_total = db.query(func_count()).filter(
-        Relation.project_id == project_id).scalar() or 0
-    # 关系口径拆分（2026-11-19）：构建结果卡的“关系”此前取 schema.object_properties
-    # （TBox 关系类型=161），图谱页的“关系”取 Relation 总行数/边数（含 instance_of/
-    # subclass_of/类间关系=3529），两个数字必然对不上。这里一次算清三种口径，
-    # 前端按“事实关系 / 关系类型 / 总边”分别展示，不再拿不同东西同名。
-    _struct_preds = ("instance_of", "subclass_of")
-    fact_relation_total = (db.query(func_count())
-                           .filter(Relation.project_id == project_id,
-                                   Relation.status.notin_(("rejected",)),
-                                   Relation.is_class_edge.is_(False),
-                                   ~Relation.predicate.in_(_struct_preds))
-                           .scalar() or 0)
-    type_edge_total = (db.query(func_count())
-                       .filter(Relation.project_id == project_id,
-                               Relation.predicate == "instance_of")
-                       .scalar() or 0)
-    hierarchy_edge_total = (db.query(func_count())
-                            .filter(Relation.project_id == project_id,
-                                    Relation.predicate == "subclass_of")
-                            .scalar() or 0)
-    tbox_relation_edge_total = (db.query(func_count())
-                                .filter(Relation.project_id == project_id,
-                                        Relation.is_class_edge.is_(True),
-                                        Relation.predicate != "subclass_of")
-                                .scalar() or 0)
+    from sqlalchemy import and_, case
+
+    def count_if(condition):
+        return sa_func.count(case((condition, 1)))
+
+    # 在同一快照中统计各类边，保留事实关系的审核过滤口径。
+    (rel_total, fact_relation_total, type_edge_total, hierarchy_edge_total,
+     tbox_relation_edge_total) = db.query(
+        sa_func.count(),
+        count_if(and_(Relation.status != "rejected", Relation.is_class_edge.is_(False),
+                      ~Relation.predicate.in_(("instance_of", "subclass_of")))),
+        count_if(Relation.predicate == "instance_of"),
+        count_if(Relation.predicate == "subclass_of"),
+        count_if(and_(Relation.is_class_edge.is_(True), Relation.predicate != "subclass_of")),
+    ).filter(Relation.project_id == project_id).one()
     relation_stats = {
         "relation_types": len(ops),
         "fact_relations": int(fact_relation_total),
@@ -557,7 +545,7 @@ def build_summary_endpoint(
     # 按类分组的实例计数（结果页分组预览）：多类成员按 instance_of 边去重计数
     from app.services.class_membership import class_distribution
 
-    by_class = class_distribution(db, project_id)
+    by_class = {} if lean else class_distribution(db, project_id)
 
     # list_axioms 只读 graph_data.schema（公理都挂在 object_properties 上）：
     # 传轻量 shim，避免访问 proj.graph_data 触发 34MB 懒加载（2026-12-14）。
@@ -568,13 +556,13 @@ def build_summary_endpoint(
 
     # ── 结果总览明细（2026-11 交互改版）：类属性/类间关系/实例清单/实例关系 ──
     # 类属性 = schema 类目 properties + 挂类的 datatype_properties；类间关系 = ops
-    inst_rows = (db.query(Entity)
+    inst_rows = [] if lean else (db.query(Entity)
                  .filter(Entity.project_id == project_id,
                          Entity.is_class_node.is_(False),
                          Entity.status.notin_(("rejected", "merged")))
                  .order_by(Entity.class_label, Entity.id)
                  .limit(500).all())
-    rel_rows = (db.query(Relation)
+    rel_rows = [] if lean else (db.query(Relation.subject_id, Relation.object_id, Relation.predicate)
                 .filter(Relation.project_id == project_id,
                         Relation.status.notin_(("rejected",)))
                 .limit(500).all())
@@ -623,7 +611,7 @@ def build_summary_endpoint(
             "archived_total": len(schema.get("archived_classes") or []),
             "quality": schema.get("quality"),
             "object_properties_total": len(ops),
-            "datatype_properties_total": len(dprops),
+            "datatype_properties_total": property_count,
             "classes": [{"label": c.get("label"),
                          "definition": (c.get("definition") or "")[:200],
                          "aliases": c.get("aliases") or [],
@@ -710,6 +698,14 @@ def build_summary_endpoint(
         }
     except Exception:  # noqa: BLE001 —— 覆盖统计失败不影响汇总
         summary_out["cq_coverage"] = {}
+    from app.infrastructure.database import CqEvaluation
+    latest = (db.query(CqEvaluation.results).filter_by(project_id=project_id)
+              .order_by(CqEvaluation.id.desc()).first())
+    if latest:
+        checks_done = [r for r in latest[0] or [] if isinstance(r, dict) and r.get("mode") == "expected_path"]
+        if checks_done:
+            summary_out["path_acceptance"] = {"total": len(checks_done),
+                                               "passed": sum(bool(r.get("answerable")) for r in checks_done)}
     if lean:
         # 轻量汇总（2026-11-19）：详情页只消费四项计数、机检结论与发布状态；
         # 类清单 / 实例清单 / 关系明细 / 公理清单是构建结果页的数据源，

@@ -66,6 +66,10 @@ export const pct = (v: any): string | null => {
  */
 export function humanSummary(item: ReviewItem): string {
     const p = item.payload || {};
+    if (p.cq_repair) {
+        const fact = p.predicate ? [p.subject_label, p.predicate, p.object_label].join(' → ') : p.label;
+        return `补抽候选「${fact}」 · 文档 ${p.source_document_id} · 切片 ${p.chunk_index}`;
+    }
     switch (item.item_type) {
         case 'entity_merge': {
             const c = p.cluster || {};

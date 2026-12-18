@@ -103,3 +103,65 @@ def test_judge_rejects_false_string_and_missing_source():
     assert judge.calls == 1
     assert verdicts[1]["answerable"] is False
     assert verdicts[2]["answerable"] is False and verdicts[2]["coverage"] == 0
+
+
+def test_generated_documents_have_independent_windows_and_no_negated_edge():
+    from app.adapters.narrative import enrich
+
+    docs = [
+        dict(index=2 * i + j, document_id=i + 1, chunk_no=j, text=t)
+        for i in range(4)
+        for j, t in enumerate([f"服务{i}处理请求。", f"该服务不调用缓存{i}。"])
+    ]
+
+    def ask(text, qs):
+        i = text[2]
+        return {
+            "entities": [
+                dict(label=x, class_label="服务", confidence=0.95, evidence=x) for x in (f"服务{i}", f"缓存{i}")
+            ],
+            "relations": [
+                dict(
+                    subject_label=f"服务{i}", object_label=f"缓存{i}", predicate="调用", confidence=0.95, evidence=text
+                )
+            ],
+        }
+
+    entities, relations = [], []
+    stats = enrich(prose(docs), [], entities, relations, ask, None)
+    assert stats["windows"] == 4 and len(entities) == 8
+    assert not relations and stats["rejected"] == 4
+
+
+def test_candidate_snapshot_does_not_merge_local_ids():
+    from app.adapters.shared_paths import identity_snapshot
+
+    nodes = [
+        dict(
+            id=str(i),
+            data=dict(
+                source_document_id=i,
+                class_label="设备",
+                properties=dict(name="共享节点", ip="10.1.2.3", env=env, id="local"),
+            ),
+        )
+        for i, env in enumerate(["生产", "测试", "生产"], 1)
+    ]
+    assert identity_snapshot(nodes)["groups"][0]["members"] == ["1", "3"]
+
+
+def test_same_name_conflicting_environment_isolated_before_dedup():
+    from app.adapters.extraction import ExtractedEntity, ExtractedRelation
+    from app.adapters.shared_paths import separate_conflicts
+
+    entities = [
+        ExtractedEntity(label="订单库", class_label="数据库", chunk_index=i, props={"env": env})
+        for i, env in enumerate(("生产", "测试"))
+    ]
+    relations = [
+        ExtractedRelation(subject_label="订单服务", predicate="访问", object_label="订单库", chunk_index=i)
+        for i in range(3)
+    ]
+    assert separate_conflicts(entities, relations, {0: 1, 1: 2, 2: 3}) == (1, 1)
+    assert entities[0].label != entities[1].label
+    assert [r.object_label for r in relations] == [e.label for e in entities]

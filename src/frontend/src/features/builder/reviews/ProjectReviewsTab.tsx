@@ -71,7 +71,7 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
     const filtersFor = useCallback((mode: ViewMode) => {
         if (mode === 'need_human') return { status: 'pending,claimed', priority: 'critical,high' };
         if (mode === 'low') return { status: 'pending', priority: 'medium,low' };
-        if (mode === 'auto') return { status: 'approved,edited' };
+        if (mode === 'auto') return { auto_only: true };
         return {
             status: statusFilter.length ? statusFilter.join(',') : undefined,
             priority: priorityFilter.length ? priorityFilter.join(',') : undefined,
@@ -88,13 +88,9 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
                 limit: PAGE_SIZE,
                 offset: (p - 1) * PAGE_SIZE,
             });
-            let rows = r.items || [];
-            if (viewMode === 'auto') {
-                // AI 自动处理 + 消解合并留痕（可撤销的合并执行记录）
-                rows = rows.filter((i) => (i.result_ref || {}).auto_rule || isMergeTrace(i));
-            }
+            const rows = r.items || [];
             setItems(rows);
-            setTotal(viewMode === 'auto' ? rows.length : (r.total ?? rows.length));
+            setTotal(r.total ?? rows.length);
             setSelectedIds((prev) => prev.filter((id) => rows.some((i) => i.id === id)));
         } catch (e: any) {
             notifyError(e, '加载审核队列失败');
@@ -131,12 +127,16 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
             return;
         }
         try {
-            await reviewsApi.decide(detail.id, {
+            const result = await reviewsApi.decide(detail.id, {
                 action,
                 edited_payload: editedPayload,
                 note: note || undefined,
             });
-            message.success(action === 'approve' ? '已通过' : action === 'reject' ? '已驳回' : '已修订通过');
+            const check = result.effect?.cq_recheck;
+            if (check) {
+                if (check.answerable) message.success('已加入图谱，原 CQ 复验通过');
+                else message.warning('已加入图谱，原 CQ 仍有缺口：' + check.missing);
+            } else message.success(action === 'approve' ? '已通过' : action === 'reject' ? '已驳回' : '已修订通过');
             setDetail(null);
             load();
         } catch (e: any) {
@@ -229,7 +229,7 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
     const isAutoItem = (r: ReviewItem) => !!(r.result_ref || {}).auto_rule;
     const isMergeTrace = (r: ReviewItem) => r.item_type === 'entity_merge'
         && !!(r.result_ref || {}).merged_ids;
-    const canUndo = (r: ReviewItem) => viewMode === 'auto' && (
+    const canUndo = (r: ReviewItem) => viewMode === 'auto' && r.status !== 'rejected' && (
         (r.item_type === 'entity_merge'
             && Number((r.result_ref || {}).canonical_id || (r.payload || {}).canonical_id)
             && (((r.result_ref || {}).merged_ids || (r.payload || {}).duplicate_ids || []).length > 0))
@@ -242,7 +242,7 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
         },
         {
             title: '类型', dataIndex: 'item_type', key: 'item_type', width: 110,
-            render: (t: string) => TYPE_LABEL[t] || t,
+            render: (t: string, r) => r.payload?.cq_repair ? 'CQ 补抽' : TYPE_LABEL[t] || t,
         },
         {
             title: '摘要', key: 'summary', ellipsis: true,
@@ -260,6 +260,7 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
             title: '处理方式', key: 'auto_rule', width: 130,
             render: (_: any, r: ReviewItem) => {
                 const rule = (r.result_ref || {}).auto_rule || '';
+                if (r.status === 'rejected') return <Tag>{r.item_type === 'entity_merge' ? '保持独立' : '未采纳'}</Tag>;
                 if (String(rule).startsWith('axiom')) {
                     return (r.result_ref || {}).rolled_back
                         ? <Tag color="red">已自动撤回（引发矛盾）</Tag>
@@ -298,7 +299,7 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
         <div>
             <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
                 <Text type="secondary" className="text-xs">
-                    全部结果均由大模型裁决并留痕；此处可查看明细，误判可撤销
+                    CQ 补抽候选须人工核对原文。请先通过实体，再审核关联关系。
                 </Text>
                 <Space wrap>
                     {viewMode === 'all' && (
@@ -378,7 +379,7 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
                 footer={
                     detail && canDecide && (detail.status === 'pending' || detail.status === 'claimed') ? (
                         <Space className="w-full justify-end">
-                            <Button onClick={() => {
+                            <Button disabled={!!detail.payload?.cq_repair} onClick={() => {
                                 setEditText(JSON.stringify(detail.payload, null, 2));
                                 setEditOpen(true);
                             }} icon={<EditOutlined />}>编辑后通过</Button>
@@ -405,6 +406,17 @@ const ProjectReviewsTab: React.FC<Props> = ({ projectId }) => {
                             {isAutoItem(detail) && <Tag color="geekblue">AI 结果审查</Tag>}
                             {detail.decided_at && <Text type="secondary" className="text-xs">裁决于 {detail.decided_at.slice(0, 19)}</Text>}
                         </Space>
+                        {detail.payload?.cq_repair && (
+                            <div className="rounded border border-blue-100 bg-blue-50 p-3 text-sm">
+                                <strong>{detail.payload.predicate
+                                    ? [detail.payload.subject_label, detail.payload.predicate, detail.payload.object_label].join(' → ')
+                                    : [detail.payload.class_label, detail.payload.label].join(' · ')}</strong>
+                                <p>文档 {detail.payload.source_document_id} · 切片 {detail.payload.chunk_index}</p>
+                                <blockquote className="max-h-36 overflow-auto whitespace-pre-wrap">{detail.payload.evidence}</blockquote>
+                                {detail.result_ref?.cq_recheck && <p>原 CQ 复验{detail.result_ref.cq_recheck.answerable
+                                    ? '通过' : '仍有缺口：' + detail.result_ref.cq_recheck.missing}</p>}
+                            </div>
+                        )}
                         {detail.reason && <div className="text-gray-700 text-sm">{detail.reason}</div>}
                         {detail.suggested_action && (
                             <div className="p-2 bg-blue-50 border border-blue-100 rounded">

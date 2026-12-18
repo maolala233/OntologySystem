@@ -10,7 +10,7 @@ import uuid
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 
-from app.core.deps import get_current_user, get_db, require_project_role
+from app.core.deps import get_current_user, get_db, require_module, require_project_role
 from app.core.exceptions import NotFoundError
 from app.data_ontology import config
 from app.data_ontology.llm import build_project_llm
@@ -18,7 +18,8 @@ from app.data_ontology.models import DataCatalogTable, DataOntologyVersion, SemT
 from app.data_ontology.service import DataOntologyError, DataOntologyService
 from app.infrastructure.database import Project, User
 
-router = APIRouter(prefix="/api/data-ontology", tags=["data-ontology"])
+router = APIRouter(prefix="/api/data-ontology", tags=["data-ontology"],
+                   dependencies=[Depends(require_module("data_ontology"))])
 
 logger = logging.getLogger(__name__)
 

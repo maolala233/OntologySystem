@@ -72,13 +72,12 @@ def _stats(db: Session, project_id: int, schema: dict) -> dict:
                  if isinstance(c, dict) and str(c.get("label") or "").strip()])
     n_sub = sum(1 for c in (schema.get("classes") or [])
                 if isinstance(c, dict) and (c.get("parent_classes") or []))
-    n_inst = (db.query(sa_func.count(Entity.id))
-              .filter(Entity.project_id == project_id, Entity.is_class_node.is_(False)).scalar() or 0)
+
     n_rel = (db.query(sa_func.count(Relation.id))
              .filter(Relation.project_id == project_id).scalar() or 0)
-    inst_classes = (db.query(sa_func.count(sa_func.distinct(Entity.class_label)))
+    n_inst, inst_classes = (db.query(sa_func.count(Entity.id), sa_func.count(sa_func.distinct(Entity.class_label)))
                     .filter(Entity.project_id == project_id,
-                            Entity.is_class_node.is_(False)).scalar() or 0)
+                            Entity.is_class_node.is_(False)).one())
     return {"classes": n_cls, "hierarchy": n_sub, "instances": n_inst,
             "relations": n_rel, "inst_classes": inst_classes}
 
@@ -116,6 +115,10 @@ def generate_build_report(db: Session, project_id: int,
                      f"关系 **{st['relations']}**", ""]
 
     stats = proj[2] if isinstance(proj[2], dict) else {}
+    if stats.get("identity_conflicts"):
+        lines += [f"同名冲突 {stats['identity_conflicts']} 组，暂缓 {stats.get('ambiguous_edges', 0)} 条端点不明确的关系。", ""]
+    if "identity_groups" in stats:
+        lines += [f"实例身份候选 {stats['identity_groups']} 组，待核实，未计入事实关系。", ""]
     if stats:
         lines += [f"文本补抽窗口 {stats.get('windows', 0)} 个，失败 {stats.get('failed', 0)} 个。"
                   f"新增候选实体 {stats.get('added_entities', 0)} 个，候选关系 {stats.get('added_relations', 0)} 条。"
@@ -138,7 +141,9 @@ def generate_build_report(db: Session, project_id: int,
             mark = "✅" if r.get("answerable") else "⚠️"
             mode = r.get("mode") or "retrieval"
             mode_txt = "SPARQL 实查" if mode.startswith("sparql") else "检索"
-            if r.get("judged"):
+            if mode == "expected_path":
+                mode_txt = "有向路径验收"
+            elif r.get("judged"):
                 mode_txt += "，已复核"
             elif r.get("judged") is False:
                 mode_txt += "，未复核"

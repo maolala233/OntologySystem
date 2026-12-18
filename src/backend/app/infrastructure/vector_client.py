@@ -366,21 +366,25 @@ class VectorStoreManager:
             logger.warning(f"集合创建/加载失败：{e}")
             return None
 
-    def get_embedding(self, text: str) -> List[float]:
+    def get_embedding(self, text: str, timeout: float | None = None) -> List[float]:
         """
         获取文本的 Embedding 向量，支持 OpenAI 标准格式和自定义格式。
         
         兼容的响应格式：
         1. OpenAI 标准格式：{"data": [{"embedding": [...]}]}
         2. 其他响应格式
+        timeout（秒）用于智能体交互式检索快速失败，缺省沿用 15s/30s。
         """
         try:
             text = text.replace("\n", " ")
             
             # 首先尝试使用 OpenAI SDK
             try:
-                resp = self.client.embeddings.create(input=[text], model=self.emb_model,
-                                                     timeout=15.0)
+                client = self.client
+                if timeout is not None:
+                    client = client.with_options(timeout=timeout, max_retries=0)
+                resp = client.embeddings.create(input=[text], model=self.emb_model,
+                                                timeout=timeout or 15.0)
                 
                 # 尝试标准 OpenAI 格式
                 if hasattr(resp, 'data') and resp.data and len(resp.data) > 0:
@@ -399,7 +403,7 @@ class VectorStoreManager:
             except Exception as sdk_error:
                 # OpenAI SDK 调用失败，使用 requests 直接调用
                 logger.debug(f"OpenAI SDK 调用失败，尝试使用 requests: {sdk_error}")
-                embedding = self._get_embedding_by_requests(text)
+                embedding = self._get_embedding_by_requests(text, timeout=timeout)
                 if embedding and len(embedding) > 0:
                     return embedding
             
@@ -475,7 +479,7 @@ class VectorStoreManager:
         
         return []
     
-    def _get_embedding_by_requests(self, text: str) -> List[float]:
+    def _get_embedding_by_requests(self, text: str, timeout: float | None = None) -> List[float]:
         """
         使用 requests 直接调用 Embedding API，绕过 OpenAI SDK。
         用于兼容非标准 OpenAI API 格式的服务（如仓颉平台）。
@@ -503,7 +507,7 @@ class VectorStoreManager:
             f"{self.embedding_base_url}/embeddings",
             headers=headers,
             json=payload,
-            timeout=30.0
+            timeout=timeout or 30.0
         )
         response.raise_for_status()
         result = response.json()
@@ -799,6 +803,7 @@ class VectorStoreManager:
         query_text: str, 
         expr: str,
         top_k: int = 5,
+        timeout: float | None = None,
     ):
         """
         使用表达式搜索向量库，支持复杂的过滤条件。
@@ -823,7 +828,7 @@ class VectorStoreManager:
         
         logger.info(f"[search_with_expr] 使用表达式：{expr}")
         
-        query_vec = self.get_embedding(query_text)
+        query_vec = self.get_embedding(query_text, timeout=timeout)
         search_params = {"metric_type": "COSINE", "params": {"nprobe": 10}}
         
         # 使用 expr 参数进行过滤

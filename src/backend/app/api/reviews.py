@@ -32,7 +32,7 @@ def _reviewable_projects(db: Session, viewable_ids: list[int] | None) -> list[di
            .join(Project, ReviewItem.project_id == Project.id).distinct())
     if viewable_ids is not None:
         q = q.filter(ReviewItem.project_id.in_(viewable_ids or [-1]))
-    names = _project_name_map(db)
+    names = dict(db.query(Project.id, Project.name).filter(Project.id == project_id).all())
     return [{"id": pid, "name": names.get(pid)} for pid in sorted(r[0] for r in q.all())]
 
 
@@ -81,6 +81,7 @@ def list_project_reviews(project_id: int,
                          priority: str | None = Query(None),
                          limit: int = Query(200, ge=1, le=2000),
                          offset: int = Query(0, ge=0),
+                         auto_only: bool = False,
                          current_user: User = Depends(get_current_user),
                          db: Session = Depends(get_db)):
     """项目内审核队列（03 §10）。limit/offset 分页，total 为真实总数（不随 limit 截断）。"""
@@ -99,6 +100,12 @@ def list_project_reviews(project_id: int,
         # 逗号多值（与 status/type 口径一致；审核两区视图 critical,high / medium,low 用）
         prios = [p for p in priority.split(",") if p]
         q = q.filter(ReviewItem.priority.in_(prios))
+    if auto_only:
+        from sqlalchemy import and_, or_
+        q = q.filter(ReviewItem.status.in_(("approved", "edited", "rejected")),
+                     or_(ReviewItem.result_ref["auto_rule"].as_string() != "",
+                         and_(ReviewItem.item_type == "entity_merge",
+                              ReviewItem.result_ref["merged_ids"].as_string().isnot(None))))
     total = q.count()
     rows = q.order_by(ReviewItem.priority.desc(), ReviewItem.id).offset(offset).limit(limit).all()
     names = _project_name_map(db)

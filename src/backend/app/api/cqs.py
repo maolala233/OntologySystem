@@ -119,6 +119,39 @@ def evaluate_cqs(project_id: int, db: Session = Depends(get_db),
     return cq_service.serialize_evaluation(ev)
 
 
+@router.post("/{project_id}/cqs/repair")
+def repair_cq_gaps(project_id: int, body: dict,
+                   db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    """定向补抽（指南 P1-1）：默认 dry-run；reextract 需 CQ_REPAIR_ALLOW_REEXTRACT=1。"""
+    require_project_role(project_id, "editor", user, db)
+    _proj_or_404(db, project_id)
+    # 只接受当前项目最新评测签发的计划，客户端不指定文档或分块。
+    latest = (db.query(CqEvaluation).filter_by(project_id=project_id)
+              .order_by(CqEvaluation.id.desc()).first())
+    cq_id = body.get("cq_id")
+    plan = next((r.get("repair_plan") for r in (latest.results or [])
+                 if r.get("cq_id") == cq_id and not r.get("answerable")), None) if latest else None
+    if type(cq_id) is not int or not plan or body.get("evaluation_id") != latest.id:
+        raise APIError("未找到有效补抽计划，请重新评测", code="CQ_REPAIR_PLAN_REQUIRED",
+                       http_status=409)
+    mode = str((body or {}).get("mode") or "dry_run")
+    from app.services.cq_repair import execute_repair_plan
+
+    try:
+        result = execute_repair_plan(db, project_id, {**plan, "cq_id": cq_id}, mode=mode)
+    except ValueError as exc:
+        raise APIError(str(exc), code="CQ_REPAIR_BAD_MODE", http_status=400)
+    log_action(db, user.id, "cq.repair", "project", str(project_id),
+               {"mode": mode, "chunks": len(result.get("chunks") or []),
+                "recovered": result.get("recovered_count"),
+                "persisted": result.get("persisted"),
+                "staged": result.get("staged_created"),
+                "refused": bool(result.get("refused"))})
+    db.commit()
+    return result
+
+
 @router.get("/{project_id}/cqs/coverage")
 def cq_coverage(project_id: int, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):

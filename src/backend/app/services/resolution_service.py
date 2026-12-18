@@ -12,7 +12,7 @@ from app.adapters.conflicts import ConflictType, detect_conflicts
 from app.adapters.resolution import (
     AUTO_MERGE_THRESHOLD,
     MANUAL_REVIEW_THRESHOLD,
-    DuplicateCluster,
+    normalize_label,
     detect_duplicates,
     merge_entities,
 )
@@ -41,6 +41,13 @@ def load_active_entities(db: Session, project_id: int, scope: str = "all") -> li
     )
     if scope and scope.startswith("class:"):
         q = q.filter(Entity.class_label == scope.split(":", 1)[1])
+    # Keep source records for explicitly keyed classes. A mapping joins them
+    # without deleting source-specific properties, relations or citations.
+    from app.adapters.object_identity import policies
+    classes = db.query(Project.graph_data["schema"]["classes"]).filter(Project.id == project_id).scalar()
+    keyed = policies({"classes": classes})
+    if keyed:
+        q = q.filter(~Entity.class_label.in_(list(keyed)))
     return q.all()
 
 
@@ -97,6 +104,8 @@ def _prop_key_merge(db: Session, project_id: int, ents: list) -> tuple[int, int]
     """
     import re as _re
 
+    from app.adapters.shared_paths import conflicting_keys
+
     key_re = _re.compile(r"(编码|代码|编号)$")
     groups: dict[tuple[str, str], list] = {}
     for e in ents:
@@ -109,7 +118,9 @@ def _prop_key_merge(db: Session, project_id: int, ents: list) -> tuple[int, int]
     merged = migrated = 0
     specs: list[tuple[int, list[int]]] = []
     for _key, members in groups.items():
-        if len(members) < 2:
+        if len(members) < 2 or conflicting_keys(m.props for m in members):
+            continue
+        if any(sum(bool(key_re.search(str(k))) for k in m.props) > 1 for m in members):
             continue
         # 规范实体：属性最丰富者优先（结构化文档产出的实体通常属性最全）
         members.sort(key=lambda e: (-len(e.props or {}), e.id))
@@ -125,13 +136,13 @@ def _prop_key_merge(db: Session, project_id: int, ents: list) -> tuple[int, int]
     return merged, migrated, specs
 
 
-def _class_family_subclass_edges(db: Session, project_id: int) -> int:
+def _class_family_subclass_edges(db: Session, project_id: int) -> tuple[int, list[tuple[str, str]]]:
     """类归一（346 修复，2026-11-18）：类名碎片化的确定性收编——类 B 的类名以
     类 A 的类名结尾（前端接口/BP接口/交互接口 之于 接口）且 A 更短 → B ⊑ A
     子类边落行表（SUBCLASS_OF，is_class_edge）。命名约定下"XX接口"必是接口的
     下位类；接口输入字段/接口输出项不以"接口"结尾，天然排除。只加边不删类
     不改名（零破坏、可逆；计数口径的运行时补偿在 QA 类族合并，此处补图结构）。
-    返回新增边数。"""
+    返回新增边数和需要核对的全部类族关系。"""
     classes = db.query(Entity).filter(
         Entity.project_id == project_id,
         Entity.is_class_node.is_(True),
@@ -158,13 +169,16 @@ def _class_family_subclass_edges(db: Session, project_id: int) -> int:
         for label_b, b in repr_by_label.items():
             if label_a == label_b or len(label_b) <= len(label_a):
                 continue
-            if not label_b.endswith(label_a) or (b.id, a.id) in existing:
+            if not label_b.endswith(label_a):
+                continue
+            # A failed legacy write may have committed the row but not the canvas.
+            pairs.append((label_b, label_a))
+            if (b.id, a.id) in existing:
                 continue
             db.add(Relation(project_id=project_id, subject_id=b.id,
                             predicate="SUBCLASS_OF", object_id=a.id,
                             is_class_edge=True, status="auto", confidence=0.9))
             existing.add((b.id, a.id))
-            pairs.append((label_b, label_a))
             added += 1
     return added, pairs
 
@@ -186,9 +200,12 @@ def _sync_resolution_to_blob(db: Session, project_id: int,
     2. 类族子类边（subclass_pairs: (子类label, 父类label)）追加 SUBCLASS_OF 边。
     返回处理的合并节点数；写后调用方需 flag_modified(graph_data)。
     """
-    from app.services.graph_rows import entity_uri
+    if not merge_specs and not subclass_pairs:
+        return 0
+    from app.services.graph_rows import _edge_relation, _is_class_node
 
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    proj = (db.query(Project).filter(Project.id == project_id)
+            .populate_existing().with_for_update().first())
     gd = proj.graph_data if proj is not None and isinstance(proj.graph_data, dict) else None
     if gd is None:
         return 0
@@ -199,15 +216,13 @@ def _sync_resolution_to_blob(db: Session, project_id: int,
     # 逐环节收集传入——旧实现扫描 status='merged' 全部行，行表 id 在多次图写入
     # 重建间漂移，链路落到回收后的任意实体 → blob 手术误删活跃节点（126 个）。
     merge_specs = merge_specs or []
-    if not merge_specs and not subclass_pairs:
-        return 0
-    repr_uri: dict[str, str] = {}  # (dup_label, dup_class) → (canon_label, canon_class)
+    repr_uri: dict[tuple[str, str], tuple[str, str]] = {}  # (dup_label, dup_class) → (canon_label, canon_class)
     for canon_lbl, canon_cls, dups in merge_specs:
         for d_lbl, d_cls in dups or []:
             repr_uri[(d_lbl, d_cls)] = (canon_lbl, canon_cls)
 
-    node_by_bid = {str(n.get("id")): n for n in nodes if n.get("id")}
-    inst = [n for n in nodes if (n.get("data") or {}).get("type") == "owl:NamedIndividual"]
+    node_by_bid = {str(n.get("id")): n for n in nodes if n.get("id")} if merge_specs else {}
+    inst = [n for n in nodes if (n.get("data") or {}).get("type") == "owl:NamedIndividual"] if merge_specs else []
 
     def _props_merge(dst: dict, src: dict) -> None:
         d = dst.setdefault("data", {})
@@ -270,37 +285,48 @@ def _sync_resolution_to_blob(db: Session, project_id: int,
             new_edges.append(e)
         gd["edges"] = new_edges
 
-    # 类族子类边追加（blob 层）
-    added_cls = 0
+    # Class IDs must come from class nodes, never from the instance label map.
+    class_ids = {}
     if subclass_pairs:
-        existing_cls = {(str(e.get("source")), str(e.get("target")))
-                        for e in (gd.get("edges") or [])
-                        if isinstance(e.get("data"), dict)
-                        and (e["data"].get("relation") or e.get("label")) == "SUBCLASS_OF"}
-        for child_lbl, parent_lbl in subclass_pairs:
-            rows_ = db.query(Entity).filter(
-                Entity.project_id == project_id,
-                Entity.is_class_node.is_(True),
-                Entity.label.in_([child_lbl, parent_lbl])).all()
-            by_lbl: dict[str, Entity] = {}
-            for c in rows_:
-                if c.label not in by_lbl or c.id < by_lbl[c.label].id:
-                    by_lbl[c.label] = c
-            # (label, class) 稳定键查 blob 节点 id（bid_by_uri 已随 uri 体系移除）
-            cb = lc_bid.get((by_lbl[child_lbl].label, by_lbl[child_lbl].class_label))
-            pb = lc_bid.get((by_lbl[parent_lbl].label, by_lbl[parent_lbl].class_label))
-            if not cb or not pb or cb == pb or (cb, pb) in existing_cls:
-                continue
-            gd.setdefault("edges", []).append({
-                "source": cb, "target": pb, "label": "SUBCLASS_OF",
-                "data": {"relation": "SUBCLASS_OF", "confidence": 0.9,
-                         "source": "类族归一（消解阶段确定性收编）"}})
-            existing_cls.add((cb, pb))
-            added_cls += 1
-    from sqlalchemy.orm.attributes import flag_modified as _fm
+        for node in nodes:
+            if _is_class_node(node) and node.get("id"):
+                class_ids.setdefault((node.get("data") or {}).get("label"), str(node["id"]))
+    existing = {(str(e.get("source")), str(e.get("target"))) for e in edges
+                if _edge_relation(e) == "SUBCLASS_OF"} if subclass_pairs else set()
+    pending = []
+    for child, parent in subclass_pairs:
+        cb, pb = class_ids.get(child), class_ids.get(parent)
+        if not cb or not pb or cb == pb or (cb, pb) in existing:
+            continue
+        pending.append({"source": cb, "target": pb, "label": "SUBCLASS_OF",
+                        "data": {"relation": "SUBCLASS_OF", "confidence": 0.9,
+                                 "source": "类族归一（消解阶段确定性收编）"}})
+        existing.add((cb, pb))
+    if not removed and not pending:
+        return 0
+    if not removed and db.get_bind().dialect.name == "mysql" and isinstance(gd.get("edges"), list):
+        # Row edges already exist in this transaction. Append only the delta,
+        # avoiding another full upload and a destructive graph-rows rebuild.
+        import json
+        from sqlalchemy import func, update
+        from app.infrastructure.database import OutboxEvent
 
-    _fm(proj, "graph_data")
-    return len(removed) + added_cls
+        args = []
+        for edge in pending:
+            args.extend(("$.edges", func.json_extract(json.dumps(edge, ensure_ascii=False), "$")))
+        db.flush()
+        db.execute(update(Project).where(Project.id == project_id).values(
+            graph_data=func.json_array_append(Project.graph_data, *args)
+        ).execution_options(synchronize_session=False))
+        db.expire(proj, ["graph_data"])
+        db.add(OutboxEvent(aggregate_type="project", aggregate_id=project_id,
+                           event_type="project.graph_rebuilt", payload={"project_id": project_id}))
+    else:
+        from sqlalchemy.orm.attributes import flag_modified
+        gd.setdefault("edges", []).extend(pending)
+        flag_modified(proj, "graph_data")
+    return len(removed) + len(pending)
+
 
 
 
@@ -347,7 +373,7 @@ def run_resolution(project_id: int, scope: str = "all",
             # 护栏后无合法桥接场景；混合文档误配 C250405Y→信用保障措施 事故层），
             # 不再调用 _label_prop_bridge_merge
         _prog("load", {"entities_scanned": len(ents)})
-        if len(ents) < 2:
+        if len(ents) < 2 and not merge_specs:
             _prog("detect", {"clusters_total": 0})
             _prog("merge", {"auto_merged": 0, "review_created": 0})
             return {"clusters_total": 0, "auto_merged": 0, "review_created": 0,
@@ -372,26 +398,25 @@ def run_resolution(project_id: int, scope: str = "all",
             merge_specs.append((c.canonical_label, c.class_label, dups_lc))
             relations_migrated += res.relations_migrated
             auto_merged += 1
-        for c in clusters:
-            if not c.needs_review:
+        review_clusters = [c for c in clusters if c.needs_review]
+        pending = _pending_merge_keys(db, project_id) if review_clusters else set()
+        members = {e.id: e for e in ents} if review_clusters else {}
+        from app.adapters.shared_paths import conflicting_keys
+        for c in review_clusters:
+            key = _merge_key(c.class_label, c.member_labels)
+            if key in pending:
                 continue
-            if _pending_merge_item_exists(db, project_id, c):
-                continue
-            # 成员类映射（AI 复核素材）：跨类同名项 LLM 判定需要看各类语义
-            member_classes = {}
-            try:
-                _mrows = (db.query(Entity.label, Entity.class_label)
-                          .filter(Entity.id.in_(c.member_ids)).all())
-                member_classes = [{"label": lbl, "class": cl} for lbl, cl in _mrows]
-            except Exception:  # noqa: BLE001 —— 素材缺失不阻断项创建
-                member_classes = {}
+            pending.add(key)
+            rows = [members[i] for i in c.member_ids if i in members]
+            member_classes = [{"label": e.label, "class": e.class_label} for e in rows]
+            conflicts = conflicting_keys(e.props for e in rows)
             db.add(ReviewItem(
                 project_id=project_id,
                 item_type="entity_merge",
                 payload={"cluster": c.model_dump(),
-                         "layer": c.layer, "member_classes": member_classes},
+                         "layer": c.layer, "member_classes": member_classes, "identity_conflicts": conflicts},
                 reason=f"相似度 {c.similarity} 落在人工复核区间（{c.layer} 层）",
-                priority="medium",
+                priority="high" if conflicts else "medium",
                 status="pending",
                 suggested_action={"action": "merge", "canonical_id": c.canonical_id,
                                   "duplicate_ids": [i for i in c.member_ids
@@ -402,25 +427,17 @@ def run_resolution(project_id: int, scope: str = "all",
                         "review_created": review_created,
                         "relations_migrated": relations_migrated})
         subclass_added, subclass_pairs = _class_family_subclass_edges(db, project_id)
-        db.commit()
-        # M4 blob 收敛（346 修复）：合并/类边回写 graph_data——行表是 blob 的投影，
-        # 不回写则任何后续 blob 写入（公理申报写 schema 等）触发行表重建时会把
-        # 合并冲掉。放主事务提交后的独立短事务：监听器在另会话重建行表，与主事务
-        # 未释放的行锁串行冲突会锁等待超时（1205，346 实测）。
-        blob_n = 0
+        # Full ORM graph changes rebuild rows in another session. Release row
+        # locks first only for this path. Class-only writes stay atomic.
+        if merge_specs or db.get_bind().dialect.name != "mysql":
+            db.commit()
         try:
             blob_n = _sync_resolution_to_blob(db, project_id, subclass_pairs,
                                               merge_specs=merge_specs)
-            try:
-                band_n = _link_band_table_parents(db, project_id)
-                if band_n:
-                    logger.info(f"[resolution] 带表父子挂接：新增 {band_n} 条包含边")
-            except Exception as _e:
-                logger.warning(f"[resolution] 带表父子挂接失败（跳过）: {_e}")
-            db.commit()  # 触发 after_flush 监听器：行表按新 blob 重建 + outbox 事件
-        except Exception as e:  # noqa: BLE001 —— 收敛失败行表仍是合并态，可对账重放
+            db.commit()
+        except Exception:
             db.rollback()
-            logger.warning(f"[resolution] blob 收敛失败（行表保持已合并态）: {e}")
+            raise
         if blob_n:
             logger.info(f"[resolution] blob 收敛完成：{blob_n} 个节点合并/类边回写 graph_data")
         return {"clusters_total": len(clusters), "auto_merged": auto_merged,
@@ -444,27 +461,19 @@ def run_resolution(project_id: int, scope: str = "all",
             db.close()
 
 
-def _pending_merge_item_exists(db: Session, project_id: int, cluster: DuplicateCluster) -> bool:
-    """同聚类（成员标签集合一致）的待审项已存在 → 不重复生成。
+def _merge_key(cls, labels):
+    return normalize_label(cls), tuple(sorted(normalize_label(str(label)) for label in labels))
 
-    按成员**归一化标签**比对而不是 member_ids：graph_data 每次写入都会触发
-    行表监听器删重建（id 全换），按 id 去重必然失效 → 每轮重抽/重扫都堆一条
-    重复聚类项（项目 245 实测 #592/#644 同簇两条）。
-    """
-    from app.adapters.resolution import normalize_label
 
-    rows = db.query(ReviewItem).filter(
-        ReviewItem.project_id == project_id,
-        ReviewItem.item_type == "entity_merge",
-        ReviewItem.status == "pending",
-    ).all()
-    want = {normalize_label(str(lb)) for lb in (cluster.member_labels or [])}
-    for r in rows:
-        got = {normalize_label(str(lb)) for lb in
-               ((r.payload or {}).get("cluster", {}).get("member_labels") or [])}
-        if got and got == want:
-            return True
-    return False
+def _pending_merge_keys(db, project_id):
+    """One project scan per run. Row IDs can change after a rebuild."""
+    pending = set()
+    for (payload,) in db.query(ReviewItem.payload).filter_by(
+            project_id=project_id, item_type="entity_merge", status="pending"):
+        c = (payload or {}).get("cluster") or {}
+        if c.get("member_labels"):
+            pending.add(_merge_key(c.get("class_label"), c["member_labels"]))
+    return pending
 
 
 def run_conflict_detection(project_id: int, db: Optional[Session] = None,
@@ -482,20 +491,19 @@ def run_conflict_detection(project_id: int, db: Optional[Session] = None,
             Entity.is_class_node.is_(False),
             Entity.status != "merged",
         ).all()
-        rels = db.query(Relation).filter(Relation.project_id == project_id).all()
+        rels = db.query(Relation.subject_id, Relation.predicate, Relation.object_id).filter(Relation.project_id == project_id)
         # 行表 relation 无 label 列：用全量实体索引（含类节点/已合并）富化主客体标签，
         # 否则按客体聚合的检测（RELATIONSHIP/AXIOM 函数性、基数）全部空转
         entity_index = {e.id: {"uri": str(e.uri or ""), "label": e.label or "",
                                "class_label": e.class_label or ""}
-                        for e in db.query(Entity).filter(Entity.project_id == project_id).all()}
+                        for e in db.query(Entity.id, Entity.uri, Entity.label, Entity.class_label).filter(Entity.project_id == project_id)}
         rel_dicts = [{"subject_id": r.subject_id, "predicate": r.predicate,
                       "object_id": r.object_id,
                       "subject_label": (entity_index.get(r.subject_id) or {}).get("label", ""),
                       "object_label": (entity_index.get(r.object_id) or {}).get("label", "")}
                      for r in rels]
         object_properties = {}
-        proj = db.query(Project).filter(Project.id == project_id).first()
-        schema = (proj.graph_data or {}).get("schema") if proj else None
+        schema = db.query(Project.graph_data["schema"]).filter(Project.id == project_id).scalar()
         if isinstance(schema, dict):
             object_properties = {op.get("label"): op for op in
                                  (schema.get("object_properties") or [])
@@ -553,7 +561,7 @@ def run_conflict_detection(project_id: int, db: Optional[Session] = None,
         db.commit()
         _prog("materialize", {"detected": len(records), "review_created": created})
         return {"detected": len(records), "review_created": created, "deduped": skipped,
-                "entities_scanned": len(ents), "relations_scanned": len(rels)}
+                "entities_scanned": len(ents), "relations_scanned": len(rel_dicts)}
     except Exception:
         if own:
             db.rollback()

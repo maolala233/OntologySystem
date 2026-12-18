@@ -381,7 +381,7 @@ def cq_eval_fingerprint(db: Session, project_id: int) -> str:
                            .filter_by(project_id=project_id).one()),
         "schema": schema,
         "cqs": [[c.id, c.question, c.answer_criteria, c.sparql] for c in cqs],
-        "judge": "llm_answer_v9",
+        "judge": "llm_answer_v13_shared_exact",
     }
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
                           .encode("utf-8")).hexdigest()
@@ -422,13 +422,26 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
     cqs = list_cqs(db, project_id, enabled_only=True)
     if not cqs:
         return None
-    # 持有同一项目的强引用，让各题的 Session.get 共享一次图数据读取。
-    project = None
     _retrieve = retrieve_fn or default_retrieve
     results: list[dict] = []
     n_sparql = 0
     sparql_state: dict = {"busy": False}
+    from app.services.cq_acceptance import assess, criterion, repair_plan
+    from app.adapters.graph_paths import project_path_index
     for cq in cqs:
+        spec = criterion(cq.answer_criteria)
+        if spec is not None:
+            index = project_path_index(db, RetrievalQuery(project_id=project_id, question=cq.question), force=True)
+            spec_kind = ("shared" if isinstance(spec, dict) and "expected_shared" in spec
+                         else "path")
+            assessed = assess(index, spec, question=cq.question)
+            plan = repair_plan(index, spec, assessed)
+            if plan:
+                assessed["repair_plan"] = plan
+            results.append(dict(cq_id=cq.id, question=cq.question, mode="expected_path",
+                                spec_kind=spec_kind, judged=True,
+                                criteria=cq.answer_criteria, **assessed))
+            continue
         tpl = (getattr(cq, "sparql", None) or "").strip()
         executed = False
         if tpl and not sparql_state["busy"]:
@@ -459,8 +472,6 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
         if executed:
             continue
         try:
-            if project is None and retrieve_fn is None:
-                project = db.get(Project, project_id)
             sources = _retrieve(RetrievalQuery(
                 project_id=project_id, question=cq.question,
                 top_k=30, use_graph=True, use_inferred=False), db=db) or []
@@ -473,7 +484,8 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
         for s in sources:
             doc = getattr(s, "source_document_id", None)
             quote = getattr(s, "quote", None)
-            if doc or (quote and str(quote).strip()):
+            if (quote and str(quote).strip() and getattr(s, "predicate", "") not in ("直接关系核对", "路径核对", "共享资源候选")
+                    and getattr(s, "evidence_kind", "") != "inference"):
                 evidence += 1
             txt = str(getattr(s, "text", "") or quote or "").strip().replace("\n", " ")
             if txt:
@@ -481,24 +493,38 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
         coverage = round(evidence / n, 3) if n else 0.0
         results.append({
             "cq_id": cq.id, "question": cq.question,
-            "mode": "retrieval", "answerable": n >= ANSWERABLE_MIN_SOURCES,
+            "mode": "retrieval", "answerable": evidence >= ANSWERABLE_MIN_SOURCES,
             "source_count": n, "coverage": coverage,
+            "_has_paths": any(getattr(s, "path_chunks", None) for s in sources),
             "_evidence": "\n---\n".join(_ev_parts[:16])[:CQ_JUDGE_EVIDENCE_CHARS],
         })
     # ── 「答对答全」复核（并发 LLM；失败回落确定性口径）──
-    if llm_judge and results:
+    pending = [r for r in results if r["mode"] != "expected_path"]
+    if llm_judge and pending:
         # 检索证据可能漏掉长表格：按问题关键词回捞原文切片，确定性补充
-        cache = {"schema": (project.graph_data or {}).get("schema") or {}} if project else {}
-        for r in results:
-            _kw = _keyword_chunk_evidence(db, project_id, str(r.get("question") or ""), cache=cache)
-            if _kw:
-                r["_evidence"] = (_kw + "\n---\n" + str(r.get("_evidence") or ""))[:CQ_JUDGE_EVIDENCE_CHARS]
+        cache = {}
+        from app.adapters.graph_paths import path_sources
+
+        for r in pending:
+            prior = str(r.get("_evidence") or "")
+            has_paths = r.get("_has_paths")
+            if r.get("mode") == "sparql" and retrieve_fn is None:
+                paths = path_sources(db, RetrievalQuery(project_id=project_id, question=r["question"]))
+                prior = "\n".join([s.quote for s in paths] + [prior])
+                has_paths = bool(paths)
+            # Keep directed paths ahead of long JSON snippets. A partial first
+            # chunk must not displace a complete multi-hop result.
+            if has_paths:
+                r["_evidence"] = prior[:CQ_JUDGE_EVIDENCE_CHARS]
+            else:
+                _kw = _keyword_chunk_evidence(db, project_id, str(r.get("question") or ""), cache=cache)
+                r["_evidence"] = "\n---\n".join(filter(None, (_kw, prior)))[:CQ_JUDGE_EVIDENCE_CHARS]
         _llm = _build_cq_llm(db, project_id)
         _verdicts = _judge_cq_answers(
-            _llm, [c for c in cqs if int(c.id) in {int(r["cq_id"]) for r in results}],
-            {int(r["cq_id"]): str(r.get("_evidence") or "") for r in results})
+            _llm, [c for c in cqs if int(c.id) in {int(r["cq_id"]) for r in pending}],
+            {int(r["cq_id"]): str(r.get("_evidence") or "") for r in pending})
         _by_id = {int(c.id): c for c in cqs}
-        for r in results:
+        for r in pending:
             v = _verdicts.get(int(r["cq_id"]))
             if not v:
                 r["judged"] = False
@@ -514,6 +540,7 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
             r["mode"] = f"{r.get('mode') or 'retrieval'}+llm"
     for r in results:
         r.pop("_evidence", None)
+        r.pop("_has_paths", None)
     answerable = sum(1 for r in results if r["answerable"])
     rate = round(sum(r["coverage"] for r in results) / len(results), 3) if results else 0.0
     row = CqEvaluation(
@@ -947,8 +974,10 @@ def repair_questions(db: Session, project_id: int) -> list[dict]:
               if isinstance(r, dict) and r.get("answerable") is False}
     focus = []
     for q in list_cqs(db, project_id, enabled_only=True):
+        from app.services.cq_acceptance import criterion
+        structured = criterion(q.answer_criteria) is not None
         key = (q.id, q.question)
         focus.append({"question": q.question[:320], "failed": key in failed,
-                      "criteria": (q.answer_criteria or "")[:200],
+                      "criteria": "" if structured else (q.answer_criteria or "")[:200],
                       "missing": failed.get(key, "")})
     return sorted(focus, key=lambda q: not q["failed"])[:32]

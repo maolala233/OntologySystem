@@ -39,7 +39,7 @@ def _members(raw, key, values):
     raise ValueError("无法定位原始数组")
 
 
-def _read_record(parts):
+def _read_record(parts, *, layered=False):
     meta = parts[0]["meta"]
     offset = meta["fragment_start"]
     starts = []
@@ -84,7 +84,12 @@ def _read_record(parts):
         uid = _field(item, "id", "key", "name")
         if not uid or uid in vertices:
             raise ValueError("节点标识缺失或重复")
-        cls = _field(item, "type", "class_label", "category", default="图节点")
+        # In layered graphs "type" can be the platform shared by an entire
+        # branch. category describes the actual vertex at this level.
+        if layered and "level" in item:
+            cls = _field(item, "class_label", "category", "type", default="图节点")
+        else:
+            cls = _field(item, "type", "class_label", "category", default="图节点")
         if len(cls) > 128:
             raise ValueError("节点类型过长")
         name = _field(item, "name", "label", default=uid)
@@ -96,6 +101,13 @@ def _read_record(parts):
         if src not in vertices or dst not in vertices:
             raise ValueError("存在未定义的边端点")
         pred = _field(edge, "predicate", "relation", "type", "label", default="连接")
+        if layered and pred == "连接" and not _field(edge, "predicate", "relation", "type", "label"):
+            a, b = vertices[src], vertices[dst]
+            if all("level" in n[2] and _field(n[2], "category") for n in (a, b)):
+                # Preserve direction without guessing "hosts", "calls" or transitivity.
+                qualified = f"{a[0]}连接{b[0]}"
+                if len(qualified) <= 128:
+                    pred = qualified
         if len(pred) > 128:
             raise ValueError("关系名过长")
         links.append((src, pred, dst, edge, anchor(span)))
@@ -125,15 +137,15 @@ class ExplicitGraphs:
         for c in chunks:
             meta = c["meta"]
             if meta.get("record_format") in {"graph", "incomplete"}:
-                groups[c["doc"], meta["record_start"]].append(c)
-        for (doc, offset), parts in groups.items():
+                groups[c.get("document_id"), c["doc"], meta["record_start"]].append(c)
+        for (doc_id, doc, offset), parts in groups.items():
             if cancel:
                 cancel()
             meta = parts[0]["meta"]
             try:
                 if meta["record_format"] == "incomplete":
                     raise ValueError("源数据不完整")
-                nodes, links = _read_record(parts)
+                nodes, links = _read_record(parts, layered=tbox is None or tbox.get("layered_graph", False))
             except (ValueError, RecursionError) as exc:
                 self.warnings.append(f"{doc} 字符 {offset}，跳过图记录：{exc}")
                 self.handled.update(p["index"] for p in parts)
@@ -182,7 +194,7 @@ class ExplicitGraphs:
                     qualifier = next(iter(context.values()), uid)
                     label = f"{name[:145]} [{qualifier[:96]}]"
                 if label.casefold() in self.labels:
-                    scope = json.dumps([doc, offset, uid], ensure_ascii=False)
+                    scope = json.dumps([doc_id, doc, offset, uid], ensure_ascii=False)
                     key = hashlib.sha256(scope.encode()).hexdigest()[:12]
                     label = f"{name[:235]} [{key}]"
                 self.labels.add(label.casefold())

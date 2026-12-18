@@ -29,6 +29,19 @@ export interface CqResultRow {
     criteria?: string;
     judged?: boolean;
     mode?: string;
+    /** 指南 P1-1 缺口分流：验收失败位置与建议动作 */
+    spec_kind?: 'path' | 'shared' | string;
+    gap?: string;
+    action?: string;
+    needs_rebuild?: boolean | null;
+    /** 定向补抽计划（P1-1）：实体与原文锚点，交补抽执行器消费 */
+    repair_plan?: {
+        gap?: string;
+        action?: string;
+        entities?: { id: number; name: string; kind: string; doc: number; chunk: number | null }[];
+        execute?: string;
+        note?: string;
+    } | null;
 }
 
 export interface CqEvaluationRow {
@@ -89,7 +102,40 @@ export const cqApi = {
         const response = await apiClient.get(`/api/projects/${projectId}/cqs/coverage`);
         return response.data;
     },
+
+    /** P1-1 定向补抽：默认 dry-run；reextract 需后端开关（只重抽不写库） */
+    repair: async (projectId: number, cqId: number, evaluationId: number,
+                   mode: 'dry_run' | 'reextract' | 'apply' = 'dry_run'): Promise<CqRepairResult> => {
+        const response = await apiClient.post(`/api/projects/${projectId}/cqs/repair`,
+            { mode, cq_id: cqId, evaluation_id: evaluationId });
+        return response.data;
+    },
 };
+
+export interface CqRepairChunk {
+    document_id: number;
+    filename?: string | null;
+    chunk_index: number;
+    chars?: number;
+}
+
+export interface CqRepairResult {
+    mode: string;
+    allowed: boolean;
+    persist_allowed?: boolean;
+    chunks: CqRepairChunk[];
+    estimated_calls: number;
+    recovered?: unknown[];
+    recovered_count?: number;
+    persisted: boolean;
+    staged_created?: number;
+    staged_existing?: number;
+    status?: string;
+    stopped?: boolean;
+    refused?: string | null;
+    error?: string | null;
+    note?: string;
+}
 
 // ── R27：目标覆盖（CQ → 类/关系） ──
 

@@ -96,16 +96,18 @@ def select(rows, questions, relations):
         covered.update(terms(r.subject_label + r.predicate + r.object_label))
     queries = [(q, terms(q["question"]), terms(q.get("missing", ""))) for q in questions[:32]]
     best = {}
-    bridge = None
+    bridges = {}
+    docs = {row["document_id"] for row in rows.values()}
+    budget = min(12, max(3, 2 * len(docs)))
     for i in sorted(rows):
         parts = window(rows, i)
         body = "\n".join(t for _, _, t in parts)
         if (
             len(parts) == 2
-            and bridge is None
+            and rows[i]["document_id"] not in bridges
             and re.search(r"该|上述|其|它|此|\b(it|they|this)\b", parts[-1][2][:120], re.I)
         ):
-            bridge = i
+            bridges[rows[i]["document_id"]] = i
         if not queries:
             continue
         tokens = terms(body)
@@ -117,12 +119,19 @@ def select(rows, questions, relations):
                 if j not in best or score > best[j][0]:
                     best[j] = (score, i)
     selected = defaultdict(list)
-    if bridge is not None:
-        selected[bridge]
     for j, (_, i) in sorted(best.items(), key=lambda x: -x[1][0]):
-        if len(selected) < 3 or i in selected:
+        if len(selected) < budget or i in selected:
             selected[i].append(queries[j][0])
+    for i in bridges.values():
+        if len(selected) < budget:
+            selected[i]
     return selected
+
+
+def contradicted(item):
+    # An explicitly negated assertion cannot support a positive edge.
+    pred = compact(item.predicate)
+    return bool(pred and re.search(r"(?:并未|不再|没有|禁止|未|不)" + re.escape(pred), compact(item.evidence)))
 
 
 def enrich(rows, questions, entities, relations, ask, cancel):
@@ -156,7 +165,7 @@ def enrich(rows, questions, entities, relations, ask, cancel):
         if r.chunk_index in rows:
             c = rows[r.chunk_index]
             hits = anchor([(c, 0, c["text"])], r.evidence) or anchor(window(rows, r.chunk_index), r.evidence)
-            if not hits:
+            if not hits or contradicted(r):
                 stats["rejected"] += 1
                 continue
             attach(r, hits)
@@ -188,7 +197,11 @@ def enrich(rows, questions, entities, relations, ask, cancel):
                     continue
                 hits = anchor(parts, item.evidence)
                 quote = compact(item.evidence)
-                if not hits or not LOW_CONFIDENCE_THRESHOLD <= item.confidence <= 1:
+                if (
+                    not hits
+                    or (kind == "relations" and contradicted(item))
+                    or not LOW_CONFIDENCE_THRESHOLD <= item.confidence <= 1
+                ):
                     stats["rejected"] += 1
                     continue
                 attach(item, hits)

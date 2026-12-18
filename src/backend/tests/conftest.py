@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import sys
 import types
 
@@ -124,3 +125,86 @@ def progress_state(monkeypatch, pipeline_module):
     monkeypatch.setattr(pipeline_module, "get_task_progress", _get)
     monkeypatch.setattr(pipeline_module, "finish_task_progress", _finish)
     return state
+
+
+# ── 集成测试 DB fixtures（MySQL 独立测试库，避免污染业务库） ──────────────
+@pytest.fixture(scope="session")
+def _pytest_engine():
+    """独立 MySQL schema：ontology_pytest；不可用时整组用例 skip。"""
+    import pymysql
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+
+    from app.core.config import settings
+    from app.infrastructure.database import Base
+
+    base = make_url(settings.DATABASE_URL)
+    if base.get_backend_name() != "mysql":
+        pytest.skip("集成测试需要 MySQL（当前 DATABASE_URL 非 mysql）")
+    test_url = base.set(database="ontology_pytest")
+    try:
+        conn = pymysql.connect(host=base.host, port=int(base.port or 3306),
+                               user=base.username, password=base.password or "",
+                               connect_timeout=5)
+        with conn.cursor() as cur:
+            if os.getenv("PYTEST_RECREATE_DB", "").strip().lower() in ("1", "true", "on", "yes"):
+                cur.execute("DROP DATABASE IF EXISTS ontology_pytest")
+            cur.execute("CREATE DATABASE IF NOT EXISTS ontology_pytest "
+                        "CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+        conn.close()
+        engine = create_engine(test_url, pool_pre_ping=True)
+        # 首次建表较慢（本地 HDD 上每张 ~2s）；之后 checkfirst 只补缺表。
+        Base.metadata.create_all(engine)
+        # 会话开始清一次存量行（跨运行复用 schema；DDL 只建一次）。
+        with engine.begin() as clean:
+            clean.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+            for table in reversed(Base.metadata.sorted_tables):
+                clean.execute(text(f"DELETE FROM `{table.name}`"))
+            clean.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+    except Exception as exc:  # noqa: BLE001 —— 本地/CI 无 MySQL 时跳过集成用例
+        pytest.skip(f"MySQL 测试库不可用：{exc}")
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture()
+def db(_pytest_engine):
+    """每个用例一个 savepoint 事务：commit 只释放 savepoint，结束整体回滚。"""
+    from sqlalchemy.orm import sessionmaker
+
+    conn = _pytest_engine.connect()
+    trans = conn.begin()
+    Session = sessionmaker(bind=conn, autoflush=False, autocommit=False,
+                           expire_on_commit=False,
+                           join_transaction_mode="create_savepoint")
+    session = Session()
+    try:
+        yield session
+    finally:
+        session.close()
+        if trans.is_active:
+            trans.rollback()
+        conn.close()
+
+
+@pytest.fixture()
+def user(db):
+    from app.infrastructure.database import User
+
+    row = User(username="pytest-user", hashed_password="x", role="admin", is_active=True)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@pytest.fixture()
+def project(db, user):
+    from app.infrastructure.database import Project
+
+    row = Project(name="pytest-project", description="fixture", owner_id=user.id,
+                  graph_data={"nodes": [], "edges": []}, is_published=False)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
