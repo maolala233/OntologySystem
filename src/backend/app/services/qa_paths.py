@@ -10,6 +10,45 @@ DETAIL = re.compile(
 NEW_TASK = re.compile(r"直接|调用|规则|推导|原因|为什么|故障|影响|责任|属性|原文|文档|增加|排除|只看|筛选")
 
 
+def entity_scope(sources):
+    """从上一轮已保存的来源里提取已核验的对端实体集合（P0.3 追问继承）。
+
+    只认结构化 topology.routes 的对端，不从答案文本反推实体 ID；切换项目/图谱版本
+    时由查询侧校验 ID 是否仍存在并对不上即清空。
+    """
+    out: list[dict] = []
+    seen: set = set()
+    for source in sources or []:
+        if not isinstance(source, dict):
+            continue
+        topo = source.get("topology")
+        if not isinstance(topo, dict):
+            continue
+        nodes = {n.get("id"): n for n in topo.get("nodes") or [] if isinstance(n, dict)}
+        anchor = topo.get("anchor")
+        rounds = 0
+        for route in topo.get("routes") or []:
+            if not isinstance(route, dict):
+                continue
+            tid = route.get("target")
+            if tid is None or tid == anchor or tid in seen:
+                continue
+            node = nodes.get(tid)
+            if not isinstance(node, dict):
+                continue
+            seen.add(tid)
+            rounds += 1
+            out.append({"id": tid, "label": node.get("name"), "kind": node.get("kind")})
+        total = topo.get("targets_total")
+        if topo.get("partial") or topo.get("truncated") or (
+                isinstance(total, int) and total > rounds):
+            # 上轮列表被截断/搜索未完成：不能把展示的子集当成完整范围继续求交集或计数
+            return None
+        if out:
+            break
+    return out or None
+
+
 def previous_scope(question, sources):
     if not DETAIL.search(question) or NEW_TASK.search(question):
         return None

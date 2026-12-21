@@ -157,7 +157,9 @@ def test_topology_reaches_model_mcp_and_stream_even_on_model_failure(monkeypatch
         call_llm_stream=lambda **kw: iter(["无法画图 [1]"]), call_llm_text=lambda **kw: "画不出来 [1]"
     )
     events = list(retrieval.iter_answer(query, db=object(), llm=bad))
-    assert [k for k, _ in events] == ["meta", "trace", "sources", "error"]
+    # P0：模型输出未通过校验时不发布草稿，降级为已核验拓扑摘要，确定性题零依赖模型
+    assert events[-1][0] == "done"
+    assert "无法画图" not in events[-1][1].answer and "画不出来" not in events[-1][1].answer
     assert events[2][1][0].topology == sources[0].topology
     q = "实验组1号和实验组3号之间如何连通？"
     sources = graph.sources(q, 4)

@@ -171,7 +171,11 @@ def test_direct_must_include_pair_and_cite_exact_direction():
 
 
 def test_agent_defaults_and_structured_tools():
-    assert QaRequest(question="问").graph_agent and RetrievalRequest(question="问", mode="qa").graph_agent
+    # P0：默认策略由服务端 QA_DEFAULT_MODE（缺省 grounded）决定，不再默认 agent
+    assert QaRequest(question="问").graph_agent is None
+    assert RetrievalRequest(question="问", mode="qa").graph_agent is None
+    assert QaRequest(question="问", qa_mode="agent").qa_mode == "agent"
+    assert RetrievalRequest(question="问", mode="qa", qa_mode="grounded").qa_mode == "grounded"
     s = agent.SessionTools(graph(), query("北方大学与南方大学的关系"), [])
     assert s.execute("related", {"source": 1}).count == 1
     assert (

@@ -413,9 +413,9 @@ def _tool_specs(ctx: McpContext) -> list[dict]:
         },
         {
             "name": "ask",
-            "description": "基于本体的 ReAct 问答，使用图谱事实与已启用规则，"
-                           "生成带 [n] 标注的自然语言答案。输出结构 = {answer, confidence, "
-                           "sources[], reasoning_path, latency_ms}。支持自定义提示词与检索参数",
+            "description": "本体问答：默认 grounded 策略由后端确定性计划回答计数/枚举/直接关系/路径等，"
+                           "解释题最多一次生成；qa_mode=agent 保留 ReAct 工具调用对照。输出结构 = "
+                           "{answer, confidence, sources[], reasoning_path, latency_ms}。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -423,7 +423,10 @@ def _tool_specs(ctx: McpContext) -> list[dict]:
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 30, "default": 12},
                     "use_graph": {"type": "boolean", "default": True,
                                   "description": "是否做图谱扩展召回"},
-                    "graph_agent": {"type": "boolean", "default": True},
+                    "graph_agent": {"type": "boolean",
+                                    "description": "兼容旧参数：未传时由服务端 QA_DEFAULT_MODE 决定（缺省 grounded）"},
+                    "qa_mode": {"type": "string", "enum": ["grounded", "agent"],
+                                "description": "执行策略；显式 qa_mode 优先于 graph_agent"},
                     "include_candidates": {"type": "boolean", "default": True},
                     "use_inferred": {"type": "boolean", "default": True,
                                      "description": "是否注入语义推理引用（独立标注不与事实混排）"},
@@ -768,15 +771,22 @@ def _t_ask(ctx: McpContext, db: Session, args: dict) -> dict:
     question = str(args.get("question", "")).strip()
     if not question:
         raise _rpc_error(ERR_INVALID_PARAMS, "question 不能为空")
-    cfg = build_legacy_llm_config(db, ctx.project.id)
-    llm = LLMClient(api_key=cfg.get("api_key"), base_url=cfg.get("base_url"), model=cfg.get("model"))
+    llm = None
+    try:
+        cfg = build_legacy_llm_config(db, ctx.project.id)
+        if cfg.get("base_url") and cfg.get("model"):
+            llm = LLMClient(api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
+                            model=cfg.get("model"))
+    except Exception as e:  # noqa: BLE001 —— 无模型配置时确定性问答仍可用
+        logger.warning(f"[mcp] ask 未解析到模型配置，按无模型降级：{e}")
     query = RetrievalQuery(
         project_id=ctx.project.id, question=question,
         top_k=max(1, min(int(args.get("top_k") or 12), 30)),
         use_graph=bool(args.get("use_graph", True)),
         use_inferred=bool(args.get("use_inferred", True)),
         include_candidates=bool(args.get("include_candidates", True)),
-        graph_agent=bool(args.get("graph_agent", True)),
+        graph_agent=(bool(args["graph_agent"]) if args.get("graph_agent") is not None else None),
+        qa_mode=(str(args.get("qa_mode")).strip() if args.get("qa_mode") else None),
     )
     system_prompt = str(args.get("system_prompt") or "").strip() or None
     if system_prompt and len(system_prompt) > 8000:
@@ -791,7 +801,8 @@ def _t_ask(ctx: McpContext, db: Session, args: dict) -> dict:
         "answer": result.answer, "confidence": result.confidence,
         "sources": [s.model_dump() for s in result.sources],
         "reasoning_path": result.reasoning_path, "latency_ms": result.latency_ms,
-        "retrieval_trace": result.retrieval_trace, "failed": result.failed,
+        "retrieval_trace": result.retrieval_trace, "retrieval_log": result.retrieval_log,
+        "failed": result.failed,
     })
 
 

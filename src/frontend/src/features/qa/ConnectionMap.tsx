@@ -3,9 +3,9 @@ import { DownloadOutlined, NodeIndexOutlined, SwapOutlined } from '@ant-design/i
 import { Button, Pagination, Select } from 'antd';
 import type { QaSource, QaTopology, TopologyNode, TopologyRoute } from '../../api/qa';
 
-const kinds = {
+const kinds: Record<string, string> = {
     direct: '直接关系', chain: '多跳关系', mixed: '多向路径', shared: '共同下游',
-    upstream: '共同上游', identity: '身份已核验', candidate: '记录匹配',
+    upstream: '共同上游', identity: '身份已核验', candidate: '记录匹配', scope: '范围核对',
 };
 const blue = '#315dcc', amber = '#a65513', ink = '#203960';
 const pageSize = 6;
@@ -137,7 +137,7 @@ export default function ConnectionMap({ data, onQuery }: { data: QaTopology; onQ
                     orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8Z" fill={blue} /></marker></defs>
                 <rect width={w} height={height} rx="12" fill="#f5f8ff" />
                 <text x="14" y="19" textAnchor="start" fontSize="12" fill="#506784">
-                    {route ? `${title} · 箭头为原始方向${route.basis ? ' · ' + route.basis : ''}` :
+                    {route ? `${title}${route.kind === 'scope' ? '' : ' · 箭头为原始方向'}${route.basis ? ' · ' + route.basis : ''}` :
                         '关联总览 · 连线汇总两端路径，不表示直接关系 · 虚线为记录匹配'}
                 </text>
                 {!route ? <>
@@ -190,7 +190,8 @@ export default function ConnectionMap({ data, onQuery }: { data: QaTopology; onQ
         {route ? <>
             {route.kind === 'candidate' && <p className="mt-2 text-xs text-amber-800">
                 虚线表示两条记录的字段匹配，不代表原文连接或物理身份已确认。</p>}
-            <details className="mt-2 text-xs leading-6">
+            {route.kind === 'scope' ? <p className="mt-2 text-xs text-[#617390]">
+                当前查询范围内未找到符合条件的已核验关系，仅展示相关节点；这不等同于图中不存在该类关系。</p> : <details className="mt-2 text-xs leading-6">
                 <summary className="cursor-pointer text-[#2859b6]">逐跳依据 · {route.edges.filter(i => i != null).length} 条原文关系</summary>
                 {route.edges.map((index, k) => {
                     if (index == null) return <div key={k} className="text-amber-800">
@@ -203,7 +204,7 @@ export default function ConnectionMap({ data, onQuery }: { data: QaTopology; onQ
                         {edge.quote && <blockquote>{edge.quote}</blockquote>}
                     </div>;
                 })}
-            </details>
+            </details>}
         </> : <p className="mt-2 text-xs text-[#617390]">点击右侧对端查看中间节点与原文依据。仅记录匹配的对端有 {data.candidate_only} 个。</p>}
     </section>;
 }

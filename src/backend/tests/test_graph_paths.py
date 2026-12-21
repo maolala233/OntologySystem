@@ -126,11 +126,16 @@ def test_retrieval_keeps_paths_before_text_for_count_and_stream_errors(monkeypat
         def call_llm_stream(self, **kwargs):
             raise ConnectionError("offline")
 
+        def call_llm_text(self, **kwargs):
+            raise ConnectionError("offline")
+
     q = retrieval.RetrievalQuery(project_id=4, question="PAY01 的虚拟机接了多少个主机组？")
     result = retrieval.query_with_reasoning(q, db=object())
-    assert result.failed and "group1" not in result.answer
+    # P0：确定性路径题不再依赖模型，离线也返回已核验路径证据
+    assert not result.failed and "主机组" in result.answer
     events = list(retrieval.iter_answer(q, db=object(), llm=Offline()))
-    assert events[-1][0] == "error" and not any(k == "token" for k, _ in events)
+    assert events[-1][0] == "done" and not any(k == "error" for k, _ in events)
+    assert "主机组" in events[-1][1].answer
 
 
 def test_both_modes_generate_from_path_evidence(monkeypatch):
@@ -416,6 +421,9 @@ def test_path_rules_respect_direction_and_disabled_rules(db, project):
     (proof,) = _path_rules(q, db, sources)
     assert proof.subject == "支付服务数据库" and proof.object == "payvm1"
     assert proof.evidence_kind == "inference" and proof.predicate == "关联"
+    # P0.4 业务推理：列明前提事实与规则 ID
+    assert proof.verified_claims["operation"] == "rule_proof"
+    assert proof.verified_claims["rule_id"] and proof.verified_claims["premise"] == "连接"
     for kind in ("间接路径", "共享资源候选"):
         assert not _path_rules(q, db, [s.model_copy(update={"predicate": kind}) for s in sources])
     q.use_inferred = False
@@ -838,9 +846,12 @@ def test_rejected_stream_never_emits_draft(monkeypatch):
 
     query = retrieval.RetrievalQuery(project_id=1, question=q)
     events = list(retrieval.iter_answer(query, llm=Model()))
-    assert events[-1][0] == "error" and not any(k == "token" for k, _ in events)
+    # P0：未通过证据核验的草稿绝不发布；降级为已核验事实摘要（带引用）
+    assert events[-1][0] == "done" and draft not in events[-1][1].answer
     result = retrieval.query_with_reasoning(query, llm=Model())
-    assert result.failed and draft not in result.answer
+    assert not result.failed and draft not in result.answer
+    assert result.answer and "[1]" in result.answer
+    assert result.retrieval_log.get("degradation") == "answer_validation_failed"
     assert graph.sources("华南公司是否直接调用华北公司", 4, explain_gap=True)[0].predicate == "直接关系核对"
 
 

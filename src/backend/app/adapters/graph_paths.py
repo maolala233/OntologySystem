@@ -73,6 +73,7 @@ class Vertex:
     chunk: int
     ontology_class: str = ""
     mapped_identity: str | None = None
+    aliases: tuple = ()
 
     def describe(self, question):
         attrs = []
@@ -97,6 +98,14 @@ class Edge:
     doc: int | None = None
     extra_chunks: tuple = ()
     quote: str = ""
+    # 事实状态：auto/approved 为已核验；pending_review 等为候选（不得作为肯定依据）。
+    status: str = "auto"
+    fact_id: int | None = None
+
+    @property
+    def verified(self) -> bool:
+        return str(self.status or "auto").lower() not in (
+            "pending_review", "candidate", "rejected", "merged", "disabled")
 
 
 class PathIndex:
@@ -110,15 +119,22 @@ class PathIndex:
         self.kinds = defaultdict(set)
         self.tags = defaultdict(set)
         self.engines = set()
+        # 候选事实单独存放：不参与确定性路径/共享/影响查询的已核验结论。
+        self.candidates = []
         for e in edges:
             a, b = self.nodes.get(e.src), self.nodes.get(e.dst)
-            if a and b and (a.doc == b.doc or e.doc in filenames):
-                self.down[e.src].append(e)
-                self.up[e.dst].append(e)
+            if not (a and b and (a.doc == b.doc or e.doc in filenames)):
+                continue
+            if not e.verified:
+                self.candidates.append(e)
+                continue
+            self.down[e.src].append(e)
+            self.up[e.dst].append(e)
         self.name_roles = defaultdict(set)
         for n in self.nodes.values():
             p = n.props
-            names = [n.label, p.get("name"), p.get("id"), p.get("key"), p.get("ip")]
+            names = [n.label, p.get("name"), p.get("id"), p.get("key"), p.get("ip"),
+                     *tuple(getattr(n, "aliases", ()) or ())]
             if p.get("level") is None:
                 for k, v in p.items():
                     if k.lower().endswith(("_code", "编码")):
@@ -202,6 +218,12 @@ class PathIndex:
                     chunk=e.chunk,
                     parts=list(e.extra_chunks),
                     quote=e.quote,
+                    # 逐跳事实元数据（P0.4）：源/目标、实际遍历方向、事实 ID、状态。
+                    src=e.src,
+                    dst=e.dst,
+                    direction="forward" if e.src == i else "reverse",
+                    fact_id=e.fact_id,
+                    status=e.status,
                 )
                 for i, e in zip(ids, edges)
             ],
@@ -768,9 +790,11 @@ def project_path_index(db, query, *, force=False, required=False):
         for member in snapshot.get("missing", []):
             mapped[entity_uri(pid, member)] = ""
         vertices = (
-            Vertex(i, label, str((props or {}).get("category") or cls), props or {}, doc, chunk, cls, mapped.get(uri))
-            for i, label, cls, props, uri, doc, chunk in rows(
-                Entity, "entity", Entity.id, Entity.label, Entity.class_label, Entity.props, Entity.uri
+            Vertex(i, label, str((props or {}).get("category") or cls), props or {}, doc, chunk, cls,
+                   mapped.get(uri), tuple(str(a) for a in (aliases or []) if a))
+            for i, label, cls, props, uri, aliases, doc, chunk in rows(
+                Entity, "entity", Entity.id, Entity.label, Entity.class_label, Entity.props,
+                Entity.uri, Entity.aliases,
             ).filter(Entity.is_class_node.is_(False), Entity.status != "merged")
         )
         edges = (
@@ -795,8 +819,10 @@ def project_path_index(db, query, *, force=False, required=False):
                     )
                     or evidence
                 )[:550],
+                status=str(rel_status or "auto"),
+                fact_id=rel_id,
             )
-            for a, pred, b, method, locator, evidence, doc, chunk in rows(
+            for a, pred, b, method, locator, evidence, rel_status, rel_id, doc, chunk in rows(
                 Relation,
                 "relation",
                 Relation.subject_id,
@@ -805,6 +831,8 @@ def project_path_index(db, query, *, force=False, required=False):
                 p.extraction_method,
                 case((p.extraction_method != "json", p.locator)),
                 case((p.extraction_method != "json", p.evidence_text)),
+                Relation.status,
+                Relation.id,
             ).filter(Relation.is_class_edge.is_(False))
         )
         index = PathIndex(vertices, edges, names)

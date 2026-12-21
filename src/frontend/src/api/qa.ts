@@ -69,7 +69,7 @@ export interface TopologyRoute {
     nodes: number[];
     // null marks a cross-record comparison. It must never become a directed graph edge.
     edges: (number | null)[];
-    kind: 'direct' | 'chain' | 'mixed' | 'shared' | 'upstream' | 'identity' | 'candidate';
+    kind: 'direct' | 'chain' | 'mixed' | 'shared' | 'upstream' | 'identity' | 'candidate' | 'scope';
     via: number | null;
     basis: string;
 }
@@ -184,7 +184,10 @@ export interface AskOptions {
     use_graph?: boolean;
     use_inferred?: boolean;
     include_candidates?: boolean;
+    /** 兼容旧参数；未传时由服务端 QA_DEFAULT_MODE（缺省 grounded）决定 */
     graph_agent?: boolean;
+    /** 显式执行策略，优先于 graph_agent */
+    qa_mode?: 'grounded' | 'agent';
     knowledge_domain?: string | null;
     conversation_id?: string | null;
     model_config_id?: number | null;
@@ -208,7 +211,8 @@ export async function askQuestionStream(
             use_graph: options?.use_graph ?? true,
             use_inferred: options?.use_inferred ?? true,
             include_candidates: options?.include_candidates ?? true,
-            graph_agent: options?.graph_agent ?? true,
+            ...(options?.graph_agent !== undefined ? { graph_agent: options.graph_agent } : {}),
+            ...(options?.qa_mode ? { qa_mode: options.qa_mode } : {}),
             ...(options?.knowledge_domain ? { knowledge_domain: options.knowledge_domain } : {}),
             ...(options?.conversation_id ? { conversation_id: options.conversation_id } : {}),
             ...(options?.model_config_id ? { model_config_id: options.model_config_id } : {}),
@@ -305,7 +309,8 @@ export async function askQuestionJson(
         use_graph: options?.use_graph ?? true,
         use_inferred: options?.use_inferred ?? true,
         include_candidates: options?.include_candidates ?? true,
-        graph_agent: options?.graph_agent ?? true,
+        ...(options?.graph_agent !== undefined ? { graph_agent: options.graph_agent } : {}),
+        ...(options?.qa_mode ? { qa_mode: options.qa_mode } : {}),
         ...(options?.knowledge_domain ? { knowledge_domain: options.knowledge_domain } : {}),
     });
     return resp.data;

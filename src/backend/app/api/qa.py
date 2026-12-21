@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, load_only
 
 from app.adapters.provider import build_legacy_llm_config
 from app.adapters.connectivity import history_sources
-from app.services.qa_paths import previous_scope
+from app.services.qa_paths import entity_scope, previous_scope
 from app.adapters.retrieval import QAResult, RetrievalQuery, iter_answer, query_with_repair
 from app.core.config import settings
 from app.core.deps import get_current_user, get_db, require_module
@@ -68,8 +68,12 @@ def _ensure_qa_access(db: Session, project_id: int, user: User) -> Project:
 
 
 def _build_llm(db: Session, project_id: int,
-               model_config_id: int | None = None) -> LLMClient:
-    """按指定模型配置构造客户端；未指定时回落项目/全局默认（purpose=extract 兜底链）。"""
+               model_config_id: int | None = None) -> LLMClient | None:
+    """按指定模型配置构造客户端；未指定时回落项目/全局默认。
+
+    缺少模型配置时不抛错：确定性查询（计数/枚举/直接关系/路径）零生成也能完成，
+    解释题降级为返回已核验事实与缺口。
+    """
     if model_config_id is not None:
         row = db.query(ModelConfig).filter(ModelConfig.id == model_config_id).first()
         # 只允许选用：已启用 + chat/extract 用途 + 全局或本项目的配置
@@ -88,7 +92,13 @@ def _build_llm(db: Session, project_id: int,
                          default_timeout=params.get("llm_timeout"),
                          default_max_retries=params.get("max_retries"),
                          streaming_enabled=params.get("streaming_enabled"))
-    cfg = build_legacy_llm_config(db, project_id)
+    try:
+        cfg = build_legacy_llm_config(db, project_id)
+    except Exception as e:  # noqa: BLE001 —— 无模型配置时确定性问答仍须可用
+        logger.warning(f"[qa] 未解析到问答模型配置，按无模型降级：{e}")
+        return None
+    if not cfg.get("base_url") or not cfg.get("model"):
+        return None
     return LLMClient(interactive=True, api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
                      model=cfg.get("model"),
                      think_mode="disabled" if cfg.get("disable_think") else None,
@@ -107,7 +117,9 @@ class QaRequest(BaseModel):
     use_graph: bool = True
     use_inferred: bool = True  # 注入语义推理引用（来源标注区分，不与事实混排）
     include_candidates: bool = True
-    graph_agent: bool = True
+    # 缺省（None）由服务端 QA_DEFAULT_MODE 决定（默认 grounded）；显式 qa_mode 优先。
+    graph_agent: bool | None = None
+    qa_mode: str | None = Field(default=None, pattern="^(grounded|agent)$")
     stream: bool = True
     knowledge_domain: str | None = None  # 可选知识域过滤（表达式内强制 project_id）
     conversation_id: str | None = None  # 对话分组（R8）：同会话多轮归属一个 uuid
@@ -160,6 +172,7 @@ def ask_question(
         raise APIError("conversation_id 格式非法", code="QA_BAD_CONVERSATION", http_status=400)
 
     scope = None
+    previous_entities = None
     search_question = question
     if body.use_graph and body.conversation_id and _FOLLOWUP_REF.search(question):
         # 有会话就取上一轮可核验锚点；是否真的是追问交给 _followup 判断，
@@ -168,16 +181,20 @@ def ask_question(
                     .filter_by(project_id=project_id, user_id=user.id, conversation_id=conversation_id)
                     .filter(QaHistory.status.in_(("ok", "repaired")))
                     .order_by(QaHistory.id.desc()).first())
-        search_question = _followup(question, previous[0] if previous else [])
-        if previous and search_question != question and body.graph_agent:
-            scope = previous_scope(question, previous[0])
+        prev_sources = previous[0] if previous else []
+        search_question = _followup(question, prev_sources)
+        if previous:
+            # Agent 用上轮路径范围复核；grounded 继承已核验对端实体集合并叠加条件
+            scope = previous_scope(question, prev_sources)
+            previous_entities = entity_scope(prev_sources)
 
     query = RetrievalQuery(
         project_id=project_id,
-        question=search_question, previous_scope=scope,
+        question=search_question, previous_scope=scope, previous_entities=previous_entities,
         top_k=max(1, min(body.top_k, 30)),
         use_graph=body.use_graph,
-        use_inferred=body.use_inferred, include_candidates=body.include_candidates, graph_agent=body.graph_agent,
+        use_inferred=body.use_inferred, include_candidates=body.include_candidates,
+        graph_agent=body.graph_agent, qa_mode=body.qa_mode,
         knowledge_domain=body.knowledge_domain,
     )
     llm = _build_llm(db, project_id, body.model_config_id)
@@ -201,6 +218,7 @@ def ask_question(
             "latency_ms": result.latency_ms,
             "repair_rounds": result.repair_rounds,
             "failed": result.failed,
+            "retrieval_log": result.retrieval_log,
             "quality": _quality(result.retrieval_trace, result.failed),
             "history_id": hist.id,
             "conversation_id": conversation_id,
@@ -344,6 +362,7 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
             "retrieval_trace": result.retrieval_trace,
             "model": result.model,
             "failed": result.failed,
+            "retrieval_log": result.retrieval_log,
             "quality": _quality(result.retrieval_trace, result.failed),
             "latency_ms": int((time.time() - t0) * 1000),
             "history_id": hist.id,
@@ -371,7 +390,8 @@ class RetrievalRequest(BaseModel):
     use_graph: bool = True
     use_inferred: bool = True
     include_candidates: bool = True
-    graph_agent: bool = True
+    graph_agent: bool | None = None
+    qa_mode: str | None = Field(default=None, pattern="^(grounded|agent)$")
     knowledge_domain: str | None = None
     system_prompt: str | None = Field(default=None, max_length=8000,
                                       description="问答模式自定义提示词；retrieve 模式忽略")
@@ -421,7 +441,8 @@ def standard_retrieval(project_id: int, body: RetrievalRequest, request: Request
         raise APIError("question 不能为空", code="EMPTY_QUESTION", http_status=400)
     query = RetrievalQuery(
         project_id=project_id, question=question, top_k=body.top_k,
-        use_graph=body.use_graph, use_inferred=body.use_inferred, include_candidates=body.include_candidates, graph_agent=body.graph_agent,
+        use_graph=body.use_graph, use_inferred=body.use_inferred, include_candidates=body.include_candidates,
+        graph_agent=body.graph_agent, qa_mode=body.qa_mode,
         knowledge_domain=(body.knowledge_domain or None),
     )
     if body.mode == "retrieve":
@@ -431,14 +452,17 @@ def standard_retrieval(project_id: int, body: RetrievalRequest, request: Request
         payload["mode"] = "retrieve"
         return payload
     # qa 模式
-    cfg = build_legacy_llm_config(db, project_id)
     llm = None
-    if cfg.get("api_key") and cfg.get("base_url"):
-        from app.infrastructure.llm_client import LLMClient
+    try:
+        cfg = build_legacy_llm_config(db, project_id)
+        if cfg.get("api_key") and cfg.get("base_url"):
+            from app.infrastructure.llm_client import LLMClient
 
-        llm = LLMClient(interactive=True, api_key=cfg["api_key"], base_url=cfg["base_url"],
-                        model=cfg.get("model"),
-                        think_mode="disabled" if cfg.get("disable_think") else None)
+            llm = LLMClient(interactive=True, api_key=cfg["api_key"], base_url=cfg["base_url"],
+                            model=cfg.get("model"),
+                            think_mode="disabled" if cfg.get("disable_think") else None)
+    except Exception as e:  # noqa: BLE001 —— 无模型配置时确定性问答仍可用
+        logger.warning(f"[qa] 标准检索未解析到模型配置，按无模型降级：{e}")
     from app.adapters.retrieval import query_with_reasoning
 
     result = query_with_reasoning(query, db=db, llm=llm,
@@ -449,6 +473,7 @@ def standard_retrieval(project_id: int, body: RetrievalRequest, request: Request
             "sources": [s.model_dump() for s in result.sources],
             "reasoning_path": result.reasoning_path,
             "retrieval_trace": result.retrieval_trace,
+            "retrieval_log": result.retrieval_log,
             "latency_ms": result.latency_ms}
 
 

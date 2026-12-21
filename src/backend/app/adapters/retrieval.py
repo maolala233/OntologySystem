@@ -12,6 +12,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
+from contextvars import ContextVar
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -39,6 +40,8 @@ MAX_INFERRED_RESERVED = 2
 MAX_AXIOM_SOURCES = 4
 # FULLTEXT 索引可用性探测（进程内缓存；索引不存在时只 warn 一次并回退扫描）
 _FT_INDEX_AVAILABLE: bool | None = None
+# 单次请求内的嵌入调用计数（P0：嵌入请求单独统计，不混入聊天生成次数）
+_EMBED_STATS: ContextVar[dict | None] = ContextVar("qa_embed_stats", default=None)
 
 # ── 问答意图路由（2026-12-08）──
 # 不同问题不需要跑全部通道：计数题靠类清单/属性分布，定义题靠原文，应急题靠
@@ -68,7 +71,7 @@ _INTENT_PROFILES: dict[str, dict] = {
              "rules": 4, "expand": False, "prop": False, "infer": True,
              "budget": 9000},
     "count": {"sources": 8, "graph_facts": 2, "inventory": 3, "axioms": 0,
-              "rules": 1, "expand": False, "prop": True, "infer": False,
+              "rules": 1, "expand": True, "prop": True, "infer": False,
               "budget": 7000},
     "list": {"sources": 10, "graph_facts": 5, "inventory": 3, "axioms": 1,
              "rules": 1, "expand": True, "prop": False, "infer": True,
@@ -148,19 +151,39 @@ class QAResult(BaseModel):
     # O3-B15 QA 自修复：失败检测→换策略重试 ≤2 轮；repair_rounds>0 即发生过修复
     repair_rounds: int = 0
     failed: bool = False
+    # 检索审计日志（P0）：命中实体、通道、预算、证据 ID、降级原因、生成次数、阶段耗时
+    retrieval_log: dict = Field(default_factory=dict)
 
 
 class RetrievalQuery(BaseModel):
     previous_scope: dict | None = Field(default=None, exclude=True)
+    # 追问继承的已核验实体集合（P0.3）：跨项目/图谱版本变化/话题切换时清空
+    previous_entities: list[dict] | None = Field(default=None, exclude=True)
     project_id: int
     question: str
     top_k: int = 12
     use_graph: bool = True
     use_inferred: bool = True  # 是否注入语义推理引用（来源标注区分，不与事实混排）
     include_candidates: bool = True
-    graph_agent: bool = False
+    # 兼容参数：未传（None）时由服务端 QA_DEFAULT_MODE 决定，不再默认 agent；
+    # 显式 qa_mode 优先于 graph_agent。避免前端默认 true 覆盖后端策略。
+    graph_agent: bool | None = None
+    qa_mode: str | None = None  # grounded | agent
     max_expansion_hops: int = 17  # 两侧各最多 8 跳，加一次身份匹配。普通邻域仍限两跳
     knowledge_domain: str | None = None  # 向量过滤表达式（权限隔离强制 project_id）
+
+
+def resolve_qa_mode(query: RetrievalQuery) -> str:
+    """显式 qa_mode > 兼容 graph_agent > 服务端默认配置（QA_DEFAULT_MODE，缺省 grounded）。"""
+    mode = str(getattr(query, "qa_mode", None) or "").strip().lower()
+    if mode in ("grounded", "agent"):
+        return mode
+    if getattr(query, "graph_agent", None) is True:
+        return "agent"
+    if getattr(query, "graph_agent", None) is False:
+        return "grounded"
+    configured = os.getenv("QA_DEFAULT_MODE", "grounded").strip().lower()
+    return "agent" if configured == "agent" else "grounded"
 
 
 def _milvus_expr(query: RetrievalQuery) -> str:
@@ -309,7 +332,8 @@ def _cls_doc_dist(gd: dict | None) -> dict[str, dict[str, int]]:
     return out
 
 
-def _retrieval_trace(sources: list[RetrievedSource], question: str) -> list[dict]:
+def _retrieval_trace(sources: list[RetrievedSource], question: str,
+                     *, generated: bool = True) -> list[dict]:
     """检索过程卡片数据：按"查什么→拿到什么"分步组织本次引用（每次查询动态不同）。
     步骤按检索阶段划分（通用，认 ref_type 不认业务词）；refs=引用编号（与回答 [n] 一致），
     sample=该步代表内容（截 80 字），前端卡片逐步渲染并可定位引用。"""
@@ -367,9 +391,10 @@ def _retrieval_trace(sources: list[RetrievedSource], question: str) -> list[dict
             trace.append({"stage": "端到端拓扑", "what": "按对端汇总，保留原始方向和匹配依据",
                           "count": t["targets_total"], "refs": [number],
                           "sample": f"展示 {len(t['routes'])} 条路线，其中仅有记录匹配的对端 {t['candidate_only']} 个"})
-    trace.append({"stage": "大模型综合", "what": "融合全部引用接地生成答案",
-                  "count": len(sources), "refs": list(range(1, len(sources) + 1)),
-                  "sample": "结论先行 + 构成拆解 + [n] 溯源标注"})
+    if generated:
+        trace.append({"stage": "大模型综合", "what": "融合全部引用接地生成答案",
+                      "count": len(sources), "refs": list(range(1, len(sources) + 1)),
+                      "sample": "结论先行 + 构成拆解 + [n] 溯源标注"})
     return trace
 
 
@@ -1159,6 +1184,9 @@ def _prov_by_entity(db: Session, project_id: int, entity_ids: list[int]) -> dict
 def _vector_sources(query: RetrievalQuery, *, source_file: str | None = None,
                     timeout: float | None = None) -> list[RetrievedSource]:
     """路径 A：Milvus 向量召回（强制 project_id 表达式；可限定图谱锚点所在文档）。"""
+    stats = _EMBED_STATS.get()
+    if stats is not None:
+        stats["requests"] = stats.get("requests", 0) + 1
     try:
         vm = VectorStoreManager()
         expr = _milvus_expr(query)
@@ -1167,6 +1195,8 @@ def _vector_sources(query: RetrievalQuery, *, source_file: str | None = None,
             expr += f' and source_file == "{safe}"'
         hits = vm.search_with_expr(query.question, expr, top_k=min(query.top_k, 20), timeout=timeout)
     except Exception as e:  # 向量库抖动不阻断（08 §3 观察项：Milvus 2.3.5 租约脆弱）
+        if stats is not None:
+            stats["errors"] = stats.get("errors", 0) + 1
         logger.warning(f"[retrieval] 向量召回失败，仅图扩展：{e}")
         return []
     out: list[RetrievedSource] = []
@@ -1555,11 +1585,14 @@ def _path_rules(query, db, paths):
         for rule in by_condition.get(key,()):
             if (a["id"],rule.then_predicate,b["id"]) in witnessed:
                 continue
-            quote = (f"依据规则「{rule.name}」和文档中的 {a['name']} —{edge['predicate']}→ {b['name']}，"
-                     f"推导 {a['name']} —{rule.then_predicate}→ {b['name']}。该结论属于规则推导。")
+            quote = (f"依据规则「{rule.name}」（规则ID {rule.id}）和文档中的 {a['name']} —{edge['predicate']}→ "
+                     f"{b['name']}，推导 {a['name']} —{rule.then_predicate}→ {b['name']}。该结论属于规则推导。")
             proofs.append(RetrievedSource(doc_file=edge["file"],source_document_id=edge["doc"],
                 chunk_index=edge["chunk"],ref_type="inference",evidence_kind="inference",
-                subject=a["name"],predicate=rule.then_predicate,object=b["name"],quote=quote,score=0.8))
+                subject=a["name"],predicate=rule.then_predicate,object=b["name"],quote=quote,score=0.8,
+                verified_claims={"operation": "rule_proof", "rule_id": rule.id, "rule": rule.name,
+                                 "src": a["id"], "dst": b["id"], "premise": edge["predicate"],
+                                 "conclusion": rule.then_predicate}))
             if len(proofs)>=MAX_INFERRED_RESERVED:
                 return proofs
     return proofs
@@ -1583,11 +1616,15 @@ def retrieve(query: RetrievalQuery, db: Session | None = None, *, path_only: boo
         from app.adapters.graph_paths import path_sources
 
         paths = path_sources(db, query, explain_gap=path_only)
+        pure_path = _pure_path_question(query.question)
         if any(s.topology or s.predicate == "连通范围核对" for s in paths):
-            return paths
+            # 纯路径/拓扑题才可提前结束；制度/原因/条件/例外/时间等复合题必须补齐原文。
+            if pure_path or path_only:
+                return paths
         if paths:
             paths = paths + _path_rules(query,db,paths)
-        if paths and (_intent == "emergency" or re.search("影响|风险|故障|异常|传播", query.question)):
+        if paths and pure_path and (
+                _intent == "emergency" or re.search("影响|风险|故障|异常|传播", query.question)):
             return paths + _rule_sources(query, db)[:2]
         if path_only and _paths_sufficient(query.question, paths):
             return paths
@@ -1938,8 +1975,21 @@ def _topology_hits(sources) -> bool:
                for s in (sources or []))
 
 
+_COMPOUND_QUESTION_RE = re.compile(
+    r"为什么|为何|原因|条件|例外|制度|规定|条款|依据|时间|何时|多久|频率|周期|"
+    r"步骤|流程|预案|应急|处置|解释|建议|区别|比较"
+)
+
+
+def _pure_path_question(question: str) -> bool:
+    """纯拓扑/路径题可提前结束；涉及制度、原因、条件、例外、时间等复合问题不提前。"""
+    return not bool(_COMPOUND_QUESTION_RE.search(question or ""))
+
+
 def _paths_sufficient(question, paths):
-    """Skip extra recall for path lookups, never skip model synthesis."""
+    """Skip extra recall for pure path lookups, never skip model synthesis for compound."""
+    if not _pure_path_question(question):
+        return False
     if any(s.predicate == "直接关系核对" for s in paths):
         return True
     if not paths or re.search(r"为什么|原因|解释|分析|建议|区别|比较|是否|能否|风险|怎么|如何|时间|多久|何时", question):
@@ -2043,7 +2093,10 @@ def _tool_observations_to_sources(observations: list[dict]) -> list[RetrievedSou
                              + (f"：{prop_txt}" if prop_txt else ""))
         more = ""
         if res.get("has_more"):
-            more = f"（还有 {total - returned} 条未展示）"
+            next_offset = res.get("next_offset")
+            if next_offset is None:
+                next_offset = int(args.get("offset") or 0) + returned
+            more = f"（还有 {total - returned} 条未展示，next_offset={next_offset}）"
         quote = (f"图谱查询：{_tool_args_desc(args)}\n"
                  f"共 {total} 条，本页 {returned} 条{more}\n" + "\n".join(lines))
         if len(quote) > 12000:
@@ -2251,44 +2304,187 @@ def _checked_answer(query, sources, llm, answer, system_prompt=None, temperature
     return "", True
 
 
-def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
-                         llm: LLMClient | None = None,
-                         system_prompt: str | None = None,
-                         temperature: float | None = None) -> QAResult:
-    """检索 + LLM 接地答案（AgentContext.query_with_reasoning 语义，非流式聚合）。
+def _evidence_summary(question: str, sources: list[RetrievedSource]) -> str:
+    """模型不可用/输出未通过核验时的确定性摘要：只陈述已核验证据与范围，不补造事实。"""
+    if not sources:
+        return "未检索到足够的相关信息，无法回答该问题。"
+    if _path_hits(sources) or _EMERGENCY_RE.search(question or ""):
+        base = _fallback_answer(question, sources)
+        if base and not base.startswith(("未检索到", "根据检索到的信息")):
+            return base
+    lines: list[str] = []
+    for number, src in enumerate(sources[:6], 1):
+        if src.topology:
+            try:
+                from app.adapters.connectivity import render_context
+                lines.append("- " + render_context(src.topology, number, instructions=False)[:400])
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+        quote = _quote_clip(str(src.quote or "").strip(), cap=260)
+        if not quote:
+            continue
+        lines.append(f"- {src.doc_file or '证据'}：{quote} [{number}]")
+    if not lines:
+        return _fallback_answer(question, sources)
+    return "根据已核验的检索证据：\n" + "\n".join(lines)
 
-    system_prompt：调用方自定义提示词（对外 MCP/REST 检索能力，2026-11-09）——
-    替换内置 _QA_SYSTEM_PROMPT；None 用内置。temperature 同理（缺省 0.1）。
+
+def _deterministic_non_topology_answer(query: RetrievalQuery, db: Session | None,
+                                       sources: list[RetrievedSource]
+                                       ) -> tuple[str | None, list[RetrievedSource]]:
+    """计数/枚举题模板化回答（零生成）：只在能确定性回答时返回。
+
+    优先用类锚定实例清单证据；其次用 query_facts 的确定性全集查询（编码/类/实体）。
+    其它情况返回 (None, sources)，交给最多一次生成或已核验摘要。
     """
+    intent = _question_intent(query.question)
+    if intent not in ("count", "list"):
+        return None, sources
+    # 1) 类锚定实例清单证据
+    for idx, src in enumerate(sources, 1):
+        if src.ref_type != "graph_node":
+            continue
+        m = re.search(r"「(.+?)」实例清单：共\s*(\d+)\s*条", str(src.quote or ""))
+        if not m:
+            continue
+        label, total = m.group(1), int(m.group(2))
+        lines = [ln[2:].strip() for ln in str(src.quote or "").splitlines()
+                 if ln.strip().startswith("- ")]
+        shown = lines[:80]
+        listed = "、".join(shown)
+        more = (f"（引用仅列前 {len(shown)} 项，完整清单以图谱为准）"
+                if total > len(shown) else "")
+        verb = "共有" if intent == "count" else "有以下"
+        return f"「{label}」{verb} {total} 条实例 [{idx}]：{listed}{more}。", sources
+    if db is None or not query.use_graph:
+        return None, sources
+    try:
+        from app.services.fact_query import query_facts
+        from app.services.qa_tool_loop import _likely_class_label, _prefetch_args
+
+        args: dict | None = None
+        prefetch = _prefetch_args(query.question)
+        if prefetch:
+            args = {**prefetch, "limit": 200}
+        else:
+            cls = _likely_class_label(db, query.project_id, query.question)
+            if cls:
+                args = {"kind": "entities", "class_label": cls, "limit": 200, "offset": 0}
+        if args is None:
+            seeds = _match_entities(db, query)
+            if seeds and re.search(r"哪些|什么|列出|清单|包含|字段|输入项|输出项|成员", query.question):
+                args = {"kind": "relations", "entity_label": seeds[0].label,
+                        "limit": 200, "offset": 0}
+        if args is None:
+            return None, sources
+        safe = dict(args)
+        if str(safe.get("kind") or "") == "entities":
+            safe["include_classes"] = False
+        res = query_facts(db, query.project_id, safe)
+        total = int(res.get("total") or 0)
+        if total <= 0:
+            return None, sources
+        obs_sources = _tool_observations_to_sources(
+            [{"tool": "query_facts", "args": args, "result": res}]
+        )
+        if not obs_sources:
+            return None, sources
+        merged = obs_sources + [s for s in sources if s.ref_type != "tool_query"]
+        items = res.get("items") or []
+        if str(args.get("kind") or "") == "relations":
+            lines = [
+                f"{x.get('subject') or '?'}—[{x.get('predicate')}]→{x.get('object') or '?'}"
+                for x in items[:100] if isinstance(x, dict)
+            ]
+        else:
+            lines = [str(x.get("label") or "") for x in items[:100]
+                     if isinstance(x, dict) and x.get("label")]
+        more = f"（共 {total} 条，此处列出前 {len(items[:100])} 条）" if total > len(items[:100]) else ""
+        desc = _tool_args_desc(args)
+        answer = f"{desc}共 {total} 条 [1]：" + "、".join(lines) + (f"{more}" if more else "") + "。"
+        return answer, merged
+    except Exception as e:  # noqa: BLE001 —— 确定性查询失败回落通用链路
+        logger.warning(f"[retrieval] 确定性列举查询失败，回落通用链路：{e}")
+        return None, sources
+
+
+def _channels_of(sources: list[RetrievedSource]) -> list[str]:
+    channels: list[str] = []
+    for s in sources:
+        if s.path_details or s.topology or s.predicate in (
+                "关联路径", "间接路径", "共享资源候选", "直接关系核对", "连通范围核对", "路径核对"):
+            name = "graph_paths"
+        elif s.ref_type == "graph_edge":
+            name = "graph_fact"
+        elif s.ref_type == "graph_node":
+            name = "class_inventory"
+        elif s.ref_type == "axiom":
+            name = "rule"
+        elif s.ref_type == "inference":
+            name = "inference"
+        elif s.ref_type == "vector_chunk":
+            name = "vector"
+        elif s.ref_type == "keyword_chunk":
+            name = "keyword"
+        elif s.ref_type == "tool_query":
+            name = "tool_query"
+        else:
+            name = s.ref_type or "other"
+        if name not in channels:
+            channels.append(name)
+    return channels
+
+
+def _grounded_fallback(query: RetrievalQuery, db: Session | None = None,
+                       llm: LLMClient | None = None, *,
+                       system_prompt: str | None = None,
+                       temperature: float | None = None,
+                       base_log: dict | None = None,
+                       prefetched_sources: list[RetrievedSource] | None = None) -> QAResult:
+    """Grounded 通用链路：检索 → 至多一次生成 → 程序校验 → 已核验摘要降级。"""
     t0 = time.time()
-    if query.graph_agent and query.use_graph:
-        # 本体智能体是唯一执行路径（ReAct，工具受图谱/规则约束）；
-        # 仅当它失败或无有效产出时回退到确定性接地检索。
-        from app.services.graph_agent import run_agent
+    log = dict(base_log or {})
+    log.setdefault("mode", "grounded")
+    log.setdefault("qa_mode", "grounded")
+    log.setdefault("channels", [])
+    log.setdefault("generations", 0)
+    log.setdefault("degradation", None)
+    log.setdefault("stage_ms", {})
+    log.setdefault("entities_hit", [])
+    log.setdefault("evidence_ids", [])
+    log["search_scope"] = {"top_k": query.top_k, "max_expansion_hops": query.max_expansion_hops}
+
+    embed_stats = {"requests": 0, "errors": 0}
+    embed_token = _EMBED_STATS.set(embed_stats)
+    try:
+        t_retrieve = time.monotonic()
+        if prefetched_sources is not None:
+            sources = list(prefetched_sources)
+        else:
+            sources = (retrieve(query, db=db, path_only=True) if db is not None and not system_prompt
+                       else retrieve(query, db=db))
+        log["stage_ms"]["retrieve"] = int((time.monotonic() - t_retrieve) * 1000)
+    finally:
+        _EMBED_STATS.reset(embed_token)
+    log["embedding_requests"] = int(embed_stats.get("requests") or 0)
+    if embed_stats.get("errors") and not log.get("degradation"):
+        log["degradation"] = "vector_unavailable"
+    log["channels"] = list(dict.fromkeys(log.get("channels", []) + _channels_of(sources)))
+    if sources:
         try:
-            result = run_agent(query, db, llm, instructions=system_prompt)
-            if result is not None and (result.answer or result.sources) and not result.failed:
-                return result
-            logger.warning("[retrieval] graph_agent 无有效产出，回退接地检索")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[retrieval] graph_agent 失败，回退接地检索：{e}")
-    sources = (retrieve(query, db=db, path_only=True) if db is not None and not system_prompt
-               else retrieve(query, db=db))
-    sources, tool_calls, tool_source_count, tool_meta = _augment_with_qa_tools(
-        query, sources, db, llm)
-    # 推理路径 = 真实检索过程（通道构成+锚定类），不再是泛化描述
+            from app.services import grounded_qa as _grounded_qa
+
+            _grounded_qa.attach_evidence_topology(query, db, sources)
+        except Exception as exc:  # noqa: BLE001 —— 拓扑兜底失败不影响回答
+            logger.warning(f"[retrieval] 证据拓扑补充失败：{type(exc).__name__}")
+
     inv = [s for s in sources if s.ref_type == "graph_node"]
     axm = [s for s in sources if s.ref_type == "axiom"]
     gef = [s for s in sources if s.ref_type == "graph_edge"]
     txt = [s for s in sources if s.ref_type not in ("graph_node", "graph_edge", "axiom")]
     anchored = [m.group(1) for s in inv if (m := re.match(r"「(.+?)」类共", s.quote))]
     reasoning: list[str] = []
-    if tool_calls or tool_source_count:
-        qf = [c for c in tool_calls if c.get("phase") == "end"
-              and c.get("tool") == "query_facts"]
-        reasoning.append(f"工具 query_facts 调用 {max(len(qf), 1 if tool_source_count else 0)} 次，"
-                         f"补充确定性清单引用 {tool_source_count} 条"
-                         f"（total/next_offset 可用于翻页）")
     if anchored:
         reasoning.append(f"类锚定命中：{'、'.join(anchored[:4])}（实例清单/分布概览 {len(inv)} 条）")
     elif sources and all(s.predicate == "直接关系核对" for s in sources):
@@ -2300,46 +2496,99 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
     if axm:
         reasoning.append(f"公理约束参与 {len(axm)} 条（定义域/值域/互斥等）")
     reasoning.append(f"图谱事实 {len(gef)} 条 | 文本切片 {len(txt)} 条 → 融合排序取 {len(sources)} 条")
+
     answer = ""
     model_name = None
-    if sources and llm is not None:
+    used_model = False
+    deterministic, sources = _deterministic_non_topology_answer(query, db, sources)
+    if deterministic is not None:
+        answer = deterministic
+        log["channels"] = list(dict.fromkeys(log.get("channels", []) + ["template"]))
+        reasoning.append("计数/枚举题：使用确定性模板回答（零生成调用）")
+    elif sources and llm is not None:
+        log["generations"] = int(log.get("generations") or 0) + 1
+        t_generate = time.monotonic()
         try:
             resp = llm.call_llm_text(
                 system_prompt=system_prompt or _QA_SYSTEM_PROMPT,
                 user_prompt=_build_user_prompt(query.question, sources),
-                stream=None,  # 跟随模型行 params.streaming_enabled（349 修复：硬编码 False 使行配置对 QA 不生效）
+                stream=None,
                 timeout=getattr(llm, "qa_timeout", 60.0), max_retries=1,
                 temperature=temperature,
                 max_tokens=2200,
             )
             answer = (resp.get("content", "") if isinstance(resp, dict) else str(resp)).strip()
             model_name = getattr(llm, "model", None)
-            reasoning.append("LLM 接地生成：结论先行 + 口径构成推理 + [n] 溯源标注")
-            answer, retried = _checked_answer(query, sources, llm, answer, system_prompt, temperature)
-            if retried:
-                reasoning.append("已按原证据重新核验回答")
-                if not answer:
-                    return QAResult(answer="回答未通过证据核验，请查看原始引用。", failed=True,
-                                    sources=sources, reasoning_path=reasoning, confidence=0,
-                                    latency_ms=int((time.time() - t0) * 1000))
-        except Exception as e:
+            violation = _shared_answer_violation(query.question, sources, answer) if answer else ""
+            if not answer:
+                log["degradation"] = "empty_model_answer"
+                reasoning.append("模型返回为空，返回已核验事实摘要")
+                answer = _evidence_summary(query.question, sources)
+            elif violation:
+                log["degradation"] = "answer_validation_failed"
+                reasoning.append(f"回答未通过证据核验（{violation[:60]}），返回已核验事实摘要")
+                answer = _evidence_summary(query.question, sources)
+            else:
+                used_model = True
+                reasoning.append("LLM 接地生成：结论先行 + 口径构成推理 + [n] 溯源标注")
+        except Exception as e:  # noqa: BLE001
             logger.error(f"[retrieval] LLM 生成失败：{e}")
-            reasoning.append("LLM 生成失败")
-    if sources and not answer:
-        return QAResult(answer="模型未生成回答，请检查模型连接或稍后重试。", failed=True,
-                        sources=sources, reasoning_path=reasoning, confidence=0,
-                        latency_ms=int((time.time() - t0) * 1000))
+            log["degradation"] = "model_failed"
+            reasoning.append("LLM 生成失败，返回已核验事实摘要")
+            answer = _evidence_summary(query.question, sources)
+        log["stage_ms"]["generate"] = int((time.monotonic() - t_generate) * 1000)
+    elif sources and llm is None:
+        log["degradation"] = "model_unavailable"
+        reasoning.append("未配置可用对话模型，返回已核验事实摘要")
+        answer = _evidence_summary(query.question, sources)
     if not answer:
-        answer = _fallback_answer(query.question, sources)
+        answer = _evidence_summary(query.question, sources)
+    if getattr(query, "previous_entities", None) and "previous_scope_used" not in log:
+        log["previous_scope_used"] = False
+    log["evidence_ids"] = [
+        {"source_document_id": s.source_document_id, "chunk_index": s.chunk_index,
+         "predicate": s.predicate, "subject": s.subject, "object": s.object,
+         "ref_type": s.ref_type}
+        for s in sources[:64]
+    ]
+    if not log.get("entities_hit"):
+        log["entities_hit"] = list(dict.fromkeys(
+            x for s in sources[:16] for x in (s.entities or []) if x
+        ))[:16]
+    log["stage_ms"]["total"] = int((time.time() - t0) * 1000)
     return QAResult(
         answer=answer,
         sources=sources,
         reasoning_path=reasoning,
-        retrieval_trace=_retrieval_trace(sources, query.question),
-        confidence=_confidence(sources),
-        model=model_name,
+        retrieval_trace=_retrieval_trace(sources, query.question, generated=used_model),
+        confidence=_confidence(sources) if sources else 0.0,
+        model=model_name if used_model else None,
         latency_ms=int((time.time() - t0) * 1000),
+        retrieval_log=log,
     )
+
+
+def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
+                         llm: LLMClient | None = None,
+                         system_prompt: str | None = None,
+                         temperature: float | None = None) -> QAResult:
+    """问答统一入口：qa_mode=grounded 走确定性计划（默认），agent 保留 ReAct 对照。"""
+    mode = resolve_qa_mode(query)
+    if mode == "agent" and query.use_graph:
+        from app.services.graph_agent import run_agent
+        try:
+            result = run_agent(query, db, llm, instructions=system_prompt)
+            if result is not None and (result.answer or result.sources) and not result.failed:
+                return result
+            logger.warning("[retrieval] graph_agent 无有效产出，回退接地检索")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[retrieval] graph_agent 失败，回退接地检索：{e}")
+    if mode == "grounded":
+        from app.services.grounded_qa import answer as _grounded_answer
+        return _grounded_answer(query, db, llm, system_prompt=system_prompt,
+                                temperature=temperature)
+    return _grounded_fallback(query, db, llm, system_prompt=system_prompt,
+                              temperature=temperature)
 
 
 def retrieve_structured(query: RetrievalQuery, db: Session | None = None) -> dict:
@@ -2351,8 +2600,19 @@ def retrieve_structured(query: RetrievalQuery, db: Session | None = None) -> dic
     与问答模式的差异：无 answer/reasoning_path，纯来源数据，适合 Agent 二次加工。
     """
     t0 = time.time()
-    sources = (retrieve(query, db=db, path_only=True) if "直接" in query.question
-               else retrieve(query, db=db))
+    from app.services.grounded_qa import deterministic_sources
+
+    sources, _grounded_log = deterministic_sources(query, db)
+    if sources is None:
+        sources = (retrieve(query, db=db, path_only=True) if "直接" in query.question
+                   else retrieve(query, db=db))
+        if sources and db is not None and query.use_graph:
+            try:
+                from app.services.grounded_qa import attach_evidence_topology
+
+                attach_evidence_topology(query, db, sources)
+            except Exception:  # noqa: BLE001 —— 拓扑兜底失败不影响检索结果
+                pass
     results = [{
         "rank": i + 1,
         "ref_type": src.ref_type,
@@ -2394,11 +2654,15 @@ def query_with_repair(query: RetrievalQuery, db: Session | None = None,
     R2 最宽召回（top_k 上限 + 图扩展 + 推理引用）。修复成功 repair_rounds=轮数。
     """
     t0 = time.time()
+    mode = resolve_qa_mode(query)
     result = query_with_reasoning(query, db=db, llm=llm)
-    if query.graph_agent and query.use_graph:
+    if mode == "agent" and query.use_graph:
         return result
     llm_failed = any("LLM 生成失败" in r for r in result.reasoning_path)
     if result.failed or _path_hits(result.sources) or not _is_failed(result, llm_failed):
+        return result
+    if mode == "grounded" and int((result.retrieval_log or {}).get("generations") or 0) > 0:
+        # grounded 模式：解释题最多一次文本生成（含改写/判分/重试），不二次生成
         return result
 
     strategies = [
@@ -2408,16 +2672,22 @@ def query_with_repair(query: RetrievalQuery, db: Session | None = None,
                        top_k=min(30, max(query.top_k * 2, 20)),
                        use_graph=query.use_graph, use_inferred=False, include_candidates=query.include_candidates,
                        max_expansion_hops=query.max_expansion_hops,
-                       knowledge_domain=query.knowledge_domain),
+                       knowledge_domain=query.knowledge_domain, qa_mode=mode,
+                       previous_entities=query.previous_entities),
         # R2：最宽召回（原始问题 + 推理引用）
         RetrievalQuery(project_id=query.project_id,
                        question=query.question, top_k=30,
                        use_graph=query.use_graph, use_inferred=query.use_inferred, include_candidates=query.include_candidates,
                        max_expansion_hops=query.max_expansion_hops,
-                       knowledge_domain=query.knowledge_domain),
+                       knowledge_domain=query.knowledge_domain, qa_mode=mode,
+                       previous_entities=query.previous_entities),
     ]
+    total_generations = int((result.retrieval_log or {}).get("generations") or 0)
     for round_no, q2 in enumerate(strategies, start=1):
+        if mode == "grounded" and total_generations > 0:
+            break
         result = query_with_reasoning(q2, db=db, llm=llm)
+        total_generations += int((result.retrieval_log or {}).get("generations") or 0)
         llm_failed = any("LLM 生成失败" in r for r in result.reasoning_path)
         result.repair_rounds = round_no
         result.latency_ms = int((time.time() - t0) * 1000)
@@ -2476,10 +2746,12 @@ def iter_answer(query: RetrievalQuery, db: Session | None = None,
                 llm: LLMClient | None = None) -> Iterator[tuple[str, Any]]:
     """流式问答（SSE 后端，07 §4）：yield ("token", str) 增量 ... ("done", QAResult)。
 
-    引用先检索再生成（引用集合在 token 流期间不变，done 事件一次性下发）。
+    先推送进度/引用，结论经证据核验后再发（避免先显示错误答案）；
+    grounded 模式下确定性题零生成，解释题最多一次生成。
     """
     t0 = time.time()
-    if query.graph_agent and query.use_graph:
+    mode = resolve_qa_mode(query)
+    if mode == "agent" and query.use_graph:
         from app.services.graph_agent import iter_agent
         produced = False
         try:
@@ -2490,71 +2762,8 @@ def iter_answer(query: RetrievalQuery, db: Session | None = None,
             logger.warning(f"[retrieval] graph_agent 流式失败，回退接地检索：{e}")
         if produced:
             return
-    sources = retrieve(query, db=db, path_only=True) if db is not None else retrieve(query, db=db)
-    sources, tool_calls, tool_source_count, tool_meta = _augment_with_qa_tools(
-        query, sources, db, llm)
-    yield ("meta", {"source_count": len(sources)})
-    # 检索过程先行：LLM 生成前就把步骤卡发给前端（用户先看到"怎么查"，再看到答案）
-    yield ("trace", _retrieval_trace(sources, query.question))
-    if any(s.topology for s in sources):
-        yield ("sources", sources)
-    if not sources or llm is None:
-        result = query_with_reasoning(query, db=db, llm=llm)
-        result.failed = result.failed or not result.sources  # O3-B16：空引用问答计失败轨迹
-        yield ("token", result.answer)
-        yield ("done", result)
-        return
-    # Keep drafts private until the citations and predicates are checked.
-    answer_parts: list[str] = []
-    try:
-        for delta in llm.call_llm_stream(
-            system_prompt=_QA_SYSTEM_PROMPT,
-            user_prompt=_build_user_prompt(query.question, sources),
-            timeout=getattr(llm, "qa_timeout", 60.0),
-            max_tokens=2200,
-        ):
-            answer_parts.append(delta)
-    except Exception as e:
-        logger.error(f"[retrieval] 流式生成中断：{e}")
-        yield ("error", _friendly_llm_error(e))
-        return
-    answer = "".join(answer_parts).strip()
-    if not answer:
-        yield ("error", "模型未返回内容，请稍后重试。")
-        return
-    answer, _ = _checked_answer(query, sources, llm, answer)
-    if not answer:
-        yield ("error", "回答未通过证据核验，请查看原始引用。")
-        return
-    yield ("token", answer)
-    # 推理路径 = 真实检索过程（与 query_with_reasoning 同款细粒度）
-    inv = [s for s in sources if s.ref_type == "graph_node"]
-    axm = [s for s in sources if s.ref_type == "axiom"]
-    gef = [s for s in sources if s.ref_type == "graph_edge"]
-    txt = [s for s in sources if s.ref_type not in ("graph_node", "graph_edge", "axiom")]
-    anchored = [m.group(1) for s in inv if (m := re.match(r"「(.+?)」类共", s.quote))]
-    rp: list[str] = []
-    if anchored:
-        rp.append(f"类锚定命中：{'、'.join(anchored[:4])}（实例清单/分布概览 {len(inv)} 条）")
-    elif sources and all(s.predicate == "直接关系核对" for s in sources):
-        rp.append("已核对两个方向，直接关系 0 条")
-    elif _path_hits(sources):
-        rp.append("沿已验证的实例连接追踪路径，按目标节点去重")
-    else:
-        rp.append("未命中类锚定，走文本通道")
-    if axm:
-        rp.append(f"公理约束参与 {len(axm)} 条（定义域/值域/互斥等）")
-    rp.append(f"图谱事实 {len(gef)} 条 | 文本切片 {len(txt)} 条 → 融合排序取 {len(sources)} 条")
-    rp.append("LLM 接地生成：结论先行 + 口径构成推理 + [n] 溯源标注")
-    yield ("done", QAResult(
-        answer=answer,
-        sources=sources,
-        reasoning_path=rp,
-        retrieval_trace=_retrieval_trace(sources, query.question),
-        confidence=_confidence(sources),
-        model=getattr(llm, "model", None),
-        latency_ms=int((time.time() - t0) * 1000),
-    ))
+    from app.services.grounded_qa import iter_answer as _iter_grounded
+    yield from _iter_grounded(query, db, llm)
 
 
 __all__ = ["RetrievedSource", "QAResult", "RetrievalQuery", "retrieve", "retrieve_structured", "query_with_reasoning",
