@@ -208,7 +208,8 @@ def decide_parse_action(doc: UploadedDocument, db: Session,
     if chunk_count <= 0:
         return "reparse"
     fp = read_chunk_fingerprint(db, doc.id)
-    if not fp:
+    if (not fp or fp.get("document_id", doc.id) != doc.id
+            or fp.get("chunk_count", chunk_count) != chunk_count):
         return "reparse"
     params = effective_chunk_params(doc.project_id, chunk_params)
     if fp.get("parse") != build_parse_fingerprint(doc, params, backend):
@@ -283,7 +284,9 @@ def run_parse(document_id: int, backend: str = "auto",
     db: Session = SessionLocal()
     doc = None
     try:
-        doc = db.query(UploadedDocument).filter(UploadedDocument.id == document_id).first()
+        doc = db.query(UploadedDocument).filter(
+            UploadedDocument.id == document_id, UploadedDocument.deleted_at.is_(None)
+        ).with_for_update().first()
         if doc is None:
             raise ValueError(f"文档不存在: {document_id}")
         if not doc.storage_key:
@@ -297,6 +300,9 @@ def run_parse(document_id: int, backend: str = "auto",
 
         minio = get_minio_client()
         content = minio.get_bytes(settings.MINIO_BUCKET_UPLOADS, doc.storage_key)
+        digest = hashlib.sha256(content).hexdigest()
+        if doc.sha256 and digest != doc.sha256:
+            raise ValueError("原件与上传时的内容摘要不一致，请重新上传")
         _mark("fetch")
 
         _progress("parse", 30, f"解析中（{backend}）", {"filename": doc.filename})
@@ -333,6 +339,8 @@ def run_parse(document_id: int, backend: str = "auto",
         _progress("chunk", 70, "中文切片中", {"chars": len(full_text)})
         params = effective_chunk_params(doc.project_id, chunk_params)
         chunks = chunk_text(full_text, params)
+        if not chunks:
+            raise ValueError(f"文档 {doc.filename} 未产生有效切片，请检查内容或更换解析方式")
         quality = assess_parse_quality(full_text, chunks)
         for fmt in ("graph", "incomplete"):
             quality[fmt + "_records"] = len({c.meta["record_start"] for c in chunks
@@ -345,7 +353,16 @@ def run_parse(document_id: int, backend: str = "auto",
         _mark("chunk")
 
         # 本次解析产物的复用指纹（首切片携带；下次构建据此决定跳过/重嵌入）
+        doc = db.query(UploadedDocument).populate_existing().filter(
+            UploadedDocument.id == document_id, UploadedDocument.deleted_at.is_(None)
+        ).with_for_update().first()
+        if doc is None or (doc.sha256 and doc.sha256 != digest):
+            doc = None
+            raise ValueError("文档已删除或已更换，已放弃旧版解析结果")
+        doc.sha256 = digest
         fingerprint = {
+            "document_id": document_id,
+            "chunk_count": len(chunks),
             "version": PARSE_FINGERPRINT_VERSION,
             "parse": build_parse_fingerprint(doc, params, backend),
             "vector": build_vector_fingerprint(),
@@ -464,10 +481,7 @@ def _sync_chunks_to_vector_now(doc: UploadedDocument, chunks) -> int:
             logger.warning(f"[pipeline] Milvus 未启用，文档 {doc.id} 跳过向量入库")
             return 0
         try:
-            # Milvus 2.3 不支持 JSON 路径表达式（metadata["k"]），用已建索引的
-            # source_file 标量字段清理；同项目同名文件的旧向量一并清除（内容哈希去重兜底）
-            vm.delete_by_expr(
-                f'project_id == {doc.project_id} and source_file == "{doc.filename}"')
+            vm.delete_document_vectors(doc.project_id, doc.filename, doc.id)
         except Exception as e:  # noqa: BLE001 —— 清旧失败不阻断写入
             logger.warning(f"[pipeline] 文档 {doc.id} 旧向量清理失败: {e}")
         # 文本已写入独立的 text、source_quote（默认取 text）、chunk_text 字段。
@@ -488,6 +502,12 @@ def _sync_chunks_to_vector_now(doc: UploadedDocument, chunks) -> int:
                 m["record_context"] = ctx
             m["record_start"] = c.meta.get("record_start")
         written = vm.insert_data(texts, metas, project_id=doc.project_id, chunk_texts=texts)
+        with SessionLocal() as check:
+            active = check.query(UploadedDocument.id).filter(
+                UploadedDocument.id == doc.id, UploadedDocument.deleted_at.is_(None)).first()
+        if not active:
+            vm.delete_document_vectors(doc.project_id, doc.filename, doc.id)
+            return 0
         log = logger.info if written == len(chunks) else logger.warning
         log(f"[pipeline] 文档 {doc.id} 向量入库完成: {written}/{len(chunks)} 条")
         return written

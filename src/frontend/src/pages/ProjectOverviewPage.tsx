@@ -126,9 +126,7 @@ const ProjectOverviewPage: React.FC = () => {
     const structuredOnly = !!structuredStatus?.has_sources
         && !(summary?.schema?.classes_total ?? 0);
 
-    // 上传后自动起构建（2026-11-23）：文档卡上传成功即调用 pipelineApi.run，
-    // 这里把信号 +1 让进度面板立刻重查并订上 SSE——不需要用户再点「一键构建」，
-    // 也不需要人工确认构建有没有真的跑起来。
+    // 文档变化时刷新面板，不触发构建。
     const bumpPipelineSignal = useCallback(() => setPipelineSignal((v) => v + 1), []);
 
     // 生命周期状态只分 draft/building/ready/published，没有「中止/失败」——

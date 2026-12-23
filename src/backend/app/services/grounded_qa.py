@@ -66,7 +66,7 @@ def _extract_hops(question: str) -> int | None:
         if m:
             n = _to_int(m.group(1))
             if n and n >= 1:
-                return min(n, 8)
+                return n
     return None
 
 
@@ -313,7 +313,7 @@ def build_plan(question: str, graph, query) -> Plan | None:
     anchors, kinds, role = graph._query(question)
     pred_label, pred_ok = _predicate_matcher(question, graph)
     hops = _extract_hops(question)
-    default_hops = min(int(getattr(query, "max_expansion_hops", 8) or 8), 8)
+    default_hops = int(getattr(query, "max_expansion_hops", 128))
     q = question or ""
     # 复合解释题（原因/条件/例外/制度/时间/步骤）必须补齐原文，不进入纯拓扑确定性模板
     if re.search(r"为什么|为何|原因|条件|例外|制度|规定|条款|依据|时间|何时|多久|频率|周期|"
@@ -1765,7 +1765,7 @@ def _shared_fallback(plan: Plan, graph, query, log, book: SourceBook, start):
     log.setdefault("evidence_ids", [])
     log.setdefault("embedding_requests", 0)
     log.setdefault("generations", 0)
-    max_hops = min(plan.max_hops, 8)
+    max_hops = plan.max_hops
     try:
         refs = graph.sources(
             plan.question, max_hops,

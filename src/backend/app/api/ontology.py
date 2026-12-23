@@ -590,6 +590,9 @@ def update_project(
         if isinstance(existing_graph_data, dict) and "schema" in existing_graph_data:
             if "schema" not in new_graph_data:
                 new_graph_data["schema"] = existing_graph_data["schema"]
+        for field in ("identity_discovery", "narrative_stats"):
+            if field in existing_graph_data:
+                new_graph_data[field] = existing_graph_data[field]
         db_project.graph_data = new_graph_data
     if project_update.domain_id is not None:
         db_project.domain_id = project_update.domain_id

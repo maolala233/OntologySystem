@@ -165,16 +165,16 @@ class RetrievalQuery(BaseModel):
     use_graph: bool = True
     use_inferred: bool = True  # 是否注入语义推理引用（来源标注区分，不与事实混排）
     include_candidates: bool = True
-    # 兼容参数：未传（None）时由服务端 QA_DEFAULT_MODE 决定，不再默认 agent；
-    # 显式 qa_mode 优先于 graph_agent。避免前端默认 true 覆盖后端策略。
+    # 兼容参数：未传（None）时由服务端 QA_DEFAULT_MODE 决定，默认 agent；
+    # 显式 qa_mode 优先于 graph_agent。
     graph_agent: bool | None = None
     qa_mode: str | None = None  # grounded | agent
-    max_expansion_hops: int = 17  # 两侧各最多 8 跳，加一次身份匹配。普通邻域仍限两跳
+    max_expansion_hops: int = 128  # 有向搜索按需逐层扩展，普通邻域仍限两跳
     knowledge_domain: str | None = None  # 向量过滤表达式（权限隔离强制 project_id）
 
 
 def resolve_qa_mode(query: RetrievalQuery) -> str:
-    """显式 qa_mode > 兼容 graph_agent > 服务端默认配置（QA_DEFAULT_MODE，缺省 grounded）。"""
+    """显式 qa_mode > 兼容 graph_agent > 服务端默认配置（QA_DEFAULT_MODE，缺省 agent）。"""
     mode = str(getattr(query, "qa_mode", None) or "").strip().lower()
     if mode in ("grounded", "agent"):
         return mode
@@ -182,8 +182,8 @@ def resolve_qa_mode(query: RetrievalQuery) -> str:
         return "agent"
     if getattr(query, "graph_agent", None) is False:
         return "grounded"
-    configured = os.getenv("QA_DEFAULT_MODE", "grounded").strip().lower()
-    return "agent" if configured == "agent" else "grounded"
+    configured = os.getenv("QA_DEFAULT_MODE", "agent").strip().lower()
+    return "grounded" if configured == "grounded" else "agent"
 
 
 def _milvus_expr(query: RetrievalQuery) -> str:
@@ -960,13 +960,19 @@ def _rule_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     _onto_rows = (db.query(OntologyRule)
                   .filter(OntologyRule.project_id == query.project_id,
                           OntologyRule.enabled.is_(True)).all())
+    from app.services.rule_scope import preserves_endpoints, rule_label
+    classes = {c.get("label") for c in schema.get("classes") or [] if isinstance(c, dict)}
+    classes.update(k for r in _onto_rows for k in (r.if_subject_class, r.if_object_class))
+    _onto_rows = [r for r in _onto_rows if preserves_endpoints(
+        r.if_subject_class, r.then_predicate, r.if_object_class, classes)]
     n_onto = len(_onto_rows)
     for r in _onto_rows:
-        quote = (f"【推理规则】{r.name}：若「{r.if_subject_class}」"
+        _rlabel = rule_label(r.name)
+        quote = (f"【推理规则】{_rlabel}：若「{r.if_subject_class}」"
                  f"—[{r.if_predicate}]→「{r.if_object_class}」，"
                  f"则推断「{r.then_predicate}」")
         anchors = [r.if_subject_class, r.if_predicate, r.if_object_class,
-                   r.then_predicate, r.name]
+                   r.then_predicate, _rlabel]
         sc, _anchors = _score(quote, anchors)
         if _anchors == 0:
             continue
@@ -1013,7 +1019,7 @@ def _rule_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
                 quote="【数据规则清单】\n" + "\n".join(lines[:80]),
                 ref_type="axiom", score=0.98, evidence_kind="rule"))
         if _onto_rows:
-            lines = [f"- {r.name}：若「{r.if_subject_class}」—[{r.if_predicate}]→"
+            lines = [f"- {rule_label(r.name)}：若「{r.if_subject_class}」—[{r.if_predicate}]→"
                      f"「{r.if_object_class}」，则推断「{r.then_predicate}」"
                      for r in _onto_rows]
             overview.append(RetrievedSource(
@@ -1399,7 +1405,7 @@ def _inference_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSour
     out: list[RetrievedSource] = []
     for hits, r in scored[:MAX_INFERRED_SOURCES]:
         # 规则推理带规则名；蕴含推理标档位（owlrl/rdfs）
-        origin = f"规则「{r.rule_name}」" if r.rule_name else f"蕴含推理（{r.source}）"
+        origin = f"规则「{rule_label(r.rule_name)}」" if r.rule_name else f"语义推导（{r.source}）"
         out.append(RetrievedSource(
             doc_file="语义推理（非原始事实）",
             quote=f"{r.subject_label} —[{r.predicate_label}]→ {r.object_label}（{origin}推导，语义推理产物）",
@@ -1576,8 +1582,13 @@ def _path_rules(query, db, paths):
     if not witnessed:
         return []
     by_condition = {}
-    rules = db.query(OntologyRule).filter_by(project_id=query.project_id,enabled=True).order_by(OntologyRule.id)
+    rules = db.query(OntologyRule).filter_by(project_id=query.project_id,enabled=True).order_by(OntologyRule.id).all()
+    from app.services.rule_scope import preserves_endpoints
+    classes = {n["ontology_class"] for a, _, b in witnessed.values() for n in (a, b)}
+    classes.update(name for rule in rules for name in (rule.if_subject_class, rule.if_object_class))
     for rule in rules:
+        if not preserves_endpoints(rule.if_subject_class, rule.then_predicate, rule.if_object_class, classes):
+            continue
         by_condition.setdefault((rule.if_subject_class,rule.if_predicate,rule.if_object_class),[]).append(rule)
     proofs = []
     for a,edge,b in witnessed.values():
@@ -1585,12 +1596,13 @@ def _path_rules(query, db, paths):
         for rule in by_condition.get(key,()):
             if (a["id"],rule.then_predicate,b["id"]) in witnessed:
                 continue
-            quote = (f"依据规则「{rule.name}」（规则ID {rule.id}）和文档中的 {a['name']} —{edge['predicate']}→ "
+            _rlabel = rule_label(rule.name)
+            quote = (f"依据规则「{_rlabel}」（规则ID {rule.id}）和文档中的 {a['name']} —{edge['predicate']}→ "
                      f"{b['name']}，推导 {a['name']} —{rule.then_predicate}→ {b['name']}。该结论属于规则推导。")
             proofs.append(RetrievedSource(doc_file=edge["file"],source_document_id=edge["doc"],
                 chunk_index=edge["chunk"],ref_type="inference",evidence_kind="inference",
                 subject=a["name"],predicate=rule.then_predicate,object=b["name"],quote=quote,score=0.8,
-                verified_claims={"operation": "rule_proof", "rule_id": rule.id, "rule": rule.name,
+                verified_claims={"operation": "rule_proof", "rule_id": rule.id, "rule": rule_label(rule.name),
                                  "src": a["id"], "dst": b["id"], "premise": edge["predicate"],
                                  "conclusion": rule.then_predicate}))
             if len(proofs)>=MAX_INFERRED_RESERVED:
@@ -1753,7 +1765,15 @@ def retrieve(query: RetrievalQuery, db: Session | None = None, *, path_only: boo
     # 属性分布聚合：计数/构成题才跑（349 修复）
     if not paths and query.use_graph and db is not None and _profile["prop"]:
         sources.extend(_prop_distribution_sources(db, query))
-    sources.extend(_vector_sources(query))
+    vector_hits = _vector_sources(query)
+    if db is not None and vector_hits:
+        ids = {h.source_document_id for h in vector_hits if h.source_document_id}
+        if ids:
+            active = {i for (i,) in db.query(UploadedDocument.id).filter(
+                UploadedDocument.project_id == query.project_id, UploadedDocument.id.in_(ids),
+                UploadedDocument.deleted_at.is_(None), UploadedDocument.parse_status == "parsed")}
+            vector_hits = [h for h in vector_hits if not h.source_document_id or h.source_document_id in active]
+    sources.extend(vector_hits)
     # 关键词兜底始终参与融合（混合检索）：向量相似度对短段落/专有词弱的场景由
     # 词项命中补位；向量正常时两路结果按 (doc_file, quote) 去重互补
     if db is not None:
@@ -2572,7 +2592,7 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
                          llm: LLMClient | None = None,
                          system_prompt: str | None = None,
                          temperature: float | None = None) -> QAResult:
-    """问答统一入口：qa_mode=grounded 走确定性计划（默认），agent 保留 ReAct 对照。"""
+    """问答统一入口：默认走 agent（ReAct）；显式 qa_mode=grounded 保留确定性对照。"""
     mode = resolve_qa_mode(query)
     if mode == "agent" and query.use_graph:
         from app.services.graph_agent import run_agent

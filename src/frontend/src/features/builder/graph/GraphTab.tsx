@@ -1,3 +1,4 @@
+import IdentityPanel from './IdentityPanel';
 import { useCanvasPage } from '../../graph-explorer/useCanvasPage';
 /**
  * 构建器 · 实例探索 Tab：与「骨架编辑」统一布局（顶部引导条 + 可折叠类/实例列表 + 深色力导向画布）。
@@ -37,10 +38,14 @@ const CLASS_TYPES = new Set(['owl:Class', 'Class']);
 
 interface Props {
     projectId: number;
+    /** 当前是否处于图谱 Tab（切回时重新拉取，避免构建完成后仍展示旧图） */
+    active?: boolean;
+    /** 外部刷新信号（管线终态跃迁 +1） */
+    refreshSignal?: number;
     onChanged?: () => void;
 }
 
-const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
+const GraphTab: React.FC<Props> = ({ projectId, active = true, refreshSignal = 0, onChanged }) => {
     const navigate = useNavigate();
     const [refreshKey, setRefreshKey] = useState(0);
     const [taskId, setTaskId] = useState<string | null>(null);
@@ -58,6 +63,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
     const [graphEdges, setGraphEdges] = useState<any[]>([]);
     const [expandedNodeIds, setExpandedNodeIds] = useState<Set<string>>(new Set());
     // 节点详情走原探索器的 DetailDrawer 标准（相邻关系/溯源/合并/审核）；边用轻量抽屉
+    const [fusion, setFusion] = useState<React.ComponentProps<typeof IdentityPanel>['report']>();
     const [selectedNode, setSelectedNode] = useState<{ type: 'node'; id: string } | null>(null);
     const [selectedEdge, setSelectedEdge] = useState<any>(null);
     const [highlightNodeId, setHighlightNodeId] = useState<string | null>(null);
@@ -117,6 +123,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                 projectsApi.getGraphData(projectId),
             ]);
             setGraphNodes(gd.nodes || []);
+            setFusion(gd.identity_discovery);
             setGraphEdges(gd.edges || []);
             setIsPublished(!!p.is_published);
         } catch {
@@ -124,7 +131,10 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
         }
     }, [projectId]);
 
-    useEffect(() => { load(); }, [load, refreshKey]);
+    useEffect(() => {
+        if (!active) return;
+        load();
+    }, [load, refreshKey, refreshSignal, active]);
 
     const refresh = useCallback(() => {
         setRefreshKey((k) => k + 1);
@@ -806,7 +816,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                 AI 公理扫描
                             </Button>
                         </Tooltip>
-                        <Tooltip title="语义蕴含推理（OWL-RL/RDFS）+ 自定义规则推理；结果与原始事实分开存放">
+                        <Tooltip title="语义自动推导（OWL-RL/RDFS）+ 自定义规则推理；结果与原始事实分开存放">
                             <Button icon={<ExperimentOutlined />} onClick={() => setReasoningOpen(true)}>推理分析</Button>
                         </Tooltip>
                         <Tooltip title={hasUnsavedChanges ? '保存修改（含拖拽布局）' : '保存当前抽取结果'}>
@@ -929,6 +939,7 @@ const GraphTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                 )}
                             </div>
                             <div className="p-3 border-t flex-shrink-0" style={{ borderColor: '#1A2233', background: 'rgba(15, 20, 32, 0.6)' }}>
+                                <IdentityPanel report={fusion} nodes={graphNodes} />
                                 <div className="flex items-center justify-between text-xs" style={{ color: '#8B94AB' }}>
                                     <span className="flex items-center">
                                         <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ background: '#B585F2' }} />

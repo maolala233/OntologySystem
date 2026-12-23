@@ -92,7 +92,7 @@ export default function VerifyReportCard({ projectId, report, messageId }: Props
         <div className="text-xs text-gray-600 space-y-1">
             <div>
                 owlrl 错误 <span className="font-medium text-gray-800">{cons.owlrl_errors ?? '-'}</span> 项
-                （蕴含 {(cons as any).inferred_count ?? 0} 条）；
+                （自动推导 {(cons as any).inferred_count ?? 0} 条）；
                 SHACL 违例 <span className="font-medium text-gray-800">{cons.shacl_violations ?? '-'}</span> 条
                 {cons.shacl_error && <span className="text-red-500">（{cons.shacl_error}）</span>}
             </div>

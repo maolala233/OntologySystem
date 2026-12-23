@@ -183,6 +183,10 @@ class ExplicitGraphs:
                     },
                 )
                 props = {**context, **item}
+                # Keep row metadata distinguishable from intrinsic node properties.
+                anchor["locator"]["record_fields"] = sorted(context.keys() - item.keys())
+                anchor["locator"]["node_fields"] = sorted(item)
+                anchor["locator"]["original_label"] = name
                 for k in props:
                     if len(k) <= 128:
                         entry["properties"][k] = {"name": k, "data_type": "string"}

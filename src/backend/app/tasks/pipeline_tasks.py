@@ -312,6 +312,13 @@ def _sub_step_result(stage_key: str, step_key: str,
         if step_key == "write":
             return "已保存业务数据"
     if stage_key == "resolution":
+        groups = _n("fusion_groups") or 0
+        if groups and step_key == "detect":
+            return f"身份候选 {groups} 组，另有相似叫法 {_n('clusters_total') or 0} 组"
+        if groups and step_key == "merge":
+            other = (_n("auto_merged") or 0) + (_n("ai_merged") or 0)
+            return (f"融合重复记录 {_n('fusion_merged') or 0} 条，保留待定 {_n('fusion_pending') or 0} 组"
+                    + (f"，另合并 {other} 组相似叫法" if other else ""))
         if step_key == "load":
             n = _n("entities_scanned")
             if n is None:
@@ -450,7 +457,9 @@ def _attach_step_results(stage_key: str, steps: list[dict], stats: dict) -> list
                 # 否则用户看到复核步骤却没有结果可查（394 反馈）。
                 _detail = True
         if _detail and stage_key == "resolution":
-            if _key == "load":
+            if _key in ("detect", "merge") and stats.get("fusion_groups"):
+                _detail = True
+            elif _key == "load":
                 _detail = int(stats.get("entities_scanned") or 0) > 0
             elif _key == "detect":
                 _detail = int(stats.get("clusters_total") or 0) > 0
@@ -987,13 +996,22 @@ def _mine_business_rules(db, project_id: int) -> dict:
     import hashlib as _hashlib
     import json as _json
 
+    # Stream the fingerprint so a large graph does not need a second JSON copy.
+    facts = _hashlib.sha256()
+    for collection in ("nodes", "edges"):
+        for item in gd.get(collection) or []:
+            facts.update(_json.dumps(item, sort_keys=True, ensure_ascii=False).encode())
+            facts.update(b"\n")
     fp = _hashlib.sha256(_json.dumps({
         "classes": sorted(str(c.get("label")) for c in (schema.get("classes") or [])
                           if isinstance(c, dict)),
         "relations": sorted(str(o.get("label")) for o in
                             (schema.get("object_properties") or [])
                             if isinstance(o, dict)),
-        "doc_rules": len(doc_rules),
+        "rule_version": 2,
+        "source_rules": doc_rules,
+        "signatures": schema.get("object_properties"),
+        "facts_digest": facts.hexdigest(),
         "entities": db.query(Entity).filter(Entity.project_id == project_id).count(),
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     cache = gd.get("business_rules_cache") if isinstance(gd.get("business_rules_cache"), dict) else {}
@@ -1020,6 +1038,8 @@ def _mine_business_rules(db, project_id: int) -> dict:
         db.commit()
     result = {"rules_added": added, "mined": len(candidates or []),
               "doc_rules": len(doc_rules), "skipped": stats.get("skipped")}
+    if stats.get("skipped"):
+        return result
     try:
         from sqlalchemy import update as _sa_update
 
@@ -1285,6 +1305,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                             UploadedDocument.parse_status.in_(parse_statuses))
                     .all())
             # 阶段 A：等待在途解析（10s 轮询，上限 30 分钟；取消可中断）
+            input_versions = {d.id: d.sha256 for d in docs}
             parsing_ids = [d.id for d in docs if d.parse_status == "parsing"]
             if parsing_ids:
                 st["detail"] = f"等待 {len(parsing_ids)} 个解析中的文档…"
@@ -1360,7 +1381,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 else:
                     reused += 1
                 reason = _reason_map.get(action)
-                if reason is None:
+                if d.parse_status in ("uploaded", "failed"):
                     reason = ("上次解析失败，本次重新解析" if d.parse_status == "failed"
                               else "新上传文档，尚未解析")
                 parse_decisions.append({
@@ -1530,9 +1551,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         "page_count": _parse_res.get("page_count"),
                     })
                 profile_metric("parse_documents", parse_doc_times)
-                if todo and len(parse_failed) == len(todo):
+                if parse_failed:
                     st["status"] = "failed"
-                    st["detail"] = f"全部 {len(todo)} 个文档解析失败"
+                    st["detail"] = f"{len(parse_failed)}/{len(todo)} 个待解析文档失败，已暂停抽取"
                     _sub_stage_progress(
                         task_id, "parse",
                         min(99, math.ceil(100 * (0.05 + 0.95
@@ -1543,7 +1564,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                             resync_state="done" if resync else "skipped", resync_pct=100,
                             parse_state="failed", parse_pct=100))
                     profile_stage_end("parse", status="failed", detail=st["detail"])
-                    raise RuntimeError("全部文档解析失败，首因：" + parse_failed[0])
+                    raise RuntimeError(st["detail"] + "，首因：" + parse_failed[0])
                 st["status"] = "done"
                 parts = []
                 if todo:
@@ -1597,6 +1618,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     task_id, "parse", 100, f"解析完成（{st['detail']}）",
                     steps=_p_steps)
                 _prog("parse", f"解析完成（{st['detail']}）")
+            _fresh_read()
+            live = db.query(UploadedDocument.id, UploadedDocument.sha256, UploadedDocument.parse_status).filter(
+                UploadedDocument.project_id == project_id, UploadedDocument.deleted_at.is_(None)).all()
+            if set(input_versions) != {i for i, _, _ in live} or any(
+                    state != "parsed" or (input_versions[i] and input_versions[i] != sha)
+                    for i, sha, state in live):
+                st.update(status="failed", detail="文档版本发生变化或尚未解析完成，请确认文件后重新构建")
+                raise RuntimeError(st["detail"])
             profile_stage_end("parse", status=st["status"], detail=st["detail"])
 
             # 模型前置检查：解析不需要 LLM，抽取需要——缺配置时文档已解析完，
@@ -1661,17 +1690,25 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             from app.infrastructure.database import UploadedDocument as _Doc
 
             locked = bool(getattr(proj, "schema_locked", False) or schema.get("locked"))
-            active_docs = (db.query(_Doc.id, _Doc.updated_at)
+            active_docs = (db.query(_Doc.id, _Doc.updated_at, _Doc.sha256)
                            .filter(_Doc.project_id == project_id,
                                    _Doc.deleted_at.is_(None)).all())
-            active_doc_ids = {int(i) for i, _u in active_docs}
+            active_doc_ids = {int(i) for i, _, _ in active_docs}
             extracted_at = int(schema.get("extracted_at") or 0)
-            changed_doc_ids = [int(i) for i, _u in active_docs
-                               if extracted_at and _u
-                               and _u > _dt.utcfromtimestamp(extracted_at)]
             prev_sources = {int(x) for x in (schema.get("source_document_ids") or [])}
-            deleted_doc_ids = sorted(prev_sources - active_doc_ids) if prev_sources else []
+            prev_hashes = schema.get("source_document_hashes") or {}
+            changed_doc_ids = [
+                int(i) for i, updated, sha in active_docs
+                if (prev_sources and i not in prev_sources)
+                or (str(i) in prev_hashes and prev_hashes[str(i)] != sha)
+                or (str(i) not in prev_hashes and extracted_at and updated
+                    and updated > _dt.utcfromtimestamp(extracted_at))
+            ]
+            deleted_doc_ids = sorted(prev_sources - active_doc_ids)
             has_schema = bool(schema.get("classes"))
+            # 删除后补传不能只做增量合并，否则被删除的概念仍会保留。
+            if not locked and deleted_doc_ids and changed_doc_ids:
+                restart = True
 
             if locked:
                 _sk_meta = schema.get("skeleton") if isinstance(schema, dict) else {}
@@ -2377,6 +2414,24 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     if ev is not None:
                         summary["cq_evaluation_id"] = ev.id
                         summary["cq_graph_state"] = graph_state
+                        from app.services.cq_repair import repair_build_gaps
+
+                        if ev.answerable_count < ev.total_cq:
+                            _cancel_check()
+                            try:
+                                repair = repair_build_gaps(db, project_id, ev, model_config_id)
+                                if repair:
+                                    summary["cq_repair"] = repair
+                                    db.commit()
+                                    if repair.get("added"):
+                                        from app.infrastructure.database import CqEvaluation
+                                        ev = db.get(CqEvaluation, repair["evaluation_id"])
+                                        summary["cq_evaluation_id"] = ev.id
+                                        summary["cq_graph_state"] = ensure_rdf_graphs(project_id, rebuild=True)
+                            except Exception as repair_error:
+                                db.rollback()
+                                from app.core.logging import logger as repair_logger
+                                repair_logger.warning("CQ 定向补抽未完成 %s", type(repair_error).__name__)
                         _report_cache = cq_cache_entry(cq_eval_fingerprint(db, project_id), ev)
                         ok = ev.answerable_count == ev.total_cq
                         mode_note = "（SPARQL 实查）" if ev.mode == "sparql+retrieval" else ""

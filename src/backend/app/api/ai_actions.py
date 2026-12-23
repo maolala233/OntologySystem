@@ -820,7 +820,7 @@ def build_step_details(project_id: int, stage: str, step: str,
                     push(("、".join(dups) + f" → {canonical}") if dups else canonical,
                          f"合并为「{canonical}」· 共 {max(1, n)} 条重复记录",
                          badge="合并")
-            else:
+            elif not gd.get("identity_discovery"):
                 # 再退回规范对象 aliases 反推合并组
                 ents = (db.query(Entity)
                         .filter(Entity.project_id == project_id,
@@ -1025,9 +1025,10 @@ def build_step_details(project_id: int, stage: str, step: str,
             push(f"{r.target_class or '数据表'} · {r.target_column}",
                  f"{_type_cn.get(str(r.rule_type), r.rule_type)}：{op.strip() + ' ' if op.strip() else ''}{val}",
                  badge="列级规则")
+        from app.services.rule_scope import rule_label
         for r in rules[:max(0, limit - len(_data_rules))]:
-            push(r.name, f"IF {r.if_subject_class}—{r.if_predicate}→{r.if_object_class}"
-                         f" THEN {r.then_predicate}", badge="业务规则")
+            push(rule_label(r.name), f"若 {r.if_subject_class}—{r.if_predicate}→{r.if_object_class}"
+                                     f"，则 {r.then_predicate}", badge="业务规则")
     elif stage == "adjudicate" and step == "cq_eval":
         ev = (db.query(CqEvaluation)
               .filter(CqEvaluation.project_id == project_id)
@@ -1115,5 +1116,34 @@ def build_step_details(project_id: int, stage: str, step: str,
         title = "AI 处理结果"
         for r in rows:
             push(r.reason or r.item_type, f"{r.item_type} · {r.status}")
+    if stage == "resolution" and step in ("detect", "merge"):
+        report = gd.get("identity_discovery") or {}
+        decisions = report.get("decisions") or []
+        if decisions or report.get("limited"):
+            title = "同一对象候选与依据" if step == "detect" else "实体身份判断与合并结果"
+            original = items
+            items = []
+            labels = {}
+            for node in gd.get("nodes", []):
+                data = node.get("data") or {}
+                labels[node["id"]] = data.get("label")
+                for record in data.get("identity_records") or []:
+                    labels[record.get("original_id")] = record.get("label")
+            for d in decisions[:limit]:
+                names = d.get("labels") or [labels.get(i) or str(i) for i in d["members"]]
+                policy = d.get("policy") or report.get("policies", {}).get(d["type"], {})
+                badge = "已统一" if d.get("canonical") else (
+                    "不同对象" if d["decision"] == "DIFFERENT" else "保留待定")
+                why = [d.get("reason") or ""]
+                for field, display in (("keys", "身份键"), ("scope", "作用域"), ("context", "上下文")):
+                    if policy.get(field):
+                        why.append(display + " · " + "、".join(policy[field]))
+                if d.get("conflicts"):
+                    why.append("差异或缺失 · " + "、".join(d["conflicts"]))
+                push(" / ".join(names), " ｜ ".join(why), badge=badge, section=d["type"])
+            if report.get("limited"):
+                push("部分候选尚未完成判断", "保留原记录，未自动合并", badge="保留待定")
+            total += len(decisions) + int(bool(report.get("limited")))
+            items.extend(original)
     return {"title": title, "total": total,
-            "items": items[:limit], "truncated": total > len(items)}
+            "items": items[:limit], "truncated": total > min(limit, len(items))}

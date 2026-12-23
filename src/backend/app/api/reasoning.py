@@ -117,8 +117,10 @@ def list_rules(project_id: int, current_user: User = Depends(get_current_user),
     _load_project_or_404(project_id, db)
     rules = db.query(OntologyRule).filter(
         OntologyRule.project_id == project_id).order_by(OntologyRule.id).all()
+    from app.services.rule_scope import rule_label
+
     return {"items": [
-        {"id": r.id, "name": r.name, "if_subject_class": r.if_subject_class,
+        {"id": r.id, "name": rule_label(r.name), "if_subject_class": r.if_subject_class,
          "if_predicate": r.if_predicate, "if_object_class": r.if_object_class,
          "then_predicate": r.then_predicate, "enabled": bool(r.enabled),
          "created_at": r.created_at.isoformat() if r.created_at else None}
@@ -134,11 +136,15 @@ def create_rule(project_id: int, body: RuleBody,
     _load_project_or_404(project_id, db)
     if not body.name.strip() or not body.then_predicate.strip():
         raise HTTPException(status_code=400, detail="规则名称与结论谓词不能为空")
-    rule = OntologyRule(project_id=project_id, **body.model_dump())
+    from app.services.rule_scope import rule_label
+
+    data = body.model_dump()
+    data["name"] = rule_label(data.get("name") or "")
+    rule = OntologyRule(project_id=project_id, **data)
     db.add(rule)
     db.commit()
     db.refresh(rule)
-    return {"id": rule.id, "name": rule.name}
+    return {"id": rule.id, "name": rule_label(rule.name)}
 
 
 @router.put("/reasoning/rules/{rule_id}", dependencies=[Depends(require_module("resolution"))])
@@ -147,10 +153,14 @@ def update_rule(project_id: int, rule_id: int, body: RuleBody,
     """更新规则（含启停）。"""
     require_project_role(project_id, "editor", current_user, db)
     rule = _load_rule_or_404(project_id, rule_id, db)
-    for k, v in body.model_dump().items():
+    from app.services.rule_scope import rule_label
+
+    data = body.model_dump()
+    data["name"] = rule_label(data.get("name") or "")
+    for k, v in data.items():
         setattr(rule, k, v)
     db.commit()
-    return {"id": rule.id, "name": rule.name, "enabled": bool(rule.enabled)}
+    return {"id": rule.id, "name": rule_label(rule.name), "enabled": bool(rule.enabled)}
 
 
 @router.delete("/reasoning/rules/{rule_id}", dependencies=[Depends(require_module("resolution"))])

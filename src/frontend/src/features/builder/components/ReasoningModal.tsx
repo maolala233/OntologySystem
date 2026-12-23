@@ -15,8 +15,8 @@ import apiClient from '../../../api/client';
 import { triggerBlobDownload } from '../../../utils/blobDownload';
 
 const SOURCE_TAG: Record<string, { color: string; label: string }> = {
-    owlrl: { color: '#5B8DEF', label: 'OWL-RL 蕴含' },
-    rdfs: { color: '#36CFC9', label: 'RDFS 蕴含' },
+    owlrl: { color: '#5B8DEF', label: 'OWL-RL 自动推导' },
+    rdfs: { color: '#36CFC9', label: 'RDFS 自动推导' },
     rule: { color: '#B585F2', label: '规则推理' },
 };
 
@@ -372,7 +372,7 @@ const ReasoningModal: React.FC<{
 
     return (
         <Modal
-            title={<span><ExperimentOutlined style={{ color: '#B585F2', marginRight: 8 }} />推理分析（蕴含推理 + 规则引擎）</span>}
+            title={<span><ExperimentOutlined style={{ color: '#B585F2', marginRight: 8 }} />推理分析（自动推导 + 规则引擎）</span>}
             open={open}
             onCancel={onClose}
             width={860}
@@ -419,7 +419,7 @@ const ReasoningModal: React.FC<{
                     <span className="text-sm">事实 <b>{summary.fact_triples}</b> 条</span>
                     <span className="text-gray-500">→</span>
                     <span className="text-sm">推理得出 <b style={{ color: '#B585F2' }}>{summary.inferred_total}</b> 条</span>
-                    <Tag color="blue">OWL-RL/RDFS 蕴含 {summary.inferred_entailment}</Tag>
+                    <Tag color="blue">OWL-RL/RDFS 自动推导 {summary.inferred_entailment}</Tag>
                     <Tag color="purple">规则推理 {summary.inferred_rule}</Tag>
                     {summary.truncated && <Tag color="orange">超出 {summary.persisted} 条已截断展示</Tag>}
                 </div>
@@ -432,7 +432,7 @@ const ReasoningModal: React.FC<{
                 <div className="flex-1" />
                 <Radio.Group size="small" value={sourceFilter} onChange={(e) => { setSourceFilter(e.target.value); setPage(1); loadResults(e.target.value, 1); }}>
                     <Radio.Button value={undefined}>全部</Radio.Button>
-                    <Radio.Button value="owlrl">蕴含</Radio.Button>
+                    <Radio.Button value="owlrl">自动推导</Radio.Button>
                     <Radio.Button value="rule">规则</Radio.Button>
                 </Radio.Group>
                 <Button size="small" icon={<ReloadOutlined />} onClick={() => loadResults(sourceFilter)} />
@@ -600,8 +600,8 @@ const ReasoningModal: React.FC<{
                 </div>
                 <div className="mb-3 text-xs text-gray-500">
                     规则：当主体属于「主语类」（含子类）、经「谓词」连接到「宾语类」（含子类）的实例时，
-                    自动推导出两者之间的「结论谓词」关系。规则同时作用于原始事实与蕴含结果（链式推理：
-                    蕴含先推出的关系可以继续触发规则）。推导结果只进推理结果，不改原始事实。
+                    自动推导出两者之间的「结论谓词」关系。规则同时作用于原始事实与自动推导结果（链式推理：
+                    自动推导先推出的关系可以继续触发规则）。推导结果只进推理结果，不改原始事实。
                 </div>
                 {suggestions !== null && (
                     suggestions.length === 0 ? (

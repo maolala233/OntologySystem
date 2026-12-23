@@ -65,6 +65,8 @@ def repair_plan(index, spec, result):
     """
     if not isinstance(result, dict) or not result.get("gap"):
         return None
+    if result.get("gap") in ("budget_exceeded", "invalid_spec"):
+        return None
     if result.get("needs_rebuild") is not True and result.get("needs_rebuild") is not None:
         return None
     names: list[str] = []
@@ -114,7 +116,7 @@ def _assess_path(index, spec):
         isinstance(subject, str)
         and subject.strip()
         and isinstance(steps, list)
-        and 1 <= len(steps) <= 8
+        and 1 <= len(steps) <= 128
         and all(isinstance(s, str) and s.strip() for s in steps)
         and (targets is not None or count is not None)
         and (
@@ -123,12 +125,16 @@ def _assess_path(index, spec):
         )
         and (count is None or (type(count) is int and count > 0))
     ):
-        return fail("请指定起点、1 至 8 个有向谓词及预期目标集合或正整数数量", "invalid_spec")
+        return fail("请指定起点、1 至 128 个有向谓词及预期目标集合或正整数数量", "invalid_spec")
     seeds = index.names.get(_norm(subject), set())
     if len(seeds) != 1:
         return fail("起点缺失或同名，请核对唯一标识", "anchor_missing")
     frontier = {next(iter(seeds))}
+    remaining = 50000
     for step in steps:
+        remaining -= sum(len(index.down.get(i, ())) for i in frontier)
+        if remaining < 0:
+            return fail("路径搜索已达到计算预算，尚未完整核对", "budget_exceeded")
         frontier = {edge.dst for i in frontier for edge in index.down.get(i, ()) if edge.predicate == step}
         if not frontier:
             return fail(f"缺少可定位的有向关系 {step}", "edge_missing")

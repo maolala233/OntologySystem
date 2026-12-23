@@ -115,6 +115,12 @@ def generate_build_report(db: Session, project_id: int,
                      f"关系 **{st['relations']}**", ""]
 
     stats = proj[2] if isinstance(proj[2], dict) else {}
+    if fusion := stats.get("fusion"):
+        lines += ["### 跨来源身份与关系",
+                  f"候选 {fusion['groups']} 组，合并重复实例 {fusion['merged']} 条，"
+                  f"合并重复关系 {fusion['duplicate_edges']} 条，保留待定 {fusion['pending']} 组。",
+                  f"组合路径模板 {fusion['paths']} 条，模型调用 {fusion['calls']} 次，复用 {fusion['reused']} 批。",
+                  "本次分析覆盖部分候选。" if fusion.get("limited") else "", ""]
     if stats.get("identity_conflicts"):
         lines += [f"同名冲突 {stats['identity_conflicts']} 组，暂缓 {stats.get('ambiguous_edges', 0)} 条端点不明确的关系。", ""]
     if "identity_groups" in stats:

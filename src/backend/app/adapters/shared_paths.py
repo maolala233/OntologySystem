@@ -75,37 +75,41 @@ def _branches(graph, members, stops, hops, *, direction="up", predicate="", dead
     """
     found = {}
     members = frozenset(members)
-    visited_count = 0
+    scanned = materialized = 0
+    down = direction == "down"
+    adj = graph.down if down else graph.up
     for member in sorted(members):
-        queue = deque([((member,), (), member)])
-        seen = {member}
+        queue = deque([(member, 0)])
+        parent = {member: None}
         while queue:
-            visited_count += 1
-            if visited_count % 128 == 0 and deadline is not None and time.monotonic() >= deadline:
-                return None
-            ids, edges, cur = queue.popleft()
-            if cur in stops and edges and cur not in members:
-                if cur not in found or len(edges) < len(found[cur][1]):
-                    found[cur] = ids, edges
+            cur, depth = queue.popleft()
+            if cur in stops and depth and cur not in members:
+                if cur not in found or depth < len(found[cur][1]):
+                    materialized += depth
+                    if materialized > 50000:
+                        return None
+                    ids, edges = [cur], []
+                    while ids[-1] != member:
+                        prev, edge = parent[ids[-1]]
+                        ids.append(prev)
+                        edges.append(edge)
+                    if down:
+                        ids.reverse()
+                        edges.reverse()
+                    found[cur] = tuple(ids), tuple(edges)
                 continue
-            if len(edges) >= hops:
+            if depth >= hops:
                 continue
-            if direction == "down":
-                for e in graph.down.get(cur, ()):
-                    if not edges and predicate and predicate not in e.predicate:
-                        continue
-                    if e.dst in seen:
-                        continue
-                    seen.add(e.dst)
-                    queue.append((ids + (e.dst,), edges + (e,), e.dst))
-            else:
-                for e in graph.up.get(cur, ()):
-                    if not edges and predicate and predicate not in e.predicate:
-                        continue
-                    if e.src in seen:
-                        continue
-                    seen.add(e.src)
-                    queue.append(((e.src,) + ids, (e,) + edges, e.src))
+            for edge in adj.get(cur, ()):
+                scanned += 1
+                if scanned > 50000 or (scanned % 128 == 0 and deadline is not None and time.monotonic() >= deadline):
+                    return None
+                if not depth and predicate and predicate not in edge.predicate:
+                    continue
+                nxt = edge.dst if down else edge.src
+                if nxt not in parent:
+                    parent[nxt] = cur, edge
+                    queue.append((nxt, depth + 1))
     return found
 
 
@@ -183,7 +187,7 @@ def shared_sources(
             if value:
                 unmatched = unmatched.replace(str(value).lower(), " ")
     tokens = re.findall(r"[a-z0-9_.-]{3,}", unmatched)
-    if len(selected) > 2 or (plan is None and any(t not in graph.names and t not in graph.kinds and t not in graph.tags for t in tokens)):
+    if len(selected) > 6 or (plan is None and any(t not in graph.names and t not in graph.kinds and t not in graph.tags for t in tokens)):
         _mark(reason="unresolved_tokens", tokens=tokens[:8])
         return []
     if not selected and not assets and not re.search(r"共享|共用|共同|相同|同一|跨系统|横向|交集", question):
@@ -222,7 +226,7 @@ def shared_sources(
         for direction in directions:
             current = {min(selected)}
             visited = set(current)
-            for _ in range(min(hops, 8)):
+            for _ in range(hops):
                 nxt = set()
                 for i in current:
                     if direction == "up":
@@ -275,7 +279,7 @@ def shared_sources(
         # 双向（指南 P0-3）：up = 交点是共同下游资源（如共用交换机）；
         # down = 交点是共同上游依赖（如都依赖的服务）。两条路径保持原始箭头。
         for direction in directions:
-            paths = _branches(graph, members, stops, min(8, hops), direction=direction,
+            paths = _branches(graph, members, stops, hops, direction=direction,
                               predicate=plan.predicate, deadline=_deadline)
             if paths is None:
                 budget_hit = True
@@ -297,7 +301,7 @@ def shared_sources(
             peers = _dedupe_peers(graph, peers, paths)
             # 两个锚点本身就共享同一记录时（A 与 B 的共同设备），交点即答案，
             # 不需要再找第三个端点；只有单锚点枚举才要求至少一个 peer。
-            if not peers and not (len(selected) == 2 and selected.issubset(paths.keys())):
+            if not peers and not (len(selected) >= 2 and selected.issubset(paths.keys())):
                 dropped["target_empty"] += 1
                 continue
             peer_key = (key, tuple(sorted(peers)))
@@ -564,15 +568,18 @@ def separate_conflicts(entities, relations, doc_ids, policies=None):
             continue
         keys = conflicting_keys(e.props for e in candidates)
         declared = {k for e in candidates for fields in (policies or {}).get(e.class_label, ()) for k in fields}
-        if declared:
-            keys = sorted(set(keys) | declared)
+        # Retain source-specific evidence even if two documents agree on a global ID.
+        from app.adapters.object_identity import global_key
+        scoped = {k for e in candidates for k, _ in global_key(e.props)}
+        if declared or scoped:
+            keys = sorted(set(keys) | declared | scoped)
         if not keys:
             continue
         conflicts.add(label)
         for entity in candidates:
             doc = doc_ids.get(entity.chunk_index)
             signature = tuple(_value(entity.props.get(k)) for k in keys)
-            if declared or not all(signature):
+            if declared or scoped or not all(signature):
                 signature += (str(doc),)
             suffix = sha256(repr((keys, signature, entity.class_label)).encode()).hexdigest()[:12]
             entity.label = f"{entity.label[:235]} [{suffix}]"

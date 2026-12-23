@@ -36,7 +36,7 @@ _TAGS = ("role", "roles", "ip_label", "tag", "tags", "engine", "component", "角
 _PATH = re.compile(
     r"拓扑|连通|联通|关系图|画图|相关|相连|路径|链路|上下游|上游|下游|下沉|关联|联系|连接|关系|依赖|部署|承载|运行|挂载|归属|属于|经过|定位|对应|映射|在哪|涉及|包含|参与|需要|用到"
 )
-_LIMIT = 8
+_LIMIT = 50000
 
 # 跨请求图索引缓存（指南 P1-2）：每次 QA 重建 14.7k 节点/41k 边索引约 1s。
 # 按项目、文档版本及行表变化复用。强制验收仅读取当前事务，不发布未提交的索引。
@@ -547,7 +547,11 @@ class PathIndex:
                 ]
             if (hops > 1 or (hops == 1 and shared_intent(question))) and not strict:
                 required = [k for k in kinds if a.kind not in k and b.kind not in k]
-                if len(required) <= 5:
+                if route and not required and role is None and not direct and hops > 8 and len(self.nodes) > 1000:
+                    # Dedicated single-predecessor BFS for unconstrained deep pairs on large graphs.
+                    chains = (path for path in connectivity._walk(route, {b.id}, hops) if len(path[1]) > 1)
+                    refs.extend(self._path_refs(question, chains, indirect=True))
+                elif len(required) <= 5:
                     chains = (
                         (ids, edges, b.id)
                         for ids, edges in self._walk(a.id, required, role, {b.id}, hops)
@@ -556,7 +560,7 @@ class PathIndex:
                     refs.extend(self._path_refs(question, chains, indirect=True, topology=route))
                 if not direct or explain_gap:
                     stats: dict = {}
-                    shared_refs = shared_sources(self, question, min(17, hops),
+                    shared_refs = shared_sources(self, question, hops,
                                                  pair=(a.id, b.id), explain=stats, candidates_enabled=include_candidates,
                                                  parsed=parsed, topology=route,
                                                  directions=("up", "down") if route else None)
@@ -583,7 +587,7 @@ class PathIndex:
             stats: dict = {}
             route = (connectivity.Topology(self, next(iter(anchors[0])), "peers")
                      if len(anchors) == 1 and len(anchors[0]) == 1 and shared_intent(question) else None)
-            shared = shared_sources(self, question, min(17, hops), explain=stats,
+            shared = shared_sources(self, question, hops, explain=stats,
                                     candidates_enabled=include_candidates, parsed=parsed, topology=route)
             if route and shared:
                 route.partial = bool(stats.get("partial"))
@@ -735,7 +739,7 @@ def project_path_index(db, query, *, force=False, required=False):
                          UploadedDocument.deleted_at.is_(None)).order_by(UploadedDocument.id).all())
         names = {r.id: r.filename for r in docs}
         cache_key = None
-        if not force and _INDEX_TTL > 0:
+        if not force and not db.in_nested_transaction() and _INDEX_TTL > 0:
             version = db.query(Project.updated_at).filter(Project.id == pid).scalar()
             if version is not None:
                 # Include active row generations, status changes and source retirements.
@@ -836,6 +840,8 @@ def project_path_index(db, query, *, force=False, required=False):
             ).filter(Relation.is_class_edge.is_(False))
         )
         index = PathIndex(vertices, edges, names)
+        templates = db.query(Project.graph_data["identity_discovery"]["paths"]).filter(Project.id == pid).scalar()
+        index.path_templates = templates if isinstance(templates, list) else []
         index.freeze()
         db.info["explicit_paths"] = (pid, db.get_transaction(), index)
         if cache_key is not None:

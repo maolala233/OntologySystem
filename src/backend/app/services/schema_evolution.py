@@ -80,6 +80,22 @@ def _merge_props(target: dict, incoming: dict, added: list[str]) -> None:
         target["properties"] = props
 
 
+def _refresh_anchor(target: dict, incoming: dict, active: set[int] | None) -> None:
+    """同名文件替换后旧文档已删除：把旧元素锚点迁移到新文档的抽取结果，避免被误判待移除。"""
+    if not active or not isinstance(incoming, dict):
+        return
+    new_ids = element_document_ids(incoming)
+    if not (new_ids & active):
+        return
+    old_ids = element_document_ids(target)
+    if old_ids and old_ids & active:
+        return
+    for key in ("source_document_id", "source_chunk_no", "_source_doc", "_source_chunk_index",
+                "locator", "evidence"):
+        if incoming.get(key) is not None:
+            target[key] = incoming.get(key)
+
+
 def _fill_anchor(target: dict, incoming: dict) -> None:
     """旧元素缺文档锚点时用新抽到的补上（只补元数据，不改语义）；
     历史骨架（尤其导入/修复前抽取）没有锚点，不补就永远无法参与删档检测。"""
@@ -133,6 +149,7 @@ def merge_schema(existing: dict | None, incoming: dict | None, *,
         _merge_aliases(old, label, cls.get("aliases"))
         _merge_props(old, cls, added_props)
         _fill_anchor(old, cls)
+        _refresh_anchor(old, cls, active)
         # 定义：旧的有定义且新定义不同 → 冲突，不覆盖
         new_def = str(cls.get("definition") or "").strip()
         old_def = str(old.get("definition") or "").strip()
@@ -172,6 +189,7 @@ def merge_schema(existing: dict | None, incoming: dict | None, *,
             old_op = op_by_key.get(key)
             if isinstance(old_op, dict):
                 _fill_anchor(old_op, op)
+                _refresh_anchor(old_op, op, active)
             continue
         same = by_label.get(_norm(label))
         if same:
@@ -199,6 +217,10 @@ def merge_schema(existing: dict | None, incoming: dict | None, *,
         if name and _norm(name) not in dt_names:
             dt.append(item)
             dt_names.add(_norm(name))
+        elif name:
+            existing = next((d for d in dt if isinstance(d, dict) and _norm(d.get("name")) == _norm(name)), None)
+            if existing is not None:
+                _refresh_anchor(existing, item, active)
             added_datatypes.append(name)
     base["datatype_properties"] = dt
 
@@ -212,6 +234,10 @@ def merge_schema(existing: dict | None, incoming: dict | None, *,
         if stmt and _norm(stmt) not in rule_keys:
             rules.append(rule)
             rule_keys.add(_norm(stmt))
+        elif stmt:
+            existing = next((r for r in rules if isinstance(r, dict) and _norm(r.get("statement")) == _norm(stmt)), None)
+            if existing is not None:
+                _refresh_anchor(existing, rule, active)
     base["business_rules"] = rules
 
     # ── 结构映射：按签名保留旧、追加新 ──
@@ -224,6 +250,10 @@ def merge_schema(existing: dict | None, incoming: dict | None, *,
         if sig and sig not in map_sigs:
             maps.append(m)
             map_sigs.add(sig)
+        elif sig:
+            existing = next((x for x in maps if isinstance(x, dict) and str(x.get("signature") or "") == sig), None)
+            if existing is not None:
+                _refresh_anchor(existing, m, active)
             added_maps.append(sig)
     base["structure_maps"] = maps
 

@@ -1,3 +1,5 @@
+import { spacingLabel, edgeHasAxiom, edgeAxiomSuffix } from './graphLabels';
+export { spacingLabel } from './graphLabels';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { forceSimulation, forceLink, forceManyBody, forceCenter, forceCollide, forceX, forceY } from 'd3-force';
 import { select } from 'd3-selection';
@@ -77,35 +79,6 @@ const EDGE_CLICK_WIDTH = 20;
  * 现在统一走元素级 opacity，线和箭头一起淡，非相关元素也只是退到背景，不会「消失」。
  */
 const HOVER_DIM_OPACITY = 0.3;
-
-/** 「节点间距」档位的人话标签（0=紧凑 … 100=宽松）：画布内的卡片与外部工具条共用这一套口径 */
-export const spacingLabel = (value: number): string => {
-    if (value < 25) return '紧凑';
-    if (value < 50) return '较紧';
-    if (value === 50) return '标准';
-    if (value < 75) return '较松';
-    return '宽松';
-};
-
-// 边公理摘要（2 期可视化）：悬停标签追加后缀；带公理的边整条换紫色描边
-const edgeAxiomSuffix = (data: any): string => {
-    const ax = data?.axioms || {};
-    const parts: string[] = [];
-    if (ax.functional) parts.push('函数');
-    if (ax.transitive) parts.push('传递');
-    if (ax.symmetric) parts.push('对称');
-    if (ax.inverse_of) parts.push(`逆:${ax.inverse_of}`);
-    if (data?.min_cardinality != null || data?.max_cardinality != null) {
-        parts.push(`[${data?.min_cardinality ?? 0}..${data?.max_cardinality ?? '*'}]`);
-    }
-    return parts.length ? ' · ' + parts.join(' ') : '';
-};
-
-const edgeHasAxiom = (data: any): boolean => {
-    const ax = data?.axioms || {};
-    return !!(ax.functional || ax.transitive || ax.symmetric || ax.inverse_of ||
-        data?.min_cardinality != null || data?.max_cardinality != null);
-};
 
 interface D3ForceGraphProps {
     nodes: OntologyNode[];
@@ -1544,7 +1517,7 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
             .on("zoom", (event: any) => {
                 const transform = event.transform;
                 zoomTransformRef.current = transform;
-                setZoomLevel(transform.k);
+
                 const mainG = svg.select("g.main-group");
                 mainG.attr("transform", transform.toString());
                 // 平移缩放时隐藏悬停提示/标签，避免停留陈旧位置
@@ -1560,6 +1533,7 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
                     }, 160);
                 }
             });
+        zoomBehavior.on("end", event => setZoomLevel(event.transform.k));
         svg.call(zoomBehavior);
         zoomBehaviorRef.current = zoomBehavior;
         return () => {
@@ -1567,35 +1541,6 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
             svg.on(".zoom", null);
         };
     }, []);
-
-    // 聚焦请求：把目标节点平移缩放到画布中心（seq 变化触发）
-    const focusSeqRef = useRef(0);
-    useEffect(() => {
-        if (!focusRequest?.nodeId) return;
-        if (focusRequest.seq === focusSeqRef.current) return;
-        focusSeqRef.current = focusRequest.seq;
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        let tries = 0;
-        const attempt = () => {
-            const nd = d3NodesRef.current.get(focusRequest.nodeId);
-            const zoomBehavior = zoomBehaviorRef.current;
-            // 节点刚展开/布局刚重建时可能还没进 d3Nodes：短轮询重试几次，
-            // 否则一次 early-return 就把 seq 消费掉，表现为"点了没反应"。
-            if ((!nd || nd.x == null || !zoomBehavior) && tries < 10) {
-                tries += 1;
-                timer = setTimeout(attempt, 120);
-                return;
-            }
-            if (!nd || nd.x == null || !zoomBehavior) return;
-            const k = 1.4;
-            const t = zoomIdentity.translate(width / 2 - k * nd.x, height / 2 - k * nd.y).scale(k);
-            select(svgRef.current)
-                .transition().duration(500)
-                .call(zoomBehavior.transform, t);
-        };
-        attempt();
-        return () => { if (timer != null) clearTimeout(timer); };
-    }, [focusRequest?.seq, focusRequest?.nodeId, width, height]);
 
     // 固定邻域变化（设置/清除）时重刷高亮：hoverId=null → 落到 pin 或还原
     useEffect(() => {
@@ -1658,6 +1603,35 @@ const D3ForceGraph: React.FC<D3ForceGraphProps> = ({
             if (simulationRef.current) simulationRef.current.stop();
         };
     }, []);
+
+    // 聚焦请求：把目标节点平移缩放到画布中心（seq 变化触发）
+    const focusSeqRef = useRef(0);
+    useEffect(() => {
+        if (!focusRequest?.nodeId) return;
+        if (focusRequest.seq === focusSeqRef.current) return;
+        focusSeqRef.current = focusRequest.seq;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let tries = 0;
+        const attempt = () => {
+            const nd = d3NodesRef.current.get(focusRequest.nodeId);
+            const zoomBehavior = zoomBehaviorRef.current;
+            // 节点刚展开/布局刚重建时可能还没进 d3Nodes：短轮询重试几次，
+            // 否则一次 early-return 就把 seq 消费掉，表现为"点了没反应"。
+            if ((!nd || nd.x == null || !zoomBehavior) && tries < 10) {
+                tries += 1;
+                timer = setTimeout(attempt, 120);
+                return;
+            }
+            if (!nd || nd.x == null || !zoomBehavior) return;
+            const k = 1.4;
+            const t = zoomIdentity.translate(width / 2 - k * nd.x, height / 2 - k * nd.y).scale(k);
+            select(svgRef.current)
+                .transition().duration(500)
+                .call(zoomBehavior.transform, t);
+        };
+        attempt();
+        return () => { if (timer != null) clearTimeout(timer); };
+    }, [focusRequest?.seq, focusRequest?.nodeId, width, height]);
 
     // 「节点间距」滑杆本体：card / pill 两种外框共用，避免两处各写一份
     const spacingBody = (

@@ -144,7 +144,7 @@ def test_topology_reaches_model_mcp_and_stream_even_on_model_failure(monkeypatch
 
     graph = labs()
     q = "星桥研究院和哪些机构相关？请输出拓扑图。"
-    query = retrieval.RetrievalQuery(project_id=9, question=q)
+    query = retrieval.RetrievalQuery(project_id=9, question=q, qa_mode="grounded")
     monkeypatch.setattr(graph_paths, "path_sources", lambda db, query, **kw: graph.sources(query.question, 4))
     sources = graph.sources(q, 4)
     assert retrieval._shared_answer_violation(q, sources, "查不到直接关系，画不出来。[1]")

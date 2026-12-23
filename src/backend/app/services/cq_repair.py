@@ -159,7 +159,8 @@ def _stage_candidates(
     return created, existing
 
 
-def execute_repair_plan(db: Session, project_id: int, plan: dict, *, mode: str = "dry_run") -> dict:
+def execute_repair_plan(db: Session, project_id: int, plan: dict, *, mode: str = "dry_run",
+                        model_config_id=None, focus=None) -> dict:
     """dry_run=只预览；reextract=重抽（不写库）；apply=重抽并写入补抽候选队列。"""
     if mode not in ("dry_run", "reextract", "apply"):
         raise ValueError("mode 取值限 dry_run|reextract|apply")
@@ -232,6 +233,7 @@ def execute_repair_plan(db: Session, project_id: int, plan: dict, *, mode: str =
                 strict_gate=True,
                 promote_policy="review",
                 use_cache=False,
+                **({"questions": focus, "model_config_id": model_config_id} if focus else {}),
             )
             if extracted.failed_chunks:
                 raise RuntimeError("抽取未完成")
@@ -293,7 +295,11 @@ def execute_repair_plan(db: Session, project_id: int, plan: dict, *, mode: str =
 
 
 def approve_repair(db, item):
-    """Append one human-approved assertion, its provenance and CQ verdict atomically."""
+    """Append one approved assertion, its provenance and CQ verdict atomically."""
+    return _append_repair(db, item, during_build=False)
+
+
+def _append_repair(db, item, *, during_build):
     from app.adapters.extraction import ExtractedEntity, ExtractedRelation
     from app.adapters.graph_paths import project_path_index
     from app.adapters.object_identity import identity_map, policies
@@ -310,7 +316,7 @@ def approve_repair(db, item):
     pid = item.project_id
     data = item.payload
     p = db.query(Project).filter_by(id=pid).populate_existing().with_for_update().one()
-    if p.status in ("published", "building") or p.is_published:
+    if p.status == "published" or p.is_published or (p.status == "building" and not during_build):
         raise ReviewStateError("请在未发布且构建已结束的项目中审批补抽")
     source = (
         db.query(DocumentChunk, UploadedDocument.filename)
@@ -400,7 +406,7 @@ def approve_repair(db, item):
     db.info.pop("explicit_paths", None)
     put_outbox(db, "project", pid, "project.graph_rebuilt", {"project_id": pid})
     effect = {"added": changes, "cq_id": data.get("cq_id")}
-    if data.get("cq_id"):
+    if data.get("cq_id") and not during_build:
         cq = db.query(CompetencyQuestion).filter_by(id=data["cq_id"], project_id=pid, enabled=True).first()
         spec = criterion(cq.answer_criteria) if cq else None
         if spec is not None:
@@ -419,3 +425,67 @@ def approve_repair(db, item):
                 effect["cq_recheck"] = assess(index, spec, question=cq.question)
     item.result_ref = effect
     return effect
+
+def repair_build_gaps(db, project_id, evaluation, model_config_id):
+    """One bounded pass over distinct live source anchors after a fresh evaluation."""
+    if not _allowed() or not _persist_allowed():
+        return {}
+    anchors = {}
+    focus = []
+    for row in evaluation.results or []:
+        plan = row.get("repair_plan") or {}
+        if row.get("answerable") or not plan.get("entities"):
+            continue
+        for anchor in plan["entities"]:
+            anchors.setdefault((anchor.get("doc"), anchor.get("chunk")), anchor)
+        focus.append(dict(question=row["question"][:320], failed=True, missing=str(row.get("missing") or "")[:240]))
+        if len(focus) >= 6:
+            break
+    if not anchors:
+        return {}
+    plan = dict(entities=list(anchors.values())[:MAX_CHUNKS], gap="构建后能力问题缺口")
+    result = execute_repair_plan(db, project_id, plan, mode="reextract", model_config_id=model_config_id, focus=focus)
+    summary = {k: result[k] for k in ("status", "estimated_calls", "recovered_count")}
+    summary["added"] = 0
+    if result["status"] != "success":
+        return summary
+
+    from types import SimpleNamespace
+
+    from app.services.cq_acceptance import criterion
+    from app.services.cq_service import evaluate_cqs, list_cqs
+    from app.services.review_service import ReviewStateError
+
+    # Re-evaluate locally inside the savepoint only for fully structured suites.
+    active = list_cqs(db, project_id, enabled_only=True)
+    if not active or not all(criterion(q.answer_criteria) is not None for q in active):
+        summary["status"] = "no_structured_verdict"
+        return summary
+    baseline = {r["cq_id"] for r in evaluation.results if r.get("answerable")}
+    failed = {r["cq_id"] for r in evaluation.results if r.get("repair_plan") and not r.get("answerable")}
+    attempts = 0
+    for record in result["recovered"]:
+        predicate = record.get("predicate")
+        quote = record.get("evidence") or ""
+        if not predicate or not all(word and word in quote for word in
+                                    (record.get("subject_label"), predicate, record.get("object_label"))):
+            continue
+        if attempts >= 3:
+            break
+        attempts += 1
+        key = hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode()).hexdigest()[:20]
+        item = SimpleNamespace(project_id=project_id, payload=record, id="auto_" + key)
+        try:
+            with db.begin_nested():
+                _append_repair(db, item, during_build=True)
+                updated = evaluate_cqs(db, project_id, trigger="auto_post_extract", llm_judge=False)
+                passed = {r["cq_id"] for r in updated.results if r.get("answerable")}
+                if not baseline.issubset(passed) or not (passed & failed):
+                    raise ReviewStateError("本轮未改善目标问题")
+            summary.update(added=1, evaluation_id=updated.id, status="improved")
+            break
+        except ReviewStateError:
+            db.info.pop("explicit_paths", None)
+    if not summary["added"]:
+        summary["status"] = "no_change"
+    return summary

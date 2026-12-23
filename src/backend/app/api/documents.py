@@ -104,7 +104,7 @@ def _doc_out(doc: UploadedDocument, chunk_count: int | None = None) -> dict:
 async def upload_documents(
     project_id: int,
     files: list[UploadFile] = File(...),
-    auto_parse: bool = Query(True, description="上传后自动触发解析（parse 队列，SSE 订阅 parse-events）"),
+    auto_parse: bool = Query(False, description="上传后自动触发解析（parse 队列，SSE 订阅 parse-events）"),
     parse_backend: str = Query("auto", description="解析后端 auto/docling_ocr/docling/vl_model/native（auto_parse=true 时生效）"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -142,6 +142,9 @@ async def upload_documents(
             staged.append({"tmp": tmp_path, "filename": f.filename, "ext": ext,
                            "size": size, "sha": sha.hexdigest()})
 
+        if len({s["filename"] for s in staged}) != len(staged):
+            raise APIError("同一批次包含同名文件，请只保留需要的版本", code="AMBIGUOUS_VERSION", http_status=400)
+
         # 秒传判重：同项目、未删、同 sha256 → 整批 409（03 §7）
         shas = {s["sha"] for s in staged}
         existing = (db.query(UploadedDocument)
@@ -165,7 +168,8 @@ async def upload_documents(
                           .filter(UploadedDocument.project_id == project_id,
                                   UploadedDocument.deleted_at.is_(None),
                                   UploadedDocument.filename.in_(_names),
-                                  UploadedDocument.sha256.notin_(list(_new_shas)))
+                                  (UploadedDocument.sha256.is_(None) | UploadedDocument.sha256.notin_(list(_new_shas))))
+                          .with_for_update()
                           .all())
         now = datetime.utcnow()
         for old in _old_same_name:
@@ -472,33 +476,32 @@ def download_document(
 def _purge_document_derived(db: Session, doc: UploadedDocument) -> int:
     """删除文档的派生数据：MySQL 分块硬删（同步）+ Milvus 向量清理（后台线程，best-effort）。
 
-    修复"删除后再解析，已删内容累计出现"：旧实现只置 deleted_at，chunks 与向量
-    全部残留——向量召回（retrieval._vector_sources 只按 project_id 过滤）与 QA
-    溯源会持续把已删文档内容带出来，删得越多累计越多。向量按 source_file 标量
-    字段清理（Milvus 2.3 不支持 JSON 路径表达式，与 document_pipeline 重解析
-    清理同口径；同项目同名文件的向量一并清除，内容哈希去重兜底）。
-    向量清理走后台线程：Milvus 连接抖动时会长时间阻塞，不能卡删除接口。
+    与解析写回共用文档行锁，后台仅清理该版本的向量。
     """
     import threading
 
-    import json as _json
-
+    db.query(UploadedDocument.id).filter_by(id=doc.id).with_for_update().one()
     n = (db.query(DocumentChunk)
          .filter(DocumentChunk.document_id == doc.id)
          .delete(synchronize_session=False))
-    pid, fname = doc.project_id, doc.filename
+    pid, fname, doc_id = doc.project_id, doc.filename, doc.id
 
     def _drop_vectors() -> None:
         try:
             from app.infrastructure.vector_client import VectorStoreManager
             vm = VectorStoreManager()
             if vm.is_enabled and vm.collection is not None:
-                vm.delete_by_expr(
-                    f'project_id == {pid} and source_file == "{_json.dumps(fname, ensure_ascii=False)[1:-1]}"')
+                vm.delete_document_vectors(pid, fname, doc_id)
         except Exception as e:  # noqa: BLE001 —— 向量库抖动不阻断删除
             logger.warning(f"[documents] 文档向量清理失败（best-effort，project={pid} file={fname}）: {e}")
 
-    threading.Thread(target=_drop_vectors, name=f"purge-vectors-{doc.id}", daemon=True).start()
+    from sqlalchemy import event
+
+    # 替换文件若在写入对象存储时失败，旧版本仍有效，不能提前删除向量。
+    def _after_commit(_session):
+        threading.Thread(target=_drop_vectors, name=f"purge-vectors-{doc_id}", daemon=True).start()
+
+    event.listen(db, "after_commit", _after_commit, once=True)
     return n
 
 

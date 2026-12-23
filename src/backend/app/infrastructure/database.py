@@ -913,14 +913,15 @@ def _register_graph_rows_listener() -> None:
     @event.listens_for(SASession, "before_flush")
     def _on_before_flush(session, flush_context, instances):  # noqa: ANN001
         # Recompute declared mappings on edits and restores as well as extraction.
-        from app.adapters.object_identity import identity_map, policies
+        from app.adapters.object_identity import identity_map
         for obj in session.dirty:
             if not isinstance(obj, Project) or not inspect(obj).attrs.graph_data.history.has_changes():
                 continue
             gd = obj.graph_data
             if isinstance(gd, dict):
-                if policies(gd.get("schema")):
-                    gd["identity_map"] = identity_map(gd.get("nodes") or [], gd["schema"], obj.id)
+                mapping = identity_map(gd.get("nodes") or [], gd.get("schema"), obj.id)
+                if mapping["objects"] or mapping["conflicts"] or mapping["missing"]:
+                    gd["identity_map"] = mapping
                 else:
                     gd.pop("identity_map", None)
 

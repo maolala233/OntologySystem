@@ -50,6 +50,7 @@ _SYSTEM_PROMPT = (
     "规则会成为推理机的推导依据，错一条会污染推理结果，宁缺毋滥。\n\n"
     "硬性约束：\n"
     "- 主语类/谓词/宾语类必须从素材中【逐字】引用，禁止创造素材中不存在的名字（会被直接弃单）。\n"
+    "- IF 与 THEN 必须保持相同的主语和宾语实例，禁止换主语、反转方向或省略中间前提。\n"
     "- 结论谓词是推导出的【新】关系：用简洁的中文业务词（≤12 字），不得与谓词相同，"
     "且素材中不存在该谓词与该类组合的显式关系时才有价值。\n"
     "- 只推荐业务上稳定成立的规则（几乎每个满足 IF 的实例都应满足 THEN），不要基于个别样本臆测。\n"
@@ -93,6 +94,18 @@ def parse_rule_suggestions(content: Any, schema: dict | None,
     for p in (relation_predicates or []):
         preds_by_norm.setdefault(normalize_label(str(p)), str(p))
 
+    from app.services.rule_scope import preserves_endpoints
+
+    labels = {c["id"]: c["label"] for c in schema.get("classes") or []
+              if isinstance(c, dict) and c.get("id") and c.get("label")}
+    signatures = {}
+    for op in schema.get("object_properties") or []:
+        if not isinstance(op, dict) or not op.get("label"):
+            continue
+        ends = tuple(labels.get(str(op.get(k)), op.get(k)) for k in ("domain", "range"))
+        if all(isinstance(x, str) and normalize_label(x) in classes_by_norm for x in ends):
+            signatures.setdefault(normalize_label(op["label"]), set()).add(tuple(map(normalize_label, ends)))
+
     data = _coerce_json(content)
     if not isinstance(data, dict):
         return [], [f"响应不是 JSON 对象: {type(data).__name__}"]
@@ -128,6 +141,13 @@ def parse_rule_suggestions(content: Any, schema: dict | None,
         if not then_p:
             rejected.append(f"#{i} 缺结论谓词")
             continue
+        pair = (normalize_label(s_cls), normalize_label(o_cls))
+        if any(pair not in signatures.get(normalize_label(p), {pair}) for p in (pred, then_p)):
+            rejected.append(f"#{i} 关系定义域或值域不匹配")
+            continue
+        if not preserves_endpoints(s_cls, then_p, o_cls, classes_by_norm.values()):
+            rejected.append(f"#{i} 结论改变端点类型")
+            continue
         if len(then_p) > MAX_THEN_PRED_CHARS:
             rejected.append(f"#{i} 结论谓词过长: {then_p}")
             continue
@@ -142,7 +162,7 @@ def parse_rule_suggestions(content: Any, schema: dict | None,
         seen.add(key)
         examples = raw.get("examples") if isinstance(raw.get("examples"), list) else []
         candidates.append({
-            "name": f"{pred}蕴含{then_p}",
+            "name": f"若{pred}，则{then_p}",
             "if_subject_class": s_cls,
             "if_predicate": pred,
             "if_object_class": o_cls,

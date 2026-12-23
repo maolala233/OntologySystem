@@ -1,8 +1,10 @@
-import { useCanvasPage } from '../features/graph-explorer/useCanvasPage';
+import IdentityPanel from '../features/builder/graph/IdentityPanel';
+import { useExplorerGraph } from '../features/graph-explorer/useExplorerGraph';
+import ExplorerCanvas from '../components/OntologyGraph/ExplorerCanvas';
 /**
  * 本体图谱查看页（2026-11-05 改版）：`/projects/:id/result` —— 只读图谱。
  * 构建结果明细（类/关系/实例/公理）已在项目详情页直接展示，本页专注图谱呈现：
- * D3 力导图（类常显、右键类节点展开实例、点击节点/边看详情）。
+ * 只读画布（类常显、右键类节点展开实例、点击节点/边看详情）。
  *
  * 2026-11-17 视觉对齐资产中心「已发布本体详情」：
  *   浅色外壳 + 内缩深色台面（.asset-workspace）→ 左栏深色信息面板（.asset-panel：
@@ -28,7 +30,7 @@ import { PROJECT_STATUS } from '../shared/projectStatus';
 import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../shared/treeKey';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
 import { useBuilderStore } from '../features/builder/store';
-import D3ForceGraph, { spacingLabel } from '../components/OntologyGraph/D3ForceGraph';
+import { spacingLabel } from '../components/OntologyGraph/graphLabels';
 import DetailDrawer from '../features/graph-explorer/DetailDrawer';
 // 图谱页外观（台面 / 左栏面板 / 玻璃按钮 / 间距滑杆 / 画布提示）与结构化图谱页共用一份样式
 import '../features/graph-explorer/assetGraph.css';
@@ -36,7 +38,6 @@ import Navbar from '../components/Layout/Navbar';
 import WorkspaceSkeleton from '../components/Layout/WorkspaceSkeleton';
 import EmptyState from '../components/EmptyState';
 
-const CLASS_TYPES = new Set(['owl:Class', 'Class']);
 
 /** 深色面板内部的分隔线：和画布的 #1A2233 同一档（与资产详情页同一个常量语义） */
 const AP_DIV = 'rgba(255,255,255,0.07)';
@@ -98,8 +99,10 @@ const DocBuildResultPage: React.FC = () => {
     // 只读图谱（数据源 = 项目 graph_data）
     const [graphNodes, setGraphNodes] = useState<any[]>([]);
     const [audit, setAudit] = useState<import('../api/projects').ProjectGraphData['fact_audit']>();
+    const [fusion, setFusion] = useState<React.ComponentProps<typeof IdentityPanel>['report']>();
     const [identity, setIdentity] = useState<number[] | null>(null);
     const [graphEdges, setGraphEdges] = useState<any[]>([]);
+    const [focusRequest, setFocusRequest] = useState<{ nodeId: string; seq: number } | null>(null);
     const [expandedNodeIds, setExpandedNodeIds] = useState<Set<string>>(new Set());
     const [selectedNode, setSelectedNode] = useState<{ type: 'node'; id: string } | null>(null);
     const [selectedEdge, setSelectedEdge] = useState<any>(null);
@@ -131,6 +134,7 @@ const DocBuildResultPage: React.FC = () => {
             ]);
             if (project) {
                 setAudit(graphData?.fact_audit);
+                setFusion(graphData?.identity_discovery);
                 const ids = graphData?.identity_map;
                 const candidates = graphData?.identity_candidates?.groups?.length ?? 0;
                 setIdentity(ids || candidates ? [ids?.objects?.length ?? 0, ids?.conflicts?.length ?? 0, ids?.missing?.length ?? 0, candidates] : null);
@@ -154,61 +158,22 @@ const DocBuildResultPage: React.FC = () => {
         setSummary(null);
         setIdentity(null);
         setAudit(undefined);
+        setFusion(undefined);
         setGraphNodes([]);
         setGraphEdges([]);
+        setExpandedNodeIds(new Set());
+        setFocusRequest(null);
         setSelectedNode(null);
         setSelectedEdge(null);
     }, [pid]);
 
-    // 与资产中心/实例探索同规则：类节点常显；实例仅在其所属类被展开后显示
-    const nodeById = useMemo(() => new Map(graphNodes.map(n => [String(n.id), n])), [graphNodes]);
-    const { classNodes, classToInstances } = useMemo(() => {
-        const classToInstances = new Map<string, string[]>();
-        const instanceToClass = new Map<string, string>();
-        graphEdges.forEach((e) => {
-            const label = e.label || e.data?.label || e.data?.relation || '';
-            const isTypeEdge = label === 'rdf:type' || e.data?.relation === 'instance_of';
-            if (isTypeEdge && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
-                const classId = String(e.target);
-                if (!classToInstances.has(classId)) classToInstances.set(classId, []);
-                classToInstances.get(classId)!.push(String(e.source));
-                instanceToClass.set(String(e.source), classId);
-            }
-        });
-        const classIdByLabel = new Map<string, string>();
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (CLASS_TYPES.has(d.type) && d.label) classIdByLabel.set(String(d.label), String(n.id));
-        });
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (d.type === 'owl:NamedIndividual' && !instanceToClass.has(String(n.id))) {
-                const cid = classIdByLabel.get(String(d.class_label || ''));
-                if (cid) {
-                    instanceToClass.set(String(n.id), cid);
-                    if (!classToInstances.has(cid)) classToInstances.set(cid, []);
-                    classToInstances.get(cid)!.push(String(n.id));
-                }
-            }
-        });
-        const classNodes = graphNodes.filter(n => CLASS_TYPES.has(n.data?.type));
-        return { classNodes, classToInstances };
-    }, [graphNodes, graphEdges, nodeById]);
-
-    const expandedGraph = useMemo(() => {
-        const visible = new Set(classNodes.map(n => String(n.id)));
-        for (const id of expandedNodeIds) {
-            for (const iid of classToInstances.get(id) || []) visible.add(iid);
-        }
-        return {
-            displayNodes: graphNodes.filter((n) => visible.has(String(n.id))),
-            displayEdges: graphEdges.filter((e) => visible.has(String(e.source))
-                && visible.has(String(e.target))),
-        };
-    }, [graphNodes, graphEdges, classNodes, classToInstances, expandedNodeIds]);
-    const { displayNodes, displayEdges, pageControls } = useCanvasPage(expandedGraph, selectedNode?.id);
+    // 只读画布直接使用展开后的完整视图。
+    const { nodeById, classNodes, classToInstances, instanceToClass, displayNodes, displayEdges } =
+        useExplorerGraph(graphNodes, graphEdges, expandedNodeIds);
 
     // ── 左侧列表树（与资产中心同款：类 → 实例）──
+    const searching = !!treeSearchQuery.trim();
+    const visibleKeys = searching ? null : manualExpandedKeys;
     const treeNodes = useMemo(() => {
         if (!isLeftPanelExpanded) return [];
         return classNodes.map((classNode) => {
@@ -216,7 +181,8 @@ const DocBuildResultPage: React.FC = () => {
             const classKey = String(classNode.id);
             // 同一实例可能多类归属（多条 instance_of）：去重 + 组合 key，
             // 否则 antd Tree 会报 "Same 'key' exist in the Tree"
-            const children = Array.from(new Set(classToInstances.get(classKey) || [])).map((iid) => {
+            const ids = classToInstances.get(classKey) || [];
+            const children = Array.from(new Set(!visibleKeys || visibleKeys.has(classKey) ? ids : [])).map((iid) => {
                 const inst = nodeById.get(String(iid));
                 return {
                     title: inst?.data?.label || '未命名实例',
@@ -233,10 +199,11 @@ const DocBuildResultPage: React.FC = () => {
                 dataNodeId: classKey,
                 icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#B585F2' }} />,
                 children,
+                isLeaf: !ids.length,
                 searchableTitle: title,
             };
         });
-    }, [classNodes, classToInstances, nodeById, isLeftPanelExpanded]);
+    }, [classNodes, classToInstances, nodeById, isLeftPanelExpanded, visibleKeys]);
 
     const listTreeData = useMemo(() => {
         const nodes = treeNodes;
@@ -257,10 +224,11 @@ const DocBuildResultPage: React.FC = () => {
         if (!q) return;
         const matches = listTreeData.filter((n: any) =>
             n.children?.some((c: any) => c.searchableTitle?.toLowerCase().includes(q)));
-        setManualExpandedKeys(new Set(matches.map((n: any) => n.key)));
+        const next = new Set<string>(matches.map((n: any) => n.key));
+        setManualExpandedKeys(prev => prev.size === next.size && [...next].every(k => prev.has(k)) ? prev : next);
     }, [treeSearchQuery, listTreeData]);
 
-    const listExpandableNodes = listTreeData.filter((n: any) => (n.children?.length ?? 0) > 0);
+    const listExpandableNodes = listTreeData.filter((n: any) => !n.isLeaf);
     const listTreeAllExpanded = listExpandableNodes.length > 0
         && listExpandableNodes.every((n: any) => manualExpandedKeys.has(n.key));
 
@@ -268,7 +236,11 @@ const DocBuildResultPage: React.FC = () => {
         if (selectedKeys.length === 0) return;
         setSelectedEdge(null);
         // 实例 key 是「类::inst::实例」组合键；选中详情要用真实图节点 id
-        setSelectedNode({ type: 'node', id: treeNodeId(info.node) || String(selectedKeys[0]) });
+        const id = treeNodeId(info.node) || String(selectedKeys[0]);
+        const owner = instanceToClass.get(id);
+        if (owner) setExpandedNodeIds(prev => prev.has(owner) ? prev : new Set([...prev,owner]));
+        setFocusRequest(prev => ({nodeId:id, seq:(prev?.seq ?? 0)+1}));
+        setSelectedNode({ type: 'node', id });
     };
     const treeSelectedKeys = useMemo(() => {
         if (!selectedNode) return [];
@@ -407,6 +379,7 @@ const DocBuildResultPage: React.FC = () => {
                             </div>
                         </div>
 
+                        <IdentityPanel report={fusion} nodes={graphNodes} />
                         {identity?.some(Boolean) && (
                             <section className="border-b px-5 py-3.5" style={{ borderColor: AP_DIV }}>
                                 <h3 className="mb-2 text-[13px] font-semibold text-[#E6EAF2]">对象身份核验</h3>
@@ -484,7 +457,7 @@ const DocBuildResultPage: React.FC = () => {
                 <div className="flex-1 flex flex-col min-w-0 relative h-full" style={{ background: '#0F1420' }}>
                     {/* 顶部工具条（占位，不再是浮在画布上的两个簇）：左返回、右操作 */}
                     <div
-                        className="flex h-12 items-center gap-2 px-3 flex-shrink-0"
+                        className="flex min-h-12 flex-wrap items-center gap-2 px-3 py-1 flex-shrink-0"
                         style={{ borderBottom: '1px solid #1A2233' }}
                     >
                         <Button
@@ -494,7 +467,7 @@ const DocBuildResultPage: React.FC = () => {
                         >
                             返回项目详情
                         </Button>
-                        <div className="ml-auto flex items-center gap-3">
+                        <div className="ml-auto flex flex-wrap items-center gap-3">
                             {/* 节点间距常显滑杆；窄屏整组隐藏，图仍可缩放/拖拽 */}
                             <label className="hidden xl:flex shrink-0 items-center gap-2">
                                 <span className="whitespace-nowrap text-[11.5px] text-[#8B94AB]">节点间距</span>
@@ -516,7 +489,6 @@ const DocBuildResultPage: React.FC = () => {
                             </label>
                             <span className="hidden xl:block h-5 w-px" style={{ background: '#1A2233' }} aria-hidden />
                             <div className="flex items-center gap-1.5">
-                                {pageControls}
                                 {/* 文案自己说明动作（2026-11-19）：展开中显示「收起实例」、收起时显示「展开实例」，
                                     不再靠悬停提示复述按钮要做什么 */}
                                 <Button
@@ -620,12 +592,8 @@ const DocBuildResultPage: React.FC = () => {
                         <div className="flex-1 flex flex-col min-w-0 relative h-full">
                             <div className="flex-1 relative min-h-0">
                                 <div className="absolute inset-0">
-                                    <D3ForceGraph
-                                        theme="dark"
-                                        showLegend={false}
-                                        spacingControl="none"
+                                    <ExplorerCanvas focusRequest={focusRequest}
                                         spacing={nodeSpacing}
-                                        onSpacingChange={setNodeSpacing}
                                         nodes={displayNodes}
                                         edges={displayEdges}
                                         onNodeClick={(node: any) => {
@@ -650,20 +618,6 @@ const DocBuildResultPage: React.FC = () => {
                                             });
                                         }}
                                     />
-                                </div>
-                                {/* 操作提示：深色玻璃胶囊，压在画布左下角。
-                                    放左边是因为右下角已被画布自带的「当前视图 N 个节点」占着，
-                                    两个都居中/居右在窄画布上会叠到一起 */}
-                                <div
-                                    className="pointer-events-none absolute bottom-3 left-3 whitespace-nowrap rounded-full px-3 py-1 text-[11.5px]"
-                                    style={{
-                                        background: 'rgba(19, 26, 42, 0.85)',
-                                        border: '1px solid #1A2233',
-                                        color: '#8B94AB',
-                                        backdropFilter: 'blur(6px)',
-                                    }}
-                                >
-                                    只读 · 右键类节点展开/收起实例 · 点击节点查看详情
                                 </div>
                             </div>
                         </div>

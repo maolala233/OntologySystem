@@ -1573,7 +1573,7 @@ class LLMClient:
     def call_llm_text(self, system_prompt: str, user_prompt: str, max_retries: int = 3, stream: Optional[bool] = None,
                       timeout: Optional[float] = None, task_id: Optional[str] = None,
                       temperature: Optional[float] = None,
-                      max_tokens: int = 16000, tools: Optional[list] = None) -> Dict[str, Any]:
+                      max_tokens: int = 16000, tools: Optional[list] = None, tool_choice: Optional[str] = None) -> Dict[str, Any]:
         from app.infrastructure.task_manager import task_manager
         model_name = getattr(self, 'model', 'unknown-model')
         call_start_time = time.time()
@@ -1617,6 +1617,8 @@ class LLMClient:
 
                 if tools and not stream:
                     api_kwargs["tools"] = tools
+                    if tool_choice:
+                        api_kwargs["tool_choice"] = tool_choice
                 if timeout is not None:
                     # 同上：显式 timeout 优先，否则智能体单轮 22s 会被 60s 传输超时覆盖。
                     api_kwargs["timeout"] = timeout

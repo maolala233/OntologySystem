@@ -3,7 +3,7 @@
  * 四 Tab：文档解析 / 骨架编辑 / 实例探索 / 时间轴（URL 可分享，05 §2）。
  * 画布交互全部在 SchemaTab。
  */
-import React, { lazy, Suspense, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Button, Spin, Tabs, Tag, Tooltip } from 'antd';
 import {
@@ -15,6 +15,7 @@ import { useBuilderStore } from './store';
 import { PROJECT_STATUS } from '../../shared/projectStatus';
 import { confirmLeaveUnsaved } from '../../utils/unsavedGuard';
 import { CopilotToggle } from '../../components/Copilot/CopilotWidget';
+import type { PipelineStatus } from '../../api/pipeline';
 
 const DocumentsTab = lazy(() => import('./documents/DocumentsTab'));
 const SchemaTab = lazy(() => import('./schema/SchemaTab'));
@@ -38,6 +39,19 @@ const BuilderPage: React.FC = () => {
     const projectReady = storeProjectId === pid;
     // 管线面板重查信号：上传完成等事件 +1（面板常驻 Tab 区上方，切页不丢进度）
     const [pipelineSignal, setPipelineSignal] = useState(0);
+    // 图谱页刷新信号：重新构建完成后 GraphTab 常驻（destroyOnHidden=false）不会自动重载，
+    // 这里在管线终态跃迁时 +1，避免重建后仍展示旧图谱/构建中读到的空图谱。
+    const [graphRefresh, setGraphRefresh] = useState(0);
+    const lastPipeStatusRef = useRef<string | null>(null);
+    const handlePipeStatus = useCallback((s: PipelineStatus | null) => {
+        const st = s?.status ?? null;
+        const prev = lastPipeStatusRef.current;
+        lastPipeStatusRef.current = st;
+        if (prev && st && st !== prev && ['completed', 'failed', 'cancelled'].includes(st)) {
+            setGraphRefresh((v) => v + 1);
+            loadProject(pid);
+        }
+    }, [pid, loadProject]);
 
     useEffect(() => {
         if (Number.isFinite(pid) && pid > 0) {
@@ -87,7 +101,7 @@ const BuilderPage: React.FC = () => {
         {
             key: 'graph',
             label: tabLabel(<DatabaseOutlined className="mr-1" />, '实例探索', '抽取并查看图谱数据'),
-            children: <GraphTab projectId={pid} onChanged={() => loadProject(pid)} />,
+            children: <GraphTab projectId={pid} active={activeTab === 'graph'} refreshSignal={graphRefresh} onChanged={() => loadProject(pid)} />,
         },
         {
             key: 'timeline',
@@ -135,6 +149,7 @@ const BuilderPage: React.FC = () => {
             <Suspense fallback={null}>
                 <div className="px-4 pt-2 flex-shrink-0">
                     <PipelinePanel projectId={pid} signal={pipelineSignal}
+                                   onPipeStatus={handlePipeStatus}
                                    onNavigate={(tab) => navigate(`/projects/${pid}/${tab}`)} />
                 </div>
             </Suspense>

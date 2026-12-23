@@ -275,6 +275,7 @@ def run_schema_extraction(self, project_id: int,
             q = (db.query(DocumentChunk, UploadedDocument.filename)
                  .join(UploadedDocument, DocumentChunk.document_id == UploadedDocument.id)
                  .filter(UploadedDocument.project_id == project_id,
+                         UploadedDocument.parse_status == "parsed",
                          UploadedDocument.deleted_at.is_(None))
                  .order_by(UploadedDocument.id, DocumentChunk.chunk_index))
             if document_ids:
@@ -456,9 +457,11 @@ def run_schema_extraction(self, project_id: int,
 
             # R28：增量骨架演化——只对变更文档抽取，再与旧骨架稳定合并
             evolution: dict | None = None
-            active_doc_ids = {int(x) for (x,) in db.query(UploadedDocument.id).filter(
+            active_doc_hashes = {str(i): sha for i, sha in db.query(
+                UploadedDocument.id, UploadedDocument.sha256).filter(
                 UploadedDocument.project_id == project_id,
-                UploadedDocument.deleted_at.is_(None)).all()}
+                UploadedDocument.deleted_at.is_(None), UploadedDocument.parse_status == "parsed").all()}
+            active_doc_ids = {int(i) for i in active_doc_hashes}
             if merge_base:
                 from app.services.schema_evolution import (
                     merge_schema as _merge_schema,
@@ -572,6 +575,7 @@ def run_schema_extraction(self, project_id: int,
                 # R28：增量演化报告 + 贡献文档集合（删除检测依据）
                 "evolution": evolution,
                 "source_document_ids": sorted(active_doc_ids),
+                "source_document_hashes": active_doc_hashes,
                 "task_id": task_id,
                 "extracted_at": int(time.time()),
             }
@@ -704,6 +708,7 @@ def _load_chunks(db, project_id: int, document_ids=None):
     q = (db.query(DocumentChunk, UploadedDocument.filename)
          .join(UploadedDocument, DocumentChunk.document_id == UploadedDocument.id)
          .filter(UploadedDocument.project_id == project_id,
+                 UploadedDocument.parse_status == "parsed",
                  UploadedDocument.deleted_at.is_(None))
          .order_by(UploadedDocument.id, DocumentChunk.chunk_index))
     if document_ids:
@@ -1144,6 +1149,21 @@ def run_instance_extraction(self, project_id: int,
             edge_stats = {}
             inst_edges = _build_instance_edges(result.relations, by_label, chunks,
                                                 [r[0] for r in rows], stats=edge_stats)
+            from app.core.logging import logger
+            from app.services.identity_discovery import discover, project_fusion
+
+            _report("extracting", 88, "正在分析跨来源身份及有向关系…", {"phase": "identity"})
+
+            try:
+                discovery = discover(db, project_id, model_config_id, inst_nodes, inst_edges,
+                                     source_schema, gd.get("identity_discovery") or {}, _cancel_check)
+            except _TaskCancelled:
+                raise
+            except Exception as exc:
+                db.rollback()
+                logger.warning("身份分析未完成 %s", type(exc).__name__)
+                discovery = dict(groups=0, calls=0, reused=0, decisions=[], paths=[], policies={}, limited=True)
+            _cancel_check()
             proj = db.query(Project).filter(Project.id == project_id).first()
             if proj is None:
                 raise RuntimeError(f"项目不存在: {project_id}")
@@ -1178,8 +1198,19 @@ def run_instance_extraction(self, project_id: int,
                 by_label, label_ids, class_nodes)
             from app.adapters.shared_paths import identity_snapshot
 
+            inst_nodes, inst_edges = project_fusion(inst_nodes, inst_edges, discovery)
+            _report("extracting", 92, f"统一重复实例 {discovery['merged']} 条，整理关系与来源…",
+                    {"phase": "identity", "identity_merged": discovery["merged"]})
+            label_ids = {(n["data"]["label"], n["data"]["class_label"]): n["id"] for n in inst_nodes
+                         if n.get("data", {}).get("class_label")}
+            gd["identity_discovery"] = discovery
+            summary = {k: discovery.get(k, 0) for k in ("groups", "calls", "reused", "merged", "duplicate_edges")}
+            summary["pending"] = discovery["groups"] - sum(
+                bool(d.get("canonical")) or d["decision"] == "DIFFERENT" for d in discovery["decisions"])
+            summary["paths"] = len(discovery["paths"])
+            summary["limited"] = bool(discovery.get("limited"))
             gd["identity_candidates"] = identity_snapshot(inst_nodes)
-            gd["narrative_stats"] = {**(result.narrative_stats or {}),
+            gd["narrative_stats"] = {**(result.narrative_stats or {}), "fusion": summary,
                                      "identity_groups": len(gd["identity_candidates"]["groups"])}
             gd["nodes"] = class_nodes + inst_nodes
             gd["edges"] = old_edges + inst_edges + _build_type_edges(label_ids, class_nodes)
@@ -1225,8 +1256,9 @@ def run_instance_extraction(self, project_id: int,
                     f"[extract] O3 收尾钩子失败（不阻塞）: {_hook_err}")
 
             stats = {"project_id": project_id,
-                     "instances": len(result.entities),
-                     "relations": len(result.relations),
+                     "instances": len(inst_nodes),
+                     "identity_fusion": summary,
+                     "relations": len(inst_edges),
                      "discarded_count": result.discarded_count,
                      "promote_count": result.promote_count,
                      "missing_evidence_count": result.missing_evidence_count,
@@ -1255,8 +1287,8 @@ def run_instance_extraction(self, project_id: int,
             if expansion_stats and expansion_stats.get("entities_added"):
                 exp_note = f"，其中 {expansion_stats['entities_added']} 条由表格/条款结构展开得到"
             finish_task_progress(task_id, "completed",
-                                 f"角色识别完成：找到 {len(result.entities)} 条具体数据 / "
-                                 f"{len(result.relations)} 条关联"
+                                 f"角色识别完成：找到 {len(inst_nodes)} 条具体数据 / "
+                                 f"{len(inst_edges)} 条关联"
                                  + exp_note
                                  + (f"（含反向补全 {inverse_added} 条）" if inverse_added else ""),
                                  stats=stats)

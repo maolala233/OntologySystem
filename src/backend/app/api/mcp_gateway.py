@@ -413,8 +413,8 @@ def _tool_specs(ctx: McpContext) -> list[dict]:
         },
         {
             "name": "ask",
-            "description": "本体问答：默认 grounded 策略由后端确定性计划回答计数/枚举/直接关系/路径等，"
-                           "解释题最多一次生成；qa_mode=agent 保留 ReAct 工具调用对照。输出结构 = "
+            "description": "本体问答：默认 agent 策略走本体智能体 ReAct 工具调用；"
+                           "显式 qa_mode=grounded 可切确定性接地检索对照。输出结构 = "
                            "{answer, confidence, sources[], reasoning_path, latency_ms}。",
             "inputSchema": {
                 "type": "object",
@@ -424,7 +424,7 @@ def _tool_specs(ctx: McpContext) -> list[dict]:
                     "use_graph": {"type": "boolean", "default": True,
                                   "description": "是否做图谱扩展召回"},
                     "graph_agent": {"type": "boolean",
-                                    "description": "兼容旧参数：未传时由服务端 QA_DEFAULT_MODE 决定（缺省 grounded）"},
+                                    "description": "兼容旧参数：未传时由服务端 QA_DEFAULT_MODE 决定（缺省 agent）"},
                     "qa_mode": {"type": "string", "enum": ["grounded", "agent"],
                                 "description": "执行策略；显式 qa_mode 优先于 graph_agent"},
                     "include_candidates": {"type": "boolean", "default": True},

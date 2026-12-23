@@ -129,7 +129,7 @@ def test_retrieval_keeps_paths_before_text_for_count_and_stream_errors(monkeypat
         def call_llm_text(self, **kwargs):
             raise ConnectionError("offline")
 
-    q = retrieval.RetrievalQuery(project_id=4, question="PAY01 的虚拟机接了多少个主机组？")
+    q = retrieval.RetrievalQuery(project_id=4, question="PAY01 的虚拟机接了多少个主机组？", qa_mode="grounded")
     result = retrieval.query_with_reasoning(q, db=object())
     # P0：确定性路径题不再依赖模型，离线也返回已核验路径证据
     assert not result.failed and "主机组" in result.answer
@@ -150,7 +150,7 @@ def test_both_modes_generate_from_path_evidence(monkeypatch):
         raise AssertionError("anchored path should not require vector search")
 
     monkeypatch.setattr(retrieval, "_vector_sources", unexpected)
-    q = retrieval.RetrievalQuery(project_id=4, question="支付服务数据库（PAY01）对应哪些虚拟机和宿主机？")
+    q = retrieval.RetrievalQuery(project_id=4, question="支付服务数据库（PAY01）对应哪些虚拟机和宿主机？", qa_mode="grounded")
 
     class Model:
         model = "test-model"
@@ -521,7 +521,7 @@ def test_common_object_and_missing_direct_relation_reach_model(monkeypatch):
         {9: "年报"},
     )
     monkeypatch.setattr(graph_paths, "path_sources", lambda db, q, **kw: graph.sources(q.question, 8, **kw))
-    query = retrieval.RetrievalQuery(project_id=1, question="甲公司与乙公司是否有直接投资关系？")
+    query = retrieval.RetrievalQuery(project_id=1, question="甲公司与乙公司是否有直接投资关系？", qa_mode="grounded")
 
     class Model:
         model = "offline-test"

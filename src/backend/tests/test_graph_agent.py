@@ -171,8 +171,9 @@ def test_direct_must_include_pair_and_cite_exact_direction():
 
 
 def test_agent_defaults_and_structured_tools():
-    # P0：默认策略由服务端 QA_DEFAULT_MODE（缺省 grounded）决定，不再默认 agent
+    # 默认策略由服务端 QA_DEFAULT_MODE 决定，缺省 agent；显式 grounded 可切回
     assert QaRequest(question="问").graph_agent is None
+    assert retrieval.resolve_qa_mode(retrieval.RetrievalQuery(project_id=1, question="问")) == "agent"
     assert RetrievalRequest(question="问", mode="qa").graph_agent is None
     assert QaRequest(question="问", qa_mode="agent").qa_mode == "agent"
     assert RetrievalRequest(question="问", mode="qa", qa_mode="grounded").qa_mode == "grounded"
@@ -603,3 +604,26 @@ def test_history_partial_and_fallback_are_distinguishable(db, project, user):
         result = retrieval.QAResult(answer="资料范围有限", retrieval_trace=[{"stage": stage, "state": "partial"}])
         row = _save_history(db, project.id, user.id, "问题", result)
         assert row.status == "repaired" and _quality(row.retrieval_trace) == quality
+
+
+def test_final_answer_call_uses_full_timeout_and_8192_tokens():
+    import time
+
+    seen = {}
+
+    class LLM:
+        model = "glm-5"
+
+        def call_llm_text(self, **kwargs):
+            seen.update(kwargs)
+            return {"content": '{"action":"final","final_answer":"完成 [1]"}'}
+
+    action = agent._ask(
+        LLM(),
+        "最终整理",
+        {"path_summary": True, "evidence": {"1": "路径"}},
+        time.monotonic() + 100,
+    )
+    assert action["action"] == "final"
+    assert seen["timeout"] > 30
+    assert seen["max_tokens"] == 8192

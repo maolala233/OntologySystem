@@ -1,6 +1,6 @@
 /**
  * 构建器 · 文档解析 Tab（05 §6.4）：上传（弹窗只选文件；解析方法自动路由）
- * → 上传完自动跑一键管线（解析→抽取→AI 自动处理，见 PipelinePanel）
+ * → 手动启动一键管线（解析→抽取→AI 自动处理，见 PipelinePanel）
  * → 分块列表（游标分页）→ 删除/下载。数据源：M3-1/M3-2 documents API。
  * 专家路径保留：列表逐文档「解析」抽屉可指定解析后端与 chunk 参数。
  */
@@ -47,12 +47,12 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
     const [parseDrawer, setParseDrawer] = useState<DocumentRow | null>(null);
     const [backend, setBackend] = useState('auto');
     const [chunkSize, setChunkSize] = useState('2000');
-    // 上传弹窗：只选文件（解析方法自动路由 + 上传完自动进一键管线；
+    // 上传弹窗：只选文件（解析方法自动路由 + 手动构建；
     // 高级折叠项供专家手动覆盖解析方法/时机）
     const [uploadOpen, setUploadOpen] = useState(false);
     const [pendingFiles, setPendingFiles] = useState<File[]>([]);
     const [uploadBackend, setUploadBackend] = useState('auto');
-    const [uploadMode, setUploadMode] = useState<'parse' | 'defer'>('parse');
+    const [uploadMode, setUploadMode] = useState<'parse' | 'defer'>('defer');
     const [chunksDoc, setChunksDoc] = useState<DocumentRow | null>(null);
     const [chunks, setChunks] = useState<DocumentChunkRow[]>([]);
     const [nextCursor, setNextCursor] = useState<number | null>(null);
@@ -80,7 +80,7 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
     }, [docs, load]);
 
     const handleUpload = async () => {
-        if (pendingFiles.length === 0) return;
+        if (uploadingRef.current || pendingFiles.length === 0) return;
         uploadingRef.current = true;
         try {
             const autoParse = uploadMode === 'parse';
@@ -89,25 +89,8 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
             setPendingFiles([]);
             load();
             onChanged?.();
-            const _rep = r.replaced?.length
-                ? `；同名文件已更新 ${r.replaced.length} 个，旧版本已停用并重新解析`
-                : '';
-            if (autoParse) {
-                // 上传完自动进一键管线（解析已在跑，管线幂等接管后续阶段）；
-                // 管线启动失败（模块未开通等）不影响解析本身，静默即可
-                try {
-                    await pipelineApi.runWhenIdle(projectId, undefined,
-                        () => message.info('上次构建正在停止，停止后会自动开始新构建…'));
-                    message.success(
-                        `已上传 ${r.saved?.length ?? 0} 个文档${_rep}；一键构建已启动，完成后确认高优先级结果即可`);
-                    // 管线锁已在 dispatch 时写入，再刷新状态；换任务后页面不应停留在旧 completed
-                    onChanged?.();
-                } catch {
-                    message.success(`已上传 ${r.saved?.length ?? 0} 个文档${_rep}，解析任务已派发`);
-                }
-            } else {
-                message.success(`已上传 ${r.saved?.length ?? 0} 个文档${_rep}（待解析，可在列表点「解析」开始）`);
-            }
+            const replaced = r.replaced?.length ? `，已替换 ${r.replaced.length} 个同名文件` : '';
+            message.success(`已上传 ${r.saved?.length ?? 0} 个文档${replaced}。${autoParse ? '已提交解析。' : ''}备齐文档后请手动构建。`);
         } catch (e: any) {
             const code = e.response?.data?.error?.code;
             if (code === 'DUPLICATE_UPLOAD') {
@@ -255,7 +238,7 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
                         一键构建
                     </Button>
                     <Button icon={<CloudUploadOutlined />}
-                            onClick={() => { setPendingFiles([]); setUploadBackend('auto'); setUploadMode('parse'); setUploadOpen(true); }}>
+                            onClick={() => { setPendingFiles([]); setUploadBackend('auto'); setUploadMode('defer'); setUploadOpen(true); }}>
                         上传文档
                     </Button>
                     <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
@@ -272,13 +255,13 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
                 locale={{ emptyText: `暂无文档；点击右上角「上传文档」开始（${UPLOAD_TYPE_LABEL}，≤${MAX_UPLOAD_LABEL}）` }}
             />
 
-            {/* 上传弹窗：只选文件；解析方法自动路由、上传完自动进一键管线。
+            {/* 上传弹窗：只选文件；解析方法自动路由、手动构建。
                 高级选项折叠保留解析方法/时机，供专家覆盖（默认无需展开）。 */}
             <Modal
                 title="上传文档"
                 open={uploadOpen}
                 onCancel={() => { if (!uploadingRef.current) setUploadOpen(false); }}
-                okText="上传并开始构建"
+                okText="确认上传"
                 okButtonProps={{ disabled: pendingFiles.length === 0 || uploadingRef.current }}
                 onOk={handleUpload}
                 width={520}
@@ -286,6 +269,7 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
             >
                 <div className="space-y-4">
                     <Upload.Dragger
+                        key={uploadOpen ? "select" : "closed"}
                         multiple
                         showUploadList={{ showRemoveIcon: true }}
                         onChange={({ fileList }) => {
@@ -311,8 +295,7 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
                         <p className="ant-upload-hint">支持 {UPLOAD_TYPE_LABEL}，单文件 ≤{MAX_UPLOAD_LABEL}，可多选</p>
                     </Upload.Dragger>
                     <div className="text-xs text-gray-500">
-                        上传后自动：解析（按文档内容自动选择解析方法，扫描件走 OCR）→ AI 抽取骨架与实例
-                        → 低风险结果由 AI 结果审查。完成后只需在「审核」区确认高优先级项。
+                        可分批上传。备齐后请手动构建，系统将解析待处理文档。
                     </div>
                     <Collapse
                         ghost
@@ -333,7 +316,7 @@ const DocumentsTab: React.FC<Props> = ({ projectId, onChanged }) => {
                                     <div>
                                         <div className="mb-1 text-gray-600">解析时机</div>
                                         <Radio.Group value={uploadMode} onChange={(e) => setUploadMode(e.target.value)}>
-                                            <Radio value="parse">完成后立即开始构建</Radio>
+                                            <Radio value="parse">上传后仅解析，稍后手动构建</Radio>
                                             <Radio value="defer">完成后保持「待解析」，稍后手动开始</Radio>
                                         </Radio.Group>
                                     </div>

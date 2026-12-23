@@ -150,17 +150,17 @@ class Topology:
 
 
 def _walk(topology, targets, hops, *, mixed=False):
-    """BFS over actual edges. Mixed orientation is reserved for explicit pair connectivity."""
+    """Store one predecessor per visited vertex; materialize only requested routes."""
     graph, start = topology.graph, topology.anchor
     count = 0
+    materialized = 0
     for direction in ("both",) if mixed else ("out", "in"):
-        seen = {start}
-        queue = deque([((start,), ())])
+        parents = {start: None}
+        queue = deque([(start, 0)])
         while queue:
-            ids, edges = queue.popleft()
-            if len(edges) >= min(8, hops):
+            cur, depth = queue.popleft()
+            if depth >= hops:
                 continue
-            cur = ids[-1]
             forward = graph.down.get(cur, ()) if direction != "in" else ()
             reverse = graph.up.get(cur, ()) if direction != "out" else ()
             for group in (forward, reverse):
@@ -170,18 +170,28 @@ def _walk(topology, targets, hops, *, mixed=False):
                         topology.partial = True
                         return
                     nxt = edge.dst if cur == edge.src else edge.src
-                    if nxt in seen and (mixed or edges or nxt == start):
+                    if nxt in parents and (mixed or depth or nxt == start):
                         continue
-                    path, links = ids + (nxt,), edges + (edge,)
-                    if targets is None or nxt in targets:
-                        kind = "mixed" if mixed else ("direct" if not edges else "chain")
-                        topology.add(path, links, kind)
-                        yield path, links, nxt
-                        if mixed:
-                            return
-                    if nxt not in seen:
-                        seen.add(nxt)
-                        queue.append((path, links))
+                    if nxt not in parents:
+                        parents[nxt] = cur, edge
+                        queue.append((nxt, depth + 1))
+                    if targets is not None and nxt not in targets:
+                        continue
+                    materialized += depth + 1
+                    if materialized > _MAX_EDGES:
+                        topology.partial = True
+                        return
+                    ids, edges = [nxt, cur], [edge]
+                    while ids[-1] != start:
+                        previous, link = parents[ids[-1]]
+                        ids.append(previous)
+                        edges.append(link)
+                    path, links = tuple(reversed(ids)), tuple(reversed(edges))
+                    kind = "mixed" if mixed else ("direct" if not depth else "chain")
+                    topology.add(path, links, kind)
+                    yield path, links, nxt
+                    if mixed:
+                        return
 
 
 def _targets(graph, question, parsed, anchor, mode):
@@ -253,7 +263,7 @@ def overview(graph, question, parsed, hops, mode, include_candidates, *, targets
         note = (
             "搜索预算已用完，尚未完成核对。"
             if topology.partial
-            else (f"在每侧最多 {min(8, hops)} 跳的检索范围内，未找到符合条件的对端路径。")
+            else (f"在每侧最多 {hops} 跳的检索范围内，未找到符合条件的对端路径。")
         )
         return [_notice(graph, anchor, f"已核对 {label}。{note}")]
     # Keep the anchor branch independently inspectable without presenting it as a peer.

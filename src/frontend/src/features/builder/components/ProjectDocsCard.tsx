@@ -13,7 +13,6 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 
 import { documentsApi, DocumentRow } from '../../../api/documents';
-import { pipelineApi } from '../../../api/pipeline';
 import { UPLOAD_ACCEPT, UPLOAD_EXTS, UPLOAD_TYPE_LABEL, MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from '../documents/uploadFormats';
 
 // 解析状态标签：用冷调淡底代替 antd 的语义色（绿/蓝/红在一屏里过于抢眼）。
@@ -36,7 +35,7 @@ interface Props {
     /** 构建进行中（running/queued）：后端拒绝改文档集合（409 PIPELINE_RUNNING），
      *  这里同步把上传/删除置灰并给出原因（2026-11-16，配合后端 c9b9388） */
     locked?: boolean;
-    /** 项目已有骨架（classes>0）：上传后的自动构建会跳过语义提炼，提示用户重抽入口 */
+    /** 项目已有骨架（classes>0）：用于提示手动构建方式 */
     hasSchema?: boolean;
     /** 骨架已锁定：上传后的构建沿用锁定骨架（仅实例抽取），提示文案区分 */
     schemaLocked?: boolean;
@@ -48,8 +47,7 @@ interface Props {
 }
 
 const ProjectDocsCard: React.FC<Props> = ({
-    projectId, onChanged, pipelineStage, locked = false, hasSchema = false,
-    schemaLocked = false, allowUploadWhileStopping = false, onUploaded,
+    projectId, onChanged, pipelineStage, locked = false, allowUploadWhileStopping = false, onUploaded,
 }) => {
     const [docs, setDocs] = useState<DocumentRow[]>([]);
     const [loading, setLoading] = useState(true);
@@ -94,12 +92,15 @@ const ProjectDocsCard: React.FC<Props> = ({
     // 依赖里只能放「聚合出来的布尔值」，不能放 docs 数组：
     // fetchList 每次都 setDocs 生成新数组，若 docs 进依赖，effect 会被自己触发的渲染
     // 反复重启，而重启时又会立刻 fetchList 一次 → 死循环（实测构建期间按网络往返速度打接口）
-    const docsBusy = docs.some((d) => d.parse_status === 'parsing' || d.parse_status === 'uploaded');
+    const docsBusy = docs.some((d) => d.parse_status === 'parsing');
     // 「刚进入解析阶段先拉一次」只做一次（2026-11-19）：docsBusy 翻转会让这个 effect
     // 重启，原来每次重启都会再拉一条，解析收尾那一秒会连发两条 /documents
     const parseRefetchRef = useRef(false);
     useEffect(() => {
-        if (!pipelineParsing) parseRefetchRef.current = false;
+        if (!pipelineParsing && parseRefetchRef.current) {
+            parseRefetchRef.current = false;
+            void fetchList();
+        }
         const busy = pipelineParsing || docsBusy;
         if (!busy) return;
         if (pipelineParsing && !parseRefetchRef.current) {
@@ -113,14 +114,14 @@ const ProjectDocsCard: React.FC<Props> = ({
             try {
                 const rows = await fetchList();
                 const stillBusy = rows.some(
-                    (d) => d.parse_status === 'parsing' || d.parse_status === 'uploaded');
+                    (d) => d.parse_status === 'parsing');
                 if (!stillBusy) onChanged?.(); // 全部落定才通知父级刷新统计（避免每帧打 DB）
             } catch { /* 下一轮再试 */ }
         }, pipelineParsing ? 5000 : 2500);
         return () => clearInterval(t);
     }, [docsBusy, fetchList, onChanged, pipelineParsing]);
 
-    // 上传文档（可多选）：上传即同步解析（auto_parse=true）
+    // 上传文档（可多选）：默认只保存文件，构建时再解析
     // antd 的 onChange 每选一个文件触发一次且携带累积 fileList——必须按 uid 去重，
     // 否则：①同一批文件被重复上传 N 份（实测一次选择产生 4 份拷贝）；
     // ②早前已删除的文件仍留在 antd 内部列表里，再选任何新文件都会把它原样
@@ -135,25 +136,8 @@ const ProjectDocsCard: React.FC<Props> = ({
         if (!files.length) return;
         setUploading(true);
         try {
-            await documentsApi.upload(projectId, files, true);
-            // 上传即接管整条链（2026-11-23）：解析 → 抽取 → 自动审查，用户不需要再点
-            // 「一键构建」。后端幂等：已有进行中的管线会返回同一条 task_id，不会重复起跑；
-            // R30（2026-12-02）：如果撞到的是「停止中」的旧任务，等它退出后再自动发起，
-            // 避免"停止 → 重传 → 提示已开始构建，其实什么都没跑"。
-            // 不阻塞上传态：旧任务最多要 60s 收尾，等它期间卡片不该一直转圈。
-            const okMsg = schemaLocked
-                ? `已上传 ${files.length} 个文档并开始构建：沿用锁定骨架，实例按骨架抽取`
-                : hasSchema
-                    ? `已上传 ${files.length} 个文档并开始构建：新文档概念会增量并入现有骨架（冲突进审核）`
-                    : `已上传 ${files.length} 个文档：自动解析并开始构建本体…`;
-            pipelineApi.runWhenIdle(projectId, undefined,
-                () => message.info('上次构建正在停止，停止后会自动开始新构建…'))
-                .then(() => {
-                    message.success(okMsg);
-                    // 构建锁/进度已写入后再刷新一次，否则页面会先读到上一次 completed
-                    onChanged?.();
-                })
-                .catch(() => message.success(`已上传 ${files.length} 个文档，解析中…`));
+            await documentsApi.upload(projectId, files, false);
+            message.success('上传成功，可继续添加文档。备齐后请点击「一键构建」或「重新构建」。');
             await load();
             onChanged?.();
             // 上传成功不自动跳转：2026-12-09 起任何流程都不自动跳专家模式，
@@ -228,6 +212,7 @@ const ProjectDocsCard: React.FC<Props> = ({
     const uploadProps: UploadProps = {
         multiple: true,
         showUploadList: false,
+        fileList: [],
         accept: UPLOAD_ACCEPT,
         disabled: uploading,
         beforeUpload: (f) => {
@@ -296,6 +281,11 @@ const ProjectDocsCard: React.FC<Props> = ({
                 <Table rowKey="id" size="small" columns={columns}
                        dataSource={docs}
                        pagination={docs.length > 8 ? { pageSize: 8, showSizeChanger: false } : false} />
+            )}
+            {!locked && docs.some(d => d.parse_status === 'uploaded') && (
+                <div className="mt-2 text-xs text-blue-600">
+                    还有 {docs.filter(d => d.parse_status === 'uploaded').length} 份文档待解析，可继续上传。备齐后请手动构建。
+                </div>
             )}
             <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-[#A3ADC2]">
                 <span className="flex items-center gap-1">

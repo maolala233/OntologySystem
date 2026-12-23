@@ -185,6 +185,15 @@ export default function SourceCard({ index, source, highlighted, projectId }: {
                     <span className="text-[#3B4A63]">{triple.tail}</span>
                 </div>
             )}
+            {!!source.verified_claims?.premises?.length && (
+                <details className="my-2 rounded-lg bg-white/80 px-3 py-2 text-xs text-slate-700">
+                    <summary className="cursor-pointer text-indigo-700">推导依据 · {source.verified_claims.premises.length} 条有向关系</summary>
+                    {source.verified_claims.premises.map((e, i) => <div key={i} className="mt-2 border-t border-slate-100 pt-2 leading-6">
+                        <div>{e.from_label} —{e.predicate}→ {e.to_label}</div>
+                        <span className="text-slate-500">{e.file}{e.chunk != null && ' · 切片 ' + e.chunk}</span>
+                    </div>)}
+                </details>
+            )}
             {excerpt ? (
                 <section aria-label="节点原文" className="pl-1 leading-6 text-[#334563]">
                     <div className="flex flex-wrap items-center gap-x-2">

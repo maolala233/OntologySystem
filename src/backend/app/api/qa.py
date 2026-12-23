@@ -117,7 +117,7 @@ class QaRequest(BaseModel):
     use_graph: bool = True
     use_inferred: bool = True  # 注入语义推理引用（来源标注区分，不与事实混排）
     include_candidates: bool = True
-    # 缺省（None）由服务端 QA_DEFAULT_MODE 决定（默认 grounded）；显式 qa_mode 优先。
+    # 缺省（None）由服务端 QA_DEFAULT_MODE 决定（默认 agent）；显式 qa_mode 优先。
     graph_agent: bool | None = None
     qa_mode: str | None = Field(default=None, pattern="^(grounded|agent)$")
     stream: bool = True

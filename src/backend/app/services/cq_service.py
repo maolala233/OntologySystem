@@ -428,10 +428,12 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
     sparql_state: dict = {"busy": False}
     from app.services.cq_acceptance import assess, criterion, repair_plan
     from app.adapters.graph_paths import project_path_index
+    index = None
     for cq in cqs:
         spec = criterion(cq.answer_criteria)
         if spec is not None:
-            index = project_path_index(db, RetrievalQuery(project_id=project_id, question=cq.question), force=True)
+            if index is None:
+                index = project_path_index(db, RetrievalQuery(project_id=project_id, question=cq.question), force=True)
             spec_kind = ("shared" if isinstance(spec, dict) and "expected_shared" in spec
                          else "path")
             assessed = assess(index, spec, question=cq.question)

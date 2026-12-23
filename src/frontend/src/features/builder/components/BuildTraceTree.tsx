@@ -94,13 +94,13 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
     const [details, setDetails] = useState<Record<string, { loading: boolean; data?: StepDetails }>>({});
     const loadDetails = async (stageKey2: string, stepKey: string) => {
         const key = `${stageKey2}:${stepKey}`;
-        if (details[key] && !details[key].loading) return;
+        if (details[key]?.loading) return;
         setDetails((m) => ({ ...m, [key]: { ...(m[key] || {}), loading: true } }));
         try {
             const data = await pipelineApi.buildDetails(projectId, stageKey2, stepKey);
             setDetails((m) => ({ ...m, [key]: { loading: false, data } }));
         } catch {
-            setDetails((m) => ({ ...m, [key]: { loading: false, data: { title: '明细', total: 0, items: [] } } }));
+            setDetails((m) => ({ ...m, [key]: { loading: false, data: { title: '详情加载失败，请重新打开', total: 0, items: [] } } }));
         }
     };
     const stage = stages.find((s) => s.key === stageKey);
@@ -158,7 +158,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     // 甚至看到上一轮构建留下的明细
                     const isDone = sp.state === 'done';
                     const hasDetail = stageSettled && isDone
-                        && (!!sp.detail_available || ['stitch', 'verify'].includes(sp.key));
+                        && (!!sp.detail_available || ['stitch', 'verify'].includes(sp.key) || stage.key === 'resolution');
                     // AI 处理记录是按项目拉的、构建结束后才刷新；构建进行中拿到的都是
                     // 上一轮的记录，挂到本轮小步上会串数据，运行期间一律不挂
                     const showActions = stageSettled && isDone && !running
@@ -216,7 +216,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                                     </div>
                                                 ))}
                                                 {!data?.items?.length && (
-                                                    <div className="py-2 text-[11.5px] text-[#A3ADC2]">该步骤没有留下可逐条展示的明细（旧构建可能未留存，重新构建后可查看）</div>
+                                                    <div className="py-2 text-[11.5px] text-[#A3ADC2]">{stage.key === 'resolution' ? '本次构建没有可展示的身份判断记录' : '本步骤暂无明细'}</div>
                                                 )}
                                                 {data?.truncated && (
                                                     <div className="pt-1 text-[11px] text-[#A3ADC2]">

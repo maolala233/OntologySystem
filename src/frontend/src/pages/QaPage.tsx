@@ -650,8 +650,8 @@ export default function QaPage() {
                     latency_ms: Math.round(result.elapsed_ms || (Date.now() - startedAt)),
                     kind: 'data-ontology',
                     // 整包结果一起存（过程 / SQL / 结果表）：点开历史会话时答案卡要和刚答完时一样，
-                    // 否则只剩"结论 + 溯源引用"（2026-12-11 反馈）。结果集只留前 50 行，够看且不撑爆行。
-                    structured: { ...result, rows: (result.rows || []).slice(0, 50) },
+                    // 否则只剩"结论 + 溯源引用"（2026-12-11 反馈）。
+                    structured: result,
                 })
                     // 无论这条轮次写没写进去，都刷新一次列表：写失败也不该让用户以为"又没记录"
                     .catch(() => undefined)
@@ -1352,7 +1352,7 @@ export default function QaPage() {
                                             </div>
                                         ) : (
                                             <div className="qa-answer overflow-hidden rounded-2xl">
-                                                <div className={`px-4 pt-3 ${turn.streaming ? '' : 'pb-3'}`}>
+                                                <div className={`flex flex-col px-4 pt-3 ${turn.streaming ? '' : 'pb-3'}`}>
                                                     {/* 检索过程先行：提问后立即逐步展示"怎么查"（流式期间最后一步进行中），
                                                         答案在过程之下出现，溯源收尾——"一步步处理 → 得到结果 → 溯源" */}
                                                     {(turn.trace?.length || meta?.retrieval_trace?.length) ? (
@@ -1362,7 +1362,9 @@ export default function QaPage() {
                                                             streaming={turn.streaming && !turn.answer}
                                                         />
                                                     ) : null}
-                                                    <div className={turn.trace?.length || meta?.retrieval_trace?.length ? 'mt-2.5 border-t border-dashed border-[rgba(91,141,239,0.16)] pt-2.5' : ''}>
+                                                    <div className={turn.answer
+                                                        ? `${(turn.trace?.length || meta?.retrieval_trace?.length) ? 'mt-3 ' : ''}pb-3 leading-7 text-slate-900`
+                                                        : ''}>
                                                         {meta?.quality === 'fallback' && <div className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
                                                             证据摘要 · 请结合原始引用查看。
                                                         </div>}
@@ -1436,12 +1438,6 @@ export default function QaPage() {
                                                 )}
                                             </div>
                                         )}
-                                        {hasTopology && (
-                                            <ConnectionMaps sources={turn.sources} cited={scopeDocument ? cited : undefined} onQuery={value => {
-                                                setQuestion(value);
-                                                requestAnimationFrame(() => inputRef.current?.focus());
-                                            }} />
-                                        )}
                                         {turn.sources.length > 0 && (
                                             /* 溯源证据区：把「引用」和「答案正文」分成两层。
                                                2026-11-19 两次收敛：①底面和「检索过程」统一；②压深一档到 #EDF3FE
@@ -1459,7 +1455,7 @@ export default function QaPage() {
                                                     className="group flex w-full items-center gap-2 rounded-[7px] text-left text-[11.5px] text-[#66738F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(91,141,239,0.35)]"
                                                 >
                                                     <span className="tk-mark" aria-hidden />
-                                                    <span className="font-medium text-[#3B4A63]">溯源引用</span>
+                                                    <span className="font-medium text-[#3B4A63]">{hasTopology ? '溯源引用与链路图' : '溯源引用'}</span>
                                                     <span className="tk-mono text-[10.5px] text-[#8A94AB]">
                                                         {scopeDocument ? `${citedSources.length} 条引用 · ${turn.sources.length} 条检索证据` : `${turn.sources.length} 条引用`}
                                                     </span>
@@ -1478,14 +1474,19 @@ export default function QaPage() {
                                                     </span>
                                                 </button>
                                                 {!turn.sourcesOpen && preview && (
-                                                    <button type="button" onClick={() => toggleSourcesSection(i)}
-                                                        className="mt-2 flex w-full items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 text-left text-xs text-[#234679]">
+                                                    <div className="mt-2 flex w-full items-center gap-2 rounded-lg bg-white/75 px-3 py-2 text-xs text-[#234679]">
+                                                        <span className="shrink-0 text-[10.5px] text-[#8A94AB]">摘要</span>
                                                         <span className="min-w-0 truncate">{preview.subject} · {preview.predicate === '共享资源候选' ? '资源匹配' : preview.predicate} · {preview.object_count} {preview.predicate === '共享资源候选' ? '组' : preview.object || (preview.quote.includes('个主体：') ? '个主体' : '个对象')}</span>
-                                                        <span className="shrink-0 text-[#2454bc]">查看关系明细 →</span>
-                                                    </button>
+                                                    </div>
                                                 )}
                                                 {turn.sourcesOpen && (
-                                                <div className="mt-2 space-y-2">
+                                                <div className="mt-3 space-y-3 rounded-xl bg-slate-50 p-2">
+                                        {hasTopology && (
+                                            <ConnectionMaps sources={turn.sources} cited={scopeDocument ? cited : undefined} onQuery={value => {
+                                                setQuestion(value);
+                                                requestAnimationFrame(() => inputRef.current?.focus());
+                                            }} />
+                                        )}
                                                     {turn.sources.map((s, k) => (
                                                         <div key={k} id={`qa-source-${i}-${k}`}>
                                                             <SourceCard

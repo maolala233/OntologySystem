@@ -61,6 +61,12 @@ export interface InstanceExtractionRequest {
 }
 
 export interface ProjectGraphData {
+    identity_discovery?: {
+        groups: number; merged: number; duplicate_edges: number; reused: number; limited?: boolean;
+        policies: Record<string, {keys: string[]; scope: string[]; context: string[]; guards: string[]}>;
+        paths: string[][][];
+        decisions: { members: string[]; canonical?: string; type: string; decision: string; reason: string; conflicts: string[] }[];
+    };
     nodes?: any[];
     edges?: any[];
     schema?: any;

@@ -31,7 +31,7 @@ export interface DocumentChunkRow {
 
 export const documentsApi = {
     /** 多文件上传（秒传命中 → 409 DUPLICATE_UPLOAD）；backend 仅 auto_parse 时生效 */
-    upload: async (projectId: number, files: File[], autoParse = true, backend?: string): Promise<{
+    upload: async (projectId: number, files: File[], autoParse = false, backend?: string): Promise<{
         saved: DocumentRow[];
         /** 同名更新：旧版本已停用、新内容重新解析 */
         replaced?: string[];

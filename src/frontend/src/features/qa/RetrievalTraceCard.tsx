@@ -37,7 +37,8 @@ export default function RetrievalTraceCard({ trace, streaming, onCite }: {
     /** 流式生成中：最后一步显示"综合中"转圈而非完成勾 */
     streaming?: boolean;
 }) {
-    const [collapsed, setCollapsed] = useState(false);
+    const [collapsed, setCollapsed] = useState(!streaming);
+    useEffect(() => { setCollapsed(!streaming); }, [streaming]);
     if (!trace?.length) return null;
     if (trace.some(st => st.state)) return <AgentTrace steps={trace} streaming={!!streaming} onCite={onCite} />;
     const totalRefs = trace.reduce((acc, st) => (st.stage !== '大模型综合' ? acc + (st.refs?.length || 0) : acc), 0);
@@ -115,7 +116,8 @@ function Elapsed() {
 function AgentTrace({ steps, streaming, onCite }: {
     steps: QaTraceStep[]; streaming: boolean; onCite?: (ref: number) => void;
 }) {
-    const [collapsed, setCollapsed] = useState(false);
+    const [collapsed, setCollapsed] = useState(!streaming);
+    useEffect(() => { setCollapsed(!streaming); }, [streaming]);
     const calls = steps.filter(t => t.tool && t.state === 'done').length;
     const refs = new Set(steps.flatMap(t => t.refs));
     const last = steps[steps.length - 1];
@@ -147,15 +149,32 @@ function AgentTrace({ steps, streaming, onCite }: {
                                     ? step.elapsed_ms < 1000 ? step.elapsed_ms + 'ms' : (step.elapsed_ms / 1000).toFixed(1) + 's' : ''}
                             </span>
                         </div>
-                        {rows.length > 0 && <details className="mt-1 rounded-lg border border-[#e0e8fa] bg-white px-2 py-1">
-                            <summary className="cursor-pointer text-[#355784] [overflow-wrap:anywhere]">
-                                {rows[0]}{rows.length > 1 && <span className="ml-2 text-[#5978ac]">查看 {rows.length} 项</span>}
-                            </summary>
-                            <ul className="max-h-44 overflow-auto text-[#496187]">
-                                {rows.slice(1).map((row, i) => <li key={i} className="border-t border-slate-100 py-1 [overflow-wrap:anywhere]">{row}</li>)}
-                                {rows.length < step.count && <li>仅展示部分结果</li>}
-                            </ul>
-                        </details>}
+                        {rows.length === 1 && (
+                            <div className="mt-1.5 rounded-lg border border-[#e0e8fa] bg-white px-2.5 py-1.5 leading-5 text-[#355784] [overflow-wrap:anywhere]">
+                                {rows[0]}
+                                {rows.length < step.count && <span className="ml-2 text-[11px] text-[#8A94AB]">仅展示部分结果</span>}
+                            </div>
+                        )}
+                        {rows.length > 1 && (
+                            <details className="group mt-1.5 rounded-lg border border-[#e0e8fa] bg-white px-2.5 py-1.5">
+                                <summary className="flex cursor-pointer list-none items-center gap-2 text-[#355784] marker:content-none">
+                                    <span className="inline-block text-[10px] text-[#7c93b5] transition-transform group-open:rotate-90">▶</span>
+                                    <span className="text-[11.5px] font-medium text-[#4b6b9c]">共 {rows.length} 项结果</span>
+                                    <span className="ml-auto whitespace-nowrap rounded bg-[#eef3fd] px-1.5 py-[1px] text-[10.5px] text-[#2a57c6]">
+                                        点击展开
+                                    </span>
+                                </summary>
+                                <ul className="mt-1.5 max-h-56 space-y-1 overflow-auto border-t border-slate-100 pt-1.5 text-[#496187]">
+                                    {rows.map((row, i) => (
+                                        <li key={i} className="rounded bg-[#f7f9fd] px-2 py-1 leading-5 [overflow-wrap:anywhere]">
+                                            <span className="mr-1.5 text-[10.5px] text-[#8A94AB]">{i + 1}.</span>
+                                            {row}
+                                        </li>
+                                    ))}
+                                    {rows.length < step.count && <li className="px-2 py-1 text-[11px] text-[#8A94AB]">仅展示部分结果</li>}
+                                </ul>
+                            </details>
+                        )}
                         {step.tool && step.refs?.length > 0 && <div className="mt-1 flex flex-wrap gap-1">
                             {step.refs.map(ref => <button key={ref} type="button" className="rounded bg-[#e5edff] px-1.5 text-[11px] text-[#2553ab]"
                                 onClick={() => onCite?.(ref)}>证据 [{ref}]</button>)}

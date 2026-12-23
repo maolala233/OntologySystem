@@ -113,7 +113,7 @@ def recheck(state):
             graph,
             state.query.question,
             ([{root}], [], None),
-            min(8, state.query.max_expansion_hops),
+            state.query.max_expansion_hops,
             scope["mode"],
             state.query.include_candidates,
             targets=targets,

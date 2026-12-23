@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import logger
 from app.infrastructure.database import Entity, OntologyRule, Project, ReasoningResult, Relation
+from app.services.rule_scope import rule_label
 
 EX = Namespace("http://www.example.org/auto_ontology#")
 
@@ -26,8 +27,8 @@ MAX_PERSIST_INFERRED = 5000
 # 内置谓词的中文展示名（owlrl 推理三元组的谓词多为内置词汇）
 _BUILTIN_PRED_LABELS: dict[str, str] = {
     str(RDF.type): "类型",
-    str(RDFS.subClassOf): "子类（蕴含）",
-    str(RDFS.subPropertyOf): "子属性（蕴含）",
+    str(RDFS.subClassOf): "子类（推导）",
+    str(RDFS.subPropertyOf): "子属性（推导）",
     str(RDFS.domain): "定义域",
     str(RDFS.range): "值域",
     str(OWL.sameAs): "同一实体",
@@ -272,7 +273,9 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
     if rule_ids:
         rules_q = rules_q.filter(OntologyRule.id.in_(rule_ids))
     rules = rules_q.all()
-    if not rules:
+    discovery = (project.graph_data or {}).get("identity_discovery") or {}
+    templates = [] if rule_ids else discovery.get("paths", [])
+    if not rules and not templates:
         return []
 
     parent_map = _build_parent_map(nodes, edges)
@@ -282,6 +285,10 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
         Entity.status.notin_(("rejected", "merged")),
     ).all()
     ent_by_id = {e.id: e for e in ents}
+    from app.services.rule_scope import preserves_endpoints
+    classes = {e.class_label for e in ents}
+    rules = [r for r in rules if preserves_endpoints(
+        r.if_subject_class, r.then_predicate, r.if_object_class, classes)]
     ent_by_uri = {e.uri: e for e in ents if e.uri}
     rels = db.query(Relation).filter(
         Relation.project_id == project.id,
@@ -313,7 +320,7 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
         produced.add(key)
         results.append({
             "source": "rule",
-            "rule_name": rule.name,
+            "rule_name": rule_label(rule.name),
             "subject_uri": s_ent.uri or "",
             "subject_label": s_ent.label or "",
             "predicate_uri": str(EX[_safe_prop_id(rule.then_predicate)]),
@@ -337,6 +344,26 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
             continue
         for rule in by_predicate.get(t.get("predicate_label"), ()):
             _emit(rule, s_ent, o_ent)
+    if templates:
+        from types import SimpleNamespace
+
+        from app.services.identity_discovery import path_conclusions
+
+        vertices = {i: SimpleNamespace(ontology_class=e.class_label, kind=e.class_label, label=e.label)
+                    for i, e in ent_by_id.items() if e.class_label}
+        facts = [(r.subject_id, r.predicate, r.object_id) for r in rels
+                 if r.subject_id in vertices and r.object_id in vertices and r.status in ("auto", "approved")]
+        seen_paths = set()
+        for a, pred, b, links in path_conclusions(SimpleNamespace(nodes=vertices), facts, templates):
+            if len(results) >= MAX_PERSIST_INFERRED:
+                break
+            if (a, pred, b) in seen_paths or (a, pred, b) in fact_keys:
+                continue
+            seen_paths.add((a, pred, b))
+            results.append(dict(source="rule", rule_name=("有向路径 · " + " → ".join(p for _, p, _ in links))[:128],
+                                subject_uri=ent_by_id[a].uri or "", subject_label=vertices[a].label,
+                                predicate_uri=str(EX[_safe_prop_id(pred)])[:512], predicate_label=pred[:255],
+                                object_uri=ent_by_id[b].uri or "", object_label=vertices[b].label))
     return results
 
 
@@ -365,48 +392,40 @@ def mine_rule_suggestions(db: Session, project: Project,
         Relation.status.notin_(("rejected",)),
     ).all()
 
-    # subject_id → {谓词: [(宾语实体, 宾语类)]}；主语 → 主语类
-    by_subj: dict[int, dict[str, list[tuple[Entity, str]]]] = {}
+    # A shared subject is insufficient: both predicates must hold on the same pair.
+    from collections import defaultdict
+
+    from app.services.rule_scope import preserves_endpoints
+
+    pairs = defaultdict(set)
     for r in rels:
-        s_ent, o_ent = ent_by_id.get(r.subject_id), ent_by_id.get(r.object_id)
-        if not s_ent or not o_ent or not r.predicate:
+        if r.subject_id in ent_by_id and r.object_id in ent_by_id and r.predicate:
+            pairs[r.subject_id, r.object_id].add(r.predicate)
+    classes = {e.class_label for e in ents}
+    supported = {}
+    subjects = defaultdict(set)
+    for (sid, oid), predicates in pairs.items():
+        left, right = ent_by_id[sid].class_label, ent_by_id[oid].class_label
+        if not left or not right:
             continue
-        by_subj.setdefault(r.subject_id, {}).setdefault(r.predicate, []).append((o_ent, o_ent.class_label or ""))
-
-    # 谓词 → 拥有它的主语数（置信度分母：含只有 p 没有 q 的主语）
-    p_subjects: dict[str, set[int]] = {}
-    for sid, preds in by_subj.items():
-        for p in preds:
-            p_subjects.setdefault(p, set()).add(sid)
-
-    stats: dict[tuple[str, str], dict] = {}
-    for sid, preds in by_subj.items():
-        for p, _p_objs in preds.items():
-            for q, q_objs in preds.items():
-                if p == q:
-                    continue
-                st = stats.setdefault((p, q), {"n_p": len(p_subjects[p]), "both": 0,
-                                               "s_cls": [], "o_cls": []})
-                st["both"] += 1
-                st["s_cls"].append(ent_by_id[sid].class_label or "")
-                st["o_cls"].extend(c for _, c in q_objs)
-
-    out: list[dict] = []
-    for (p, q), st in stats.items():
-        if st["both"] < min_support or st["both"] < st["n_p"]:
-            continue  # 置信度须 100%：所有带 p 的实例都带 q
-        s_cls, o_cls = _majority(st["s_cls"]), _majority(st["o_cls"])
-        if not s_cls or not o_cls:
+        for pred in predicates:
+            key = left, pred, right
+            if key not in supported:
+                supported[key] = predicates - {pred}
+            else:
+                supported[key].intersection_update(predicates)
+            subjects[key].add(sid)
+    out = []
+    for key, conclusions in supported.items():
+        left, pred, right = key
+        count = len(subjects[key])
+        if count < min_support:
             continue
-        out.append({
-            "name": f"{p}蕴含{q}",
-            "if_subject_class": s_cls,
-            "if_predicate": p,
-            "if_object_class": o_cls,
-            "then_predicate": q,
-            "support": st["both"],
-            "confidence": round(st["both"] / st["n_p"], 2),
-        })
+        for conclusion in sorted(conclusions):
+            if preserves_endpoints(left, conclusion, right, classes):
+                out.append(dict(name=f"若{pred}，则{conclusion}", if_subject_class=left,
+                                if_predicate=pred, if_object_class=right, then_predicate=conclusion,
+                                support=count, confidence=1.0))
     out.sort(key=lambda x: (-x["support"], x["name"]))
     return out[:top_k]
 
@@ -434,8 +453,7 @@ def llm_rule_suggestions(db: Session, project: Project,
         Entity.is_class_node.is_(False),
         Entity.status.notin_(("rejected", "merged")),
     ).all()
-    index = {e.id: e for e in db.query(Entity).filter(
-        Entity.project_id == project.id).all()}
+    index = {e.id: e for e in ents}
     rel_dicts = [{"subject_id": r.subject_id, "predicate": r.predicate,
                   "object_id": r.object_id,
                   "subject_label": (index.get(r.subject_id).label if index.get(r.subject_id) else "") or "",
@@ -486,6 +504,15 @@ def llm_rule_suggestions(db: Session, project: Project,
         content, schema,
         relation_predicates=[d["predicate"] for d in rel_dicts],
         existing_keys=existing_keys)
+    observed = {(index[d["subject_id"]].class_label, d["predicate"], index[d["object_id"]].class_label)
+                for d in rel_dicts if d["subject_id"] in index and d["object_id"] in index}
+    valid = []
+    for candidate in candidates:
+        if (candidate["if_subject_class"], candidate["if_predicate"], candidate["if_object_class"]) in observed:
+            valid.append(candidate)
+        else:
+            rejected.append("缺少同类型有向事实支撑：" + candidate["name"])
+    candidates = valid
     stats = {"parsed": len(candidates), "parse_rejected": len(rejected),
              "rejected_reasons": rejected[:5]}
     return candidates, stats
@@ -664,7 +691,7 @@ def get_latest_results(db: Session, project_id: int, limit: int = 200,
         "batch_id": latest.batch_id,
         "total": total,
         "items": [
-            {"id": it.id, "source": it.source, "rule_name": it.rule_name,
+            {"id": it.id, "source": it.source, "rule_name": rule_label(it.rule_name) if it.rule_name else it.rule_name,
              "subject_label": it.subject_label, "subject_uri": it.subject_uri,
              "predicate_label": it.predicate_label, "predicate_uri": it.predicate_uri,
              "object_label": it.object_label, "object_uri": it.object_uri}

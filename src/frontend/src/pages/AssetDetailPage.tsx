@@ -1,4 +1,5 @@
-import { useCanvasPage } from '../features/graph-explorer/useCanvasPage';
+import { useExplorerGraph } from '../features/graph-explorer/useExplorerGraph';
+import ExplorerCanvas from '../components/OntologyGraph/ExplorerCanvas';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { PROJECT_STATUS, PUBLISHED_TAG } from '../shared/projectStatus';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
@@ -27,7 +28,7 @@ interface AssetProjectData extends ProjectData {
     project_name?: string;
 }
 import { graphApi } from '../api/graphview';
-import D3ForceGraph, { spacingLabel } from '../components/OntologyGraph/D3ForceGraph';
+import { spacingLabel } from '../components/OntologyGraph/graphLabels';
 import DetailDrawer from '../features/graph-explorer/DetailDrawer';
 import ExportDialog from '../features/builder/components/ExportDialog';
 
@@ -136,90 +137,19 @@ const AssetDetailPage: React.FC = () => {
     const instanceCount = graphNodes.filter((n) => (n.data || {}).type === 'owl:NamedIndividual').length;
 
     // 与实例探索同规则：类节点常显；实例仅在其所属类被右键展开后显示
-    const nodeById = useMemo(() => new Map(graphNodes.map(n => [String(n.id), n])), [graphNodes]);
-    const expandedGraph = useMemo(() => {
-        const classToInstances = new Map<string, string[]>();
-        const instanceToClass = new Map<string, string>();
-        graphEdges.forEach((e) => {
-            const label = e.label || e.data?.label || e.data?.relation || '';
-            const isTypeEdge = label === 'rdf:type' || e.data?.relation === 'instance_of';
-            if (isTypeEdge && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
-                const classId = String(e.target);
-                if (!classToInstances.has(classId)) classToInstances.set(classId, []);
-                classToInstances.get(classId)!.push(String(e.source));
-                instanceToClass.set(String(e.source), classId);
-            }
-        });
-        // 兼容旧数据：无 rdf:type 边的孤立实例按 class_label 回退挂到类
-        const classIdByLabel = new Map<string, string>();
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (CLASS_TYPES.has(d.type) && d.label) classIdByLabel.set(String(d.label), String(n.id));
-        });
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (d.type === 'owl:NamedIndividual' && !instanceToClass.has(String(n.id))) {
-                const cid = classIdByLabel.get(String(d.class_label || ''));
-                if (cid) {
-                    instanceToClass.set(String(n.id), cid);
-                    if (!classToInstances.has(cid)) classToInstances.set(cid, []);
-                    classToInstances.get(cid)!.push(String(n.id));
-                }
-            }
-        });
-        const visible = new Set<string>();
-        graphNodes.forEach((n) => {
-            const t = (n.data || {}).type;
-            if (CLASS_TYPES.has(t)) {
-                visible.add(n.id);
-                if (expandedNodeIds.has(n.id)) {
-                    (classToInstances.get(n.id) || []).forEach((iid) => visible.add(iid));
-                }
-            } else if (t === 'owl:NamedIndividual') {
-                const pid = instanceToClass.get(n.id);
-                if (pid && expandedNodeIds.has(pid)) visible.add(n.id);
-            } else {
-                visible.add(n.id);
-            }
-        });
-        return {
-            displayNodes: graphNodes.filter((n) => visible.has(n.id)),
-            displayEdges: graphEdges.filter((e) => visible.has(String(e.source)) && visible.has(String(e.target))),
-        };
-    }, [graphNodes, graphEdges, expandedNodeIds]);
-    const { displayNodes, displayEdges, pageControls } = useCanvasPage(expandedGraph, neighborhoodPinId || highlightNodeId || selectedNode?.id || focusRequest?.nodeId);
+    const { nodeById, classNodes, classToInstances, instanceToClass, displayNodes, displayEdges } =
+        useExplorerGraph(graphNodes, graphEdges, expandedNodeIds);
 
     // ── 左侧列表树（与实例探索同款：类 → 实例）──
+    const visibleKeys = treeSearchQuery.trim() ? null : manualExpandedKeys;
     const buildTreeData = useCallback(() => {
-        const classNodes = graphNodes.filter((n) => CLASS_TYPES.has((n.data || {}).type));
-        const classToInstances: Record<string, any[]> = {};
-        const linkedInstances = new Set<string>();
-        graphEdges.forEach((e) => {
-            const label = e.label || e.data?.label || e.data?.relation || '';
-            if ((label === 'rdf:type' || e.data?.relation === 'instance_of') && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type)) {
-                const classId = String(e.target);
-                (classToInstances[classId] = classToInstances[classId] || []).push(e.source);
-                linkedInstances.add(String(e.source));
-            }
-        });
-        const classIdByLabel: Record<string, string> = {};
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (CLASS_TYPES.has(d.type) && d.label) classIdByLabel[String(d.label)] = String(n.id);
-        });
-        graphNodes.forEach((n) => {
-            const d = n.data || {};
-            if (d.type === 'owl:NamedIndividual' && !linkedInstances.has(String(n.id))) {
-                const cid = classIdByLabel[String(d.class_label || '')];
-                if (cid) (classToInstances[cid] = classToInstances[cid] || []).push(n.id);
-            }
-        });
         const q = treeSearchQuery.toLowerCase();
         const nodes = classNodes.map((classNode) => {
             const title = classNode.data?.label || '未命名类';
             const classKey = String(classNode.id);
             // 多类归属实例去重 + 组合 key（antd Tree key 必须全局唯一）
-            const children = Array.from(new Set(classToInstances[classNode.id] || [])).map((iid) => {
+            const ids = classToInstances.get(classKey) || [];
+            const children = Array.from(new Set(!visibleKeys || visibleKeys.has(classKey) ? ids : [])).map((iid) => {
                 const inst = nodeById.get(String(iid));
                 return {
                     title: inst?.data?.label || '未命名实例',
@@ -230,7 +160,7 @@ const AssetDetailPage: React.FC = () => {
                     searchableTitle: inst?.data?.label || '未命名实例',
                 };
             });
-            return { title, key: classKey, dataNodeId: classKey, icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#B585F2' }} />, children, searchableTitle: title };
+            return { title, isLeaf: !ids.length, key: classKey, dataNodeId: classKey, icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#B585F2' }} />, children, searchableTitle: title };
         });
         if (!q) return nodes;
         return nodes
@@ -241,20 +171,24 @@ const AssetDetailPage: React.FC = () => {
                 return { ...n, children: self ? n.children : children };
             })
             .filter(Boolean);
-    }, [graphNodes, graphEdges, treeSearchQuery]);
+    }, [classNodes, classToInstances, nodeById, treeSearchQuery, visibleKeys]);
 
     // 列表树右上角只放一个「全部展开 / 全部收起」（2026-11-20）：按当前是否已全展开切换。
     // 面板收起时不计算树数据，省掉一次整图遍历。
     const listTreeData = useMemo(() => isLeftPanelExpanded ? buildTreeData() : [], [isLeftPanelExpanded, buildTreeData]);
     // 只看有子节点的类：没有实例的类展开不了，不该让按钮永远停在「全部展开」
-    const listExpandableNodes = listTreeData.filter((n: any) => (n.children?.length ?? 0) > 0);
+    const listExpandableNodes = listTreeData.filter((n: any) => !n.isLeaf);
     const listTreeAllExpanded = listExpandableNodes.length > 0
         && listExpandableNodes.every((n: any) => manualExpandedKeys.has(n.key));
 
     const onTreeSelect: TreeProps['onSelect'] = (selectedKeys, info) => {
         if (selectedKeys.length === 0) return;
         setSelectedEdge(null);
-        setSelectedNode({ type: 'node', id: treeNodeId(info.node) || String(selectedKeys[0]) });
+        const id = treeNodeId(info.node) || String(selectedKeys[0]);
+        const owner = instanceToClass.get(id);
+        if (owner) setExpandedNodeIds(prev => prev.has(owner) ? prev : new Set([...prev, owner]));
+        setFocusRequest({nodeId: id, seq: ++focusSeqRef.current});
+        setSelectedNode({ type: 'node', id });
     };
     const treeSelectedKeys = useMemo(() => {
         if (!selectedNode) return [];
@@ -274,13 +208,8 @@ const AssetDetailPage: React.FC = () => {
     };
 
     const expandAll = () => {
-        const classIdsWithInstances = new Set(
-            graphEdges
-                .filter((e) => (e.label === 'rdf:type' || e.data?.relation === 'instance_of')
-                    && CLASS_TYPES.has(nodeById.get(String(e.target))?.data?.type))
-                .map((e) => String(e.target))
-        );
-        setExpandedNodeIds(new Set(classIdsWithInstances));
+        const classIdsWithInstances = new Set(classToInstances.keys());
+        setExpandedNodeIds(classIdsWithInstances);
         if (classIdsWithInstances.size === 0) message.info('当前没有实例节点');
     };
 
@@ -298,11 +227,8 @@ const AssetDetailPage: React.FC = () => {
             const canvasId = decodeURIComponent(uri.split(':entity/')[1]);
             const node = graphNodes.find((n) => n.id === canvasId);
             if (node?.data?.type === 'owl:NamedIndividual') {
-                const typeEdge = graphEdges.find((e) => String(e.source) === canvasId
-                    && (e.label === 'rdf:type' || e.data?.relation === 'instance_of'));
-                if (typeEdge && !expandedNodeIds.has(String(typeEdge.target))) {
-                    setExpandedNodeIds((prev) => new Set(prev).add(String(typeEdge.target)));
-                }
+                const owner = instanceToClass.get(canvasId);
+                if (owner) setExpandedNodeIds(prev => prev.has(owner) ? prev : new Set([...prev, owner]));
             }
             if (opts?.expand && node && node.data?.type !== 'owl:NamedIndividual') {
                 setExpandedNodeIds((prev) => new Set(prev).add(canvasId));
@@ -312,7 +238,7 @@ const AssetDetailPage: React.FC = () => {
             focusSeqRef.current += 1;
             setFocusRequest({ nodeId: canvasId, seq: focusSeqRef.current });
         } catch { /* 聚焦失败不阻断详情浏览 */ }
-    }, [projectId, graphNodes, graphEdges, expandedNodeIds]);
+    }, [projectId, graphNodes, instanceToClass]);
 
     // 面包屑与三级路径一致（2026-11-25）：资产中心 → 域名 → 本体。
     // 「资产中心」回一级总览，域名回二级（该域的本体列表），和左上返回按钮的落点一致
@@ -710,7 +636,6 @@ const AssetDetailPage: React.FC = () => {
                             </label>
                             <span className="hidden xl:block h-5 w-px" style={{ background: '#1A2233' }} aria-hidden />
                             <div className="flex items-center gap-1.5">
-                                {pageControls}
                                 {/* 文案自己说明动作（2026-11-19）：展开中显示「收起实例」、收起时显示「展开实例」，
                                     不再靠悬停提示复述按钮要做什么 */}
                                 <Button
@@ -887,12 +812,8 @@ const AssetDetailPage: React.FC = () => {
                             {/* 画布 */}
                             <div className="flex-1 relative min-h-0">
                                 <div className="absolute inset-0">
-                                    <D3ForceGraph
-                                        theme="dark"
-                                        showLegend={false}
-                                        spacingControl="none"
+                                    <ExplorerCanvas
                                         spacing={nodeSpacing}
-                                        onSpacingChange={setNodeSpacing}
                                         nodes={displayNodes}
                                         edges={displayEdges}
                                         onNodeClick={(node) => {

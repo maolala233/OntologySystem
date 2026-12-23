@@ -243,7 +243,7 @@ const MyProjectsPage: React.FC = () => {
         void loadCounts();
     };
 
-    // 新建项目：名称/域 + 可选上传文档 + 构建时机（一级菜单，默认标准构建）——创建即后台构建
+    // 新建项目：名称/域 + 可选上传文档 + 构建时机（一级菜单，默认标准构建）
     const [pendingFiles, setPendingFiles] = useState<File[]>([]);
     // Upload 受控文件列表：与 pendingFiles 同步，关闭弹窗时可一并清空（否则组件内部状态残留）
     const [uploadList, setUploadList] = useState<UploadFile[]>([]);
@@ -303,13 +303,15 @@ const MyProjectsPage: React.FC = () => {
             if (values.build_mode === 'scheduled' && values.schedule_at) {
                 options.schedule_at = values.schedule_at.toISOString();
             }
-            if (pendingFiles.length > 0) {
+            if (pendingFiles.length > 0 && (values.build_mode === 'now' || options.schedule_at)) {
                 // 0 文档不发起构建：空管线会白跑一次 AI 调用（公理扫描等），
                 // 还让新项目直接显示「构建中」+全绿勾，与"还没构建"的事实相悖
                 const r = await pipelineApi.run(pid, options);
                 message.success(r.mode === 'scheduled'
                     ? `项目已创建${docNote}，构建已定时`
                     : `项目已创建${docNote}，后台构建已启动`);
+            } else if (pendingFiles.length) {
+                message.success(`项目已创建${docNote}，备齐文档后请手动构建`);
             } else {
                 buildNote = values.skeleton_id
                     ? `；骨架「${skeletonOptions.find((x) => x.id === values.skeleton_id)?.name || ''}」已就绪，上传文档后点「一键构建」即可`
@@ -1341,13 +1343,14 @@ const MyProjectsPage: React.FC = () => {
                                     已选择 <b>{pendingFiles.length}</b> 个文档 · 共{' '}
                                     <b>{fmtBytes(pendingFiles.reduce((sum, f) => sum + f.size, 0))}</b>
                                 </span>
-                                <span className="mp-upload-summary-note">创建项目后自动上传并构建</span>
+                                <span className="mp-upload-summary-note">创建项目后上传，按下方选择开始构建</span>
                             </div>
                         )}
                     </Form.Item>
 
                     <Form.Item name="build_mode" label="构建时间" initialValue="now">
                         <Radio.Group>
+                            <Radio value="manual">稍后手动构建</Radio>
                             <Radio value="now">立即开始构建</Radio>
                             <Radio value="scheduled">定时开始构建</Radio>
                         </Radio.Group>

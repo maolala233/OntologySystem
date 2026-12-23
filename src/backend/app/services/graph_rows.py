@@ -182,7 +182,8 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
         eid = id_map.get(str(node.get("id")))
         if eid is None:
             continue
-        _prov_target(data, "entity", eid)
+        for record in data.get("identity_records") or [data]:
+            _prov_target(record, "entity", eid)
 
     for rel_row, data in relation_prov:
         if data.get("source_quote"):

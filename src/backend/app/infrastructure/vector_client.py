@@ -715,6 +715,28 @@ class VectorStoreManager:
             logger.warning(f"向量条数查询失败（按无法判断处理）: {e}")
             return None
 
+    def delete_document_vectors(self, project_id: int, filename: str, document_id: int):
+        """metadata 为 VARCHAR，按来源筛选后只删除目标版本的主键。"""
+        expr = (f"project_id == {int(project_id)} and "
+                f"source_file == {json.dumps(filename, ensure_ascii=False)}")
+        cursor = self.collection.query_iterator(
+            expr=expr, output_fields=["id", "metadata"], batch_size=256,
+            consistency_level="Strong")
+        try:
+            while rows := cursor.next():
+                ids = []
+                for row in rows:
+                    try:
+                        meta = json.loads(row["metadata"])
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(meta, dict) and str(meta.get("source_document_id")) == str(document_id):
+                        ids.append(int(row["id"]))
+                if ids:
+                    self.collection.delete(f"id in {ids}")
+        finally:
+            cursor.close()
+
     def delete_by_expr(self, expr: str):
         """根据表达式删除记录"""
         if not self.is_enabled or not self.collection:

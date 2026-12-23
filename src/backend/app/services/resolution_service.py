@@ -48,7 +48,13 @@ def load_active_entities(db: Session, project_id: int, scope: str = "all") -> li
     keyed = policies({"classes": classes})
     if keyed:
         q = q.filter(~Entity.class_label.in_(list(keyed)))
-    return q.all()
+    from app.adapters.object_identity import global_key
+    # Globally identified records are joined by the project mapping, never destroyed.
+    from app.services.graph_rows import entity_uri
+
+    ids = db.query(Project.graph_data["identity_discovery"]["protected"]).filter(Project.id == project_id).scalar()
+    protected = {entity_uri(project_id, i) for i in ids or []}
+    return [row for row in q.all() if not global_key(row.props) and row.uri not in protected]
 
 
 def _embeddings_fn(project_id: Optional[int] = None):
@@ -359,6 +365,11 @@ def run_resolution(project_id: int, scope: str = "all",
         review_th = float((thresholds or {}).get("manual", MANUAL_REVIEW_THRESHOLD))
         # 阶段内三段进度（收集/判断/合并）：任务侧据此让每个小步完成即出结论
         _prog = progress_cb or (lambda phase, payload: None)
+        fusion = {}
+        if scope == "all":
+            summary = db.query(Project.graph_data["narrative_stats"]["fusion"]).filter(Project.id == project_id).scalar()
+            if isinstance(summary, dict):
+                fusion = {"fusion_" + k: int(summary.get(k) or 0) for k in ("groups", "merged", "pending")}
         ents = load_active_entities(db, project_id, scope)
         prop_key_merged, prop_key_migrated = (0, 0)
         bridge_merged, bridge_migrated = (0, 0)
@@ -372,11 +383,11 @@ def run_resolution(project_id: int, scope: str = "all",
             # 跨形态桥接层已退役（双形态源头已根除：确定性展开唯一来源 + 谓词分离
             # 护栏后无合法桥接场景；混合文档误配 C250405Y→信用保障措施 事故层），
             # 不再调用 _label_prop_bridge_merge
-        _prog("load", {"entities_scanned": len(ents)})
+        _prog("load", {"entities_scanned": len(ents), **fusion})
         if len(ents) < 2 and not merge_specs:
             _prog("detect", {"clusters_total": 0})
             _prog("merge", {"auto_merged": 0, "review_created": 0})
-            return {"clusters_total": 0, "auto_merged": 0, "review_created": 0,
+            return {**fusion, "clusters_total": 0, "auto_merged": 0, "review_created": 0,
                     "prop_key_merged": prop_key_merged,
                     "relations_migrated": prop_key_migrated,
                     "entities_scanned": len(ents)}
@@ -440,7 +451,7 @@ def run_resolution(project_id: int, scope: str = "all",
             raise
         if blob_n:
             logger.info(f"[resolution] blob 收敛完成：{blob_n} 个节点合并/类边回写 graph_data")
-        return {"clusters_total": len(clusters), "auto_merged": auto_merged,
+        return {**fusion, "clusters_total": len(clusters), "auto_merged": auto_merged,
                 "review_created": review_created,
                 "prop_key_merged": prop_key_merged,
                 "bridge_merged": bridge_merged,

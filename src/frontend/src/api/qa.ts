@@ -32,6 +32,7 @@ export interface VerifiedClaimGroup {
 }
 
 export interface VerifiedClaims {
+    premises?: { file?: string; chunk?: number; predicate: string; from_label?: string; to_label?: string }[];
     operation?: string;
     heading?: string;
     entity_id?: number;
@@ -184,7 +185,7 @@ export interface AskOptions {
     use_graph?: boolean;
     use_inferred?: boolean;
     include_candidates?: boolean;
-    /** 兼容旧参数；未传时由服务端 QA_DEFAULT_MODE（缺省 grounded）决定 */
+    /** 兼容旧参数；未传时由服务端 QA_DEFAULT_MODE（缺省 agent）决定 */
     graph_agent?: boolean;
     /** 显式执行策略，优先于 graph_agent */
     qa_mode?: 'grounded' | 'agent';

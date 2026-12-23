@@ -262,7 +262,8 @@ def _inference_rows(db: Session, project_id: int) -> list[ReasoningResult]:
 
 
 def _inference_origin(r: ReasoningResult) -> str:
-    return f"规则「{r.rule_name}」" if r.rule_name else f"蕴含推理（{r.source}）"
+    from app.services.rule_scope import rule_label
+    return f"规则「{rule_label(r.rule_name)}」" if r.rule_name else f"语义推导（{r.source}）"
 
 
 def _inference_cell(v: str) -> str:
