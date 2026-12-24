@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.infrastructure.database import Entity, ProvenanceRecord, Project, ReasoningResult, Relation, UploadedDocument
 from app.infrastructure.llm_client import LLMClient
 from app.infrastructure.vector_client import VectorStoreManager
+from app.services.rule_scope import rule_label
 
 logger = logging.getLogger(__name__)
 
@@ -960,7 +961,7 @@ def _rule_sources(query: RetrievalQuery, db: Session) -> list[RetrievedSource]:
     _onto_rows = (db.query(OntologyRule)
                   .filter(OntologyRule.project_id == query.project_id,
                           OntologyRule.enabled.is_(True)).all())
-    from app.services.rule_scope import preserves_endpoints, rule_label
+    from app.services.rule_scope import preserves_endpoints
     classes = {c.get("label") for c in schema.get("classes") or [] if isinstance(c, dict)}
     classes.update(k for r in _onto_rows for k in (r.if_subject_class, r.if_object_class))
     _onto_rows = [r for r in _onto_rows if preserves_endpoints(
