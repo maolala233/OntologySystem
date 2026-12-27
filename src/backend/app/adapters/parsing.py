@@ -518,7 +518,8 @@ def _parse_csv(content: bytes) -> str:
     import io
 
     text = None
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+    encodings = ("utf-16",) if content.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8-sig", "gb18030")
+    for enc in encodings:
         try:
             text = content.decode(enc)
             break
@@ -533,12 +534,19 @@ def _parse_csv(content: bytes) -> str:
     limit = settings.UPLOAD_MAX_SIZE_MB * 1024 * 1024
     if _csv.field_size_limit() < limit:
         _csv.field_size_limit(limit)
-    rows = [r for r in _csv.reader(io.StringIO(text)) if any(c.strip() for c in r)]
+    stream = io.StringIO(text, newline="")
+    header = next((line for line in stream if line.strip()), "")
+    stream.seek(0)
+    try:
+        delimiter = _csv.Sniffer().sniff(header[:8192], delimiters=",;\t").delimiter
+    except _csv.Error:
+        delimiter = ","
+    rows = [r for r in _csv.reader(stream, delimiter=delimiter) if any(c.strip() for c in r)]
     if not rows:
         return ""
     # 单元格压平：内嵌换行会把 md 表格撕碎（切片拦腰断行）——与 _parse_excel 同口径
     head = [_cell_flat(c) for c in rows[0]]
-    body = [[_cell_flat(c) for c in r] for r in rows[1:]]
+    body = ([_cell_flat(c) for c in r] for r in rows[1:])
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     lines.extend("| " + " | ".join(r) + " |" for r in body)
     return "\n".join(lines)

@@ -141,6 +141,8 @@ def publish(project_id: int, body: dict | None = None,
     log_action(db, current_user.id, "publish", "project", project_id,
                {"publication_id": pub.id, "version_no": ver.version_no,
                 "warnings": health["warnings"]})
+    from app.services.graph_revision import bump_graph_version
+    bump_graph_version(db, project_id)
     db.commit()
     # M4：即时派发 outbox 消费（beat 30s 兜底；事件后即时同步降低投影延迟）
     try:
@@ -243,6 +245,8 @@ def unpublish(project_id: int, body: dict | None = None,
         proj.is_published = False  # 兼容期：旧前端读 is_published
     log_action(db, current_user.id, "unpublish", "project", project_id,
                {"publication_id": pub.id})
+    from app.services.graph_revision import bump_graph_version
+    bump_graph_version(db, project_id)
     db.commit()
     return {"publication_id": pub.id, "status": "unpublished"}
 

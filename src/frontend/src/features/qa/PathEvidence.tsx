@@ -122,7 +122,7 @@ function EdgeEvidence({ projectId, edge }: { projectId?: number; edge: any }) {
     );
 }
 
-export default function PathEvidence({ source, projectId }: { source: QaSource; projectId?: number }) {
+export default function PathEvidence({ source, projectId, onLocateNode }: { source: QaSource; projectId?: number; onLocateNode?: (name: string) => void }) {
     const [filter, setFilter] = useState('');
     const [limit, setLimit] = useState(4);
     const [claimPage, setClaimPage] = useState(1);
@@ -251,7 +251,12 @@ export default function PathEvidence({ source, projectId }: { source: QaSource; 
                                             )}
                                             <div className="flex flex-wrap items-center gap-1.5">
                                                 <KindChip kind={n.kind} />
-                                                <strong className="text-[12.5px] font-medium text-[#2d466d]">{n.name}</strong>
+                                                {onLocateNode ? (
+                                                    <button type="button" onClick={() => onLocateNode(n.name)}
+                                                        className="text-[12.5px] font-medium text-[#2d466d] underline decoration-dotted underline-offset-2 hover:text-[#1f5bb5]">
+                                                        {n.name}
+                                                    </button>
+                                                ) : <strong className="text-[12.5px] font-medium text-[#2d466d]">{n.name}</strong>}
                                             </div>
                                         </li>
                                     );

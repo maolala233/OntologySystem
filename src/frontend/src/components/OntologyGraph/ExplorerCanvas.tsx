@@ -6,6 +6,7 @@ import type { OntologyEdge, OntologyNode } from '../../types/ontology';
 import { isClass } from '../../features/graph-explorer/useExplorerGraph';
 import { edgeAxiomSuffix } from './graphLabels';
 import { indexGraph, readLayout, type Scene, type Vertex } from './readLayout';
+import { layoutInput } from './layoutScene';
 import { hitTest, paint, type Hit, type Plan } from './paintExplorer';
 
 interface Props {
@@ -18,6 +19,7 @@ interface Props {
     focusRequest?: { nodeId: string; seq: number } | null;
     highlightNodeId?: string | null;
     neighborhoodPinId?: string | null;
+    totalInstances?: number;
 }
 
 function hint(hit: Hit) {
@@ -29,6 +31,7 @@ function hint(hit: Hit) {
     const d = hit.node.data;
     const lines = [d.label || hit.id];
     if (hit.members.length) lines.push(hit.members.length.toLocaleString() + ' 个实例');
+    lines.push('关联数量 · ' + hit.degree.toLocaleString());
     if (d.source_document) lines.push('来源 · ' + d.source_document);
     const properties = d.properties ?? {};
     for (const key of Object.keys(properties).filter(k => !k.startsWith('_')).slice(0, 4)) {
@@ -58,6 +61,14 @@ function createView(canvas: HTMLCanvasElement, tooltip: HTMLDivElement, props: (
     let moving: { v: Vertex; x: number; y: number; moved: boolean } | undefined;
     let lastLayered: boolean | undefined;
     let disposed = false;
+    let layoutSeq = 0;
+    let layoutPending = false;
+    let layoutWorker: Worker | null = null;
+    try {
+        layoutWorker = new Worker(new URL('./layoutWorker.ts', import.meta.url), { type: 'module' });
+    } catch {
+        layoutWorker = null;
+    }
 
     function hideTip() {
         tooltip.hidden = true;
@@ -66,13 +77,13 @@ function createView(canvas: HTMLCanvasElement, tooltip: HTMLDivElement, props: (
     }
     function draw(time: number) {
         frame = 0;
-        if (!scene || disposed || !plan) return;
+        if (!scene || disposed || !plan || layoutPending) return;
         const t = duration ? Math.min(1, Math.max(0, (time - start) / duration)) : 1;
         const eased = t * t * (3 - 2 * t);
         const pin = props().neighborhoodPinId || props().highlightNodeId;
         ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
         lines = paint(ctx, scene, plan, camera, width, height, eased, leaving,
-            hover || (pin ? scene.byId.get(pin) : focused));
+            hover || (pin ? scene.byId.get(pin) : focused), !!lastLayered);
         if (t < 1) request();
         else { duration = 0; leaving = []; }
     }
@@ -100,6 +111,22 @@ function createView(canvas: HTMLCanvasElement, tooltip: HTMLDivElement, props: (
         else surface.transition().duration(400).call(behavior.transform, to);
     }
 
+    function applyLayout(next: Scene, nextPlan: Plan, seq: number, durationOverride?: number) {
+        if (seq !== layoutSeq || disposed) return;
+        layoutPending = false;
+        scene = next;
+        plan = nextPlan;
+        const gutter = plan.bands.length ? 80 : 0;
+        const k = Math.max(.001, Math.min(1.12, (width - gutter - 30) / Math.max(1, plan.width),
+            (height - 94) / Math.max(1, plan.height)));
+        home = zoomIdentity.translate((width + gutter - plan.width * k) / 2,
+            (height - plan.height * k) / 2 + 6).scale(k);
+        behavior.scaleExtent([Math.min(.05, k * .6), 4]);
+        surface.call(behavior.transform, home);
+        start = performance.now();
+        duration = reducedMotion() ? 0 : (durationOverride ?? 480);
+        request();
+    }
     function position(next: Scene, layered: boolean, spacing: number) {
         if (!width || !height) return;
         const previous = scene;
@@ -117,15 +144,38 @@ function createView(canvas: HTMLCanvasElement, tooltip: HTMLDivElement, props: (
         }
         focused = undefined;
         scene = next;
-        plan = readLayout(scene, layered, spacing, width / height);
-        const gutter = plan.bands.length ? 80 : 0;
-        const k = Math.max(.001, Math.min(1.12, (width - gutter - 30) / plan.width, (height - 94) / plan.height));
-        home = zoomIdentity.translate((width + gutter - plan.width * k) / 2, (height - plan.height * k) / 2 + 6).scale(k);
-        behavior.scaleExtent([Math.min(.05, k * .6), 4]);
-        surface.call(behavior.transform, home);
-        start = performance.now();
-        duration = !previous || !previous.vertices.length || reducedMotion() ? 0 : adjustingSize ? 120 : 480;
-        request();
+        const seq = ++layoutSeq;
+        const baseDuration = !previous || !previous.vertices.length ? 0 : adjustingSize ? 120 : 480;
+        if (!layoutWorker) {
+            const nextPlan = readLayout(next, layered, spacing, width / height);
+            applyLayout(next, nextPlan, seq, baseDuration);
+            return;
+        }
+        layoutPending = true;
+        layoutWorker.onmessage = (event: MessageEvent) => {
+            const data = event.data || {};
+            if (data.id !== seq || disposed) return;
+            if (data.error || !data.positions) {
+                layoutPending = false;
+                const nextPlan = readLayout(next, layered, spacing, width / height);
+                applyLayout(next, nextPlan, seq, baseDuration);
+                return;
+            }
+            for (const v of next.vertices) {
+                const p = data.positions[v.id];
+                if (p) { v.x = p.x; v.y = p.y; v.radius = p.r || 0; }
+            }
+            applyLayout(next, data.plan as Plan, seq, baseDuration);
+        };
+        layoutWorker.onerror = () => {
+            layoutWorker?.terminate();
+            layoutWorker = null;
+            if (seq !== layoutSeq || disposed) return;
+            layoutPending = false;
+            const nextPlan = readLayout(next, layered, spacing, width / height);
+            applyLayout(next, nextPlan, seq, baseDuration);
+        };
+        layoutWorker.postMessage({ id: seq, input: layoutInput(next), layered, spacing, aspect: width / height });
     }
     function resize() {
         const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -222,7 +272,10 @@ function createView(canvas: HTMLCanvasElement, tooltip: HTMLDivElement, props: (
         },
         destroy() {
             disposed = true;
+            layoutSeq += 1;
             cancelAnimationFrame(frame);
+            layoutWorker?.terminate();
+            layoutWorker = null;
             surface.interrupt().on('.zoom', null).on('.explorer', null);
             observer.disconnect();
         },
@@ -249,7 +302,7 @@ export default function ExplorerCanvas(props: Props) {
         view.current?.refresh();
     }, [scene, props.focusRequest, props.highlightNodeId, props.neighborhoodPinId]);
     return (
-        <div className="relative h-full w-full overflow-hidden bg-[#0f1420]">
+        <div className="relative h-full w-full overflow-hidden bg-[#070a10]" style={{ containerType: 'inline-size', backgroundImage: 'radial-gradient(circle at 50% 42%, rgba(30, 41, 59, 0.42) 0%, rgba(7, 10, 16, 0) 63%), radial-gradient(rgba(148, 163, 184, 0.10) 1px, transparent 1px)', backgroundSize: 'auto, 22px 22px' }}>
             <canvas ref={canvas} aria-label="本体图谱" className="block h-full w-full cursor-grab touch-none" />
             <div className="absolute top-3 left-3 flex items-center gap-1 rounded-lg border border-[#334260] bg-[#151e31] p-1 text-xs text-[#abc0de] shadow-lg">
                 {['关系图', '分层图'].map((name, i) => (
@@ -258,9 +311,14 @@ export default function ExplorerCanvas(props: Props) {
                         onClick={() => setLayered(!!i)}>{name}</button>
                 ))}
             </div>
+            <div className="pointer-events-none absolute right-4 top-4 flex items-center gap-2 text-xs text-[#a2b6d3] [@container(max-width:390px)]:hidden">
+                <span className="flex items-end gap-1" aria-hidden="true">{[5, 8, 12].map(n =>
+                    <i key={n} className="rounded-full bg-[#ab98ff]" style={{width:n, height:n}} />)}</span>
+                节点越大，关联越多
+            </div>
             <div className="pointer-events-none absolute inset-x-3 bottom-3 flex flex-wrap justify-between gap-2 text-[11.5px] text-[#a7bad7] [&>span]:rounded-md [&>span]:bg-[#0f1420e6] [&>span]:px-2 [&>span]:py-1">
                 <span>右键类节点展开 · 滚轮缩放 · 双击空白回到全图</span>
-                <span>{scene.classes.length} 个类 · {scene.instances.length.toLocaleString()} 个实例{scene.instances.length > 120 && ' · 放大或悬停查看连线'}</span>
+                <span>{scene.classes.length} 个类 · {props.totalInstances != null && props.totalInstances > scene.instances.length ? `已加载 ${scene.instances.length.toLocaleString()}/${props.totalInstances.toLocaleString()} 个实例（展开类后加载）` : `${scene.instances.length.toLocaleString()} 个实例`}{scene.instances.length > 120 && ' · 放大或悬停查看连线'}</span>
             </div>
             <div hidden ref={tip} className="pointer-events-none absolute z-10 max-w-[290px] whitespace-pre-line break-all rounded-lg border border-[#3b4d70] bg-[#131e32] px-3 py-2 text-xs leading-5 text-[#cad8ef] shadow-xl first-line:font-semibold first-line:text-white" />
         </div>

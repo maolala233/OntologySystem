@@ -10,8 +10,8 @@ from ipaddress import ip_address
 
 _SHARED = re.compile(r"共用|共享|共同|共有|相同|同一|横向|跨系统|跨子图|跨文档|交集|重合")
 _PAIR = re.compile(r"关系|联系|关联|连接|路径|依赖|调用|链路|拓扑|相连")
-_IDS = ("global_id", "uuid", "asset_id", "serial_number", "统一社会信用代码", "全局标识")
-_SCOPE = ("tenant_id", "tenant", "environment", "env", "namespace", "cluster", "vpc_id", "租户", "环境")
+_IDS = ("global_id", "uuid", "asset_id", "serial_number", "序列号", "设备序列号", "统一社会信用代码", "全局标识")
+_SCOPE = ("tenant_id", "tenant", "environment", "env", "namespace", "cluster", "vpc_id", "租户", "环境", "作用域", "版本", "版本号", "version")
 
 
 def _flag(name: str, default: str = "1") -> bool:
@@ -128,6 +128,7 @@ def shared_sources(
     allow_single=False,
     topology=None,
     plan=None,
+    budget_s=None,
 ):
     from app.adapters.retrieval import RetrievedSource
 
@@ -257,8 +258,8 @@ def shared_sources(
     # 时间预算（指南 §7.2）：大图高扇出时默认 5s 内返回已核验部分；
     # SHARED_SEARCH_BUDGET_S=0 关闭预算（离线回放/CQ 可显式关闭）。
     try:
-        _budget_s = float(os.getenv("SHARED_SEARCH_BUDGET_S", "5"))
-    except ValueError:
+        _budget_s = float(budget_s) if budget_s is not None else float(os.getenv("SHARED_SEARCH_BUDGET_S", "5"))
+    except (TypeError, ValueError):
         _budget_s = 5.0
     _deadline = time.monotonic() + _budget_s if _budget_s > 0 else None
     budget_hit = False
@@ -562,6 +563,7 @@ def separate_conflicts(entities, relations, doc_ids, policies=None):
     for entity in entities:
         buckets[normalize_label(entity.label)].append(entity)
     by_chunk, by_doc = defaultdict(set), defaultdict(set)
+    by_evidence = defaultdict(set)
     conflicts = set()
     for label, candidates in buckets.items():
         if len(candidates) < 2:
@@ -582,7 +584,10 @@ def separate_conflicts(entities, relations, doc_ids, policies=None):
             if declared or scoped or not all(signature):
                 signature += (str(doc),)
             suffix = sha256(repr((keys, signature, entity.class_label)).encode()).hexdigest()[:12]
+            entity.locator = {**(getattr(entity, "locator", None) or {}), "original_label": entity.label}
             entity.label = f"{entity.label[:235]} [{suffix}]"
+            if entity.evidence:
+                by_evidence[label, entity.chunk_index, entity.evidence.strip()].add(entity.label)
             by_chunk[label, entity.chunk_index].add(entity.label)
             if doc is not None:
                 by_doc[label, doc].add(entity.label)
@@ -598,6 +603,8 @@ def separate_conflicts(entities, relations, doc_ids, policies=None):
             choices = by_chunk.get((label, relation.chunk_index)) or by_doc.get(
                 (label, doc_ids.get(relation.chunk_index)), set()
             )
+            if len(choices) > 1 and relation.evidence:
+                choices = by_evidence.get((label, relation.chunk_index, relation.evidence.strip()), set())
             if len(choices) != 1:
                 break
             replacements[field] = next(iter(choices))

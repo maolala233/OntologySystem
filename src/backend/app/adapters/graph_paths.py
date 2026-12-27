@@ -233,6 +233,9 @@ class PathIndex:
         # Consume longer names before their substrings. A record code anchors
         # the root, not eight arbitrarily ranked descendants sharing that code.
         q = question.lower().strip()
+        # Keep bracketed qualifiers attached to their base label so an exact
+        # qualified name (e.g. "SW-01 [APP-D]") wins over the shorter alias.
+        q = re.sub(r"\s+(?=[\[\(【（])", "", q)
         anchors = []
         offsets = []
         for match in re.finditer(r"(?:「[^」]{1,255}」\()?#([0-9]{1,18})(?![0-9])\)?", q):
@@ -485,24 +488,39 @@ class PathIndex:
             predicate="共享关系核对",
         )
 
-    def sources(self, question, hops, *, explain_gap=False, use_inferred=True, include_candidates=True):
+    def sources(self, question, hops, *, explain_gap=False, use_inferred=True, include_candidates=True,
+                parsed=None, mode=None, direct=None, predicate=None, target_types=None, budget_s=None):
         from app.adapters.retrieval import RetrievedSource
 
         from app.adapters.shared_paths import shared_intent, shared_sources
 
-        anchors, kinds, role = self._query(question)
+        structured = parsed is not None or mode is not None or direct is not None or predicate
+        if parsed is not None:
+            anchors, kinds, role = parsed
+        else:
+            anchors, kinds, role = self._query(question)
         pair = len(anchors) == 2 and all(len(group) == 1 for group in anchors)
-        strict = bool(
-            re.search(
-                r"(?:仅|只|单独)(?:需|要|看|查|列出|考虑|回答|查询|显示|返回|核对|分析|判断|确认|展示)*直接|不(?:要|含|考虑|展示|显示)间接",
-                question,
+        if structured:
+            strict = False
+            direct = bool(direct)
+            parsed = anchors, kinds, role
+            mode = mode or (connectivity.intent(question, parsed) if hops > 0 and not direct else "")
+            from app.adapters import connectivity as _connectivity
+            connectivity = _connectivity
+        else:
+            strict = bool(
+                re.search(
+                    r"(?:仅|只|单独)(?:需|要|看|查|列出|考虑|回答|查询|显示|返回|核对|分析|判断|确认|展示)*直接|不(?:要|含|考虑|展示|显示)间接",
+                    question,
+                )
             )
-        )
-        direct = strict or ("直接" in question and "间接" not in question)
-        from app.adapters import connectivity
-        parsed = anchors, kinds, role
-        mode = connectivity.intent(question, parsed) if hops > 0 and not direct else ""
-        if any(int(i) not in self.nodes for i in re.findall(r"#([0-9]{1,18})(?![0-9])", question)) and _PATH.search(question):
+            direct = strict or ("直接" in question and "间接" not in question)
+            from app.adapters import connectivity
+            parsed = anchors, kinds, role
+            mode = connectivity.intent(question, parsed) if hops > 0 and not direct else ""
+        if any(not all(type(i) is int and i in self.nodes for i in group) for group in anchors):
+            return [connectivity.unknown_endpoint(self)]
+        if not structured and any(int(i) not in self.nodes for i in re.findall(r"#([0-9]{1,18})(?![0-9])", question)) and _PATH.search(question):
             return [connectivity.unknown_endpoint(self)]
         if mode and any(len(g) > 1 for g in anchors):
             return [connectivity.ambiguity(self, anchors)]
@@ -560,9 +578,12 @@ class PathIndex:
                     refs.extend(self._path_refs(question, chains, indirect=True, topology=route))
                 if not direct or explain_gap:
                     stats: dict = {}
+                    from app.services.query_plan import SharedPlan
+                    _plan = SharedPlan(None, None, predicate=predicate or "") if (structured and predicate) else None
                     shared_refs = shared_sources(self, question, hops,
                                                  pair=(a.id, b.id), explain=stats, candidates_enabled=include_candidates,
                                                  parsed=parsed, topology=route,
+                                                 plan=_plan, budget_s=budget_s,
                                                  directions=("up", "down") if route else None)
                     if route:
                         route.partial |= bool(stats.get("partial"))
@@ -577,6 +598,22 @@ class PathIndex:
                     refs.extend(shared_refs)
             if route:
                 refs = connectivity.complete_pair(route, refs, b.id, question, hops, explain_gap, kinds, role)
+            if not refs and explain_gap:
+                doc = a.doc if a.doc in self.filenames else next(iter(self.filenames), 0)
+                refs = [
+                    RetrievedSource(
+                        doc_file=self.filenames.get(doc, ""),
+                        source_document_id=doc,
+                        chunk_index=a.chunk,
+                        quote=(f"已核对对象：{a.label} 到 {b.label}。在最多 {hops} 跳的检索范围内"
+                               f"未找到连接路径（检索正常结束，未发生预算耗尽）。"),
+                        ref_type="graph_node",
+                        evidence_kind="fact",
+                        subject=f"{a.label} 到 {b.label}",
+                        predicate="路径核对",
+                        score=0.55,
+                    )
+                ]
             for ref in refs:
                 ref.context_labels = [a.label, b.label]
             return refs
@@ -588,7 +625,8 @@ class PathIndex:
             route = (connectivity.Topology(self, next(iter(anchors[0])), "peers")
                      if len(anchors) == 1 and len(anchors[0]) == 1 and shared_intent(question) else None)
             shared = shared_sources(self, question, hops, explain=stats,
-                                    candidates_enabled=include_candidates, parsed=parsed, topology=route)
+                                    candidates_enabled=include_candidates, parsed=parsed, topology=route,
+                                    budget_s=budget_s)
             if route and shared:
                 route.partial = bool(stats.get("partial"))
                 shared[0].topology = route.payload()
@@ -739,8 +777,14 @@ def project_path_index(db, query, *, force=False, required=False):
                          UploadedDocument.deleted_at.is_(None)).order_by(UploadedDocument.id).all())
         names = {r.id: r.filename for r in docs}
         cache_key = None
-        if not force and not db.in_nested_transaction() and _INDEX_TTL > 0:
-            version = db.query(Project.updated_at).filter(Project.id == pid).scalar()
+        from app.services.graph_revision import can_share_graph_cache
+        if not force and can_share_graph_cache(db) and _INDEX_TTL > 0:
+            # Generation + public/private visibility tuple; invalidated atomically
+            # whenever any write transaction bumps projects.graph_version.
+            version_row = db.query(
+                Project.graph_version, Project.status, Project.is_published
+            ).filter(Project.id == pid).first()
+            version = tuple(version_row) if version_row is not None else None
             if version is not None:
                 # Include active row generations, status changes and source retirements.
                 def generation(table, *filters):
@@ -842,6 +886,10 @@ def project_path_index(db, query, *, force=False, required=False):
         index = PathIndex(vertices, edges, names)
         templates = db.query(Project.graph_data["identity_discovery"]["paths"]).filter(Project.id == pid).scalar()
         index.path_templates = templates if isinstance(templates, list) else []
+        # Fingerprint the actual cache generation, excluding the local engine and raw metadata.
+        if cache_key is not None:
+            import hashlib
+            index.generation_id = hashlib.sha256(repr(cache_key[1:]).encode()).hexdigest()[:20]
         index.freeze()
         db.info["explicit_paths"] = (pid, db.get_transaction(), index)
         if cache_key is not None:

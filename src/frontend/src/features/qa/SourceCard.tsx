@@ -13,7 +13,7 @@
 // 定位高亮用左侧品牌竖条 —— 同一张面板里的条目，不再各自是一块纸。
 // 2026-11-23：整块引用只保留「全部展开 / 全部折叠」两态，卡片不再单独折叠。
 // 展开即全文，长内容在卡内 360px 滚动区里滚；不再有「展开全文 / 查看完整清单」。
-import { Button } from 'antd';
+import { Button, message } from 'antd';
 import { FileTextOutlined } from '@ant-design/icons';
 import type { QaSource } from '../../api/qa';
 import RelationEvidence, { relationList } from './RelationEvidence';
@@ -21,6 +21,7 @@ import PathEvidence from './PathEvidence';
 import { ontologyCitationView, toCitationMarkdown } from './quoteText';
 import MarkdownAnswer from './MarkdownAnswer';
 import Tip from '../../shared/Tip';
+import { documentsApi } from '../../api/documents';
 
 export const REF_TYPE_LABEL: Record<string, string> = {
     vector_chunk: '向量切片',
@@ -121,14 +122,25 @@ function SectionQuote({quote}: {quote: string}) {
     </blockquote>;
 }
 
-export default function SourceCard({ index, source, highlighted, projectId }: {
+export default function SourceCard({ index, source, highlighted, projectId, onLocateNode }: {
     index: number;
     source: QaSource;
     highlighted?: boolean;
     projectId?: number;
+    onLocateNode?: (name: string) => void;
 }) {
-    const openDetail = () => {
-        if (source.doc_url) window.open(source.doc_url, '_blank');
+    const openDetail = async () => {
+        if (source.available === false) return;
+        const did = source.source_document_id;
+        if (projectId != null && typeof did === 'number') {
+            try {
+                await documentsApi.download(projectId, did, source.doc_name || source.doc_file);
+            } catch {
+                message.error('原文下载失败：文档已删除或当前无下载权限');
+            }
+        } else if (source.doc_url) {
+            window.open(source.doc_url, '_blank');
+        }
     };
 
     // 本体类引用（图谱清单/确定性查询）走「标题 + markdown 列表」，
@@ -203,7 +215,7 @@ export default function SourceCard({ index, source, highlighted, projectId }: {
                     </div>
                     <SectionQuote quote={source.quote} />
                 </section>
-            ) : list ? <RelationEvidence source={source} list={list} /> : pathView ? <PathEvidence source={source} projectId={projectId} /> : ontologyView ? (
+            ) : list ? <RelationEvidence source={source} list={list} /> : pathView ? <PathEvidence source={source} projectId={projectId} onLocateNode={onLocateNode} /> : ontologyView ? (
                 /* 本体结构化引用：标题 + markdown 列表；长列表卡内滚动 */
                 <div className="pl-1">
                     {ontologyView.title && (
@@ -228,13 +240,17 @@ export default function SourceCard({ index, source, highlighted, projectId }: {
                     </div>
                 )
             )}
-            {(source.doc_url || source.char_start != null) && (
+            {(source.doc_url || source.char_start != null || source.available === false) && (
                 <div className="mt-1.5 flex flex-wrap items-center gap-x-3 border-t border-[#eef2f8] pl-1 pt-1.5">
-                    {source.doc_url && (
-                        <Button size="small" type="link" className="!h-auto !px-0 !text-[11px]" onClick={openDetail}>
+                    {source.available === false ? (
+                        <span className="text-[11px] text-[#A3ADC2]">
+                            原文不可用（文档已删除或当前无下载权限）
+                        </span>
+                    ) : (projectId != null && typeof source.source_document_id === 'number') || source.doc_url ? (
+                        <Button size="small" type="link" className="!h-auto !px-0 !text-[11px]" onClick={() => void openDetail()}>
                             打开原文
                         </Button>
-                    )}
+                    ) : null}
                     {source.char_start != null && (
                         <span className="text-[11px] text-[#A3ADC2]">
                             原文定位：第 <span className="tk-mono">{source.char_start}–{source.char_end ?? source.char_start}</span> 字符

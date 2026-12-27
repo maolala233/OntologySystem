@@ -279,7 +279,7 @@ def _sub_step_result(stage_key: str, step_key: str,
             # 这一轮补的是「同一份资料不同切片/段落之间」的类间关系（单文档也会发生），
             # 不是跨资料；此前统一叫「跨资料关联」，单文档项目看会以为串了别的文档。
             return (f"补全了 {n} 条跨段落关系" if n
-                    else "不需要补全跨段落关系")
+                    else "未新增跨段落关系" if n == 0 else "跨段落关系检查完成")
         if step_key == "write":
             return "已保存语义框架"
     if stage_key == "instances":
@@ -398,7 +398,7 @@ def _sub_step_result(stage_key: str, step_key: str,
             if rem is None:
                 return None
             return ("复核通过，结构问题已清零" if not rem
-                    else f"复核完成，仍有 {rem} 处待人工确认")
+                    else f"结构复核后仍有 {rem} 处未解决")
     if stage_key == "adjudicate":
         if step_key == "adjudicate":
             n = _n("adjudicate_high_reviewed")
@@ -408,7 +408,7 @@ def _sub_step_result(stage_key: str, step_key: str,
                 return None
             kept = _n("adjudicate_high_pending") or 0
             if n and kept:
-                return f"重检了 {n} 项影响较大的结果（{kept} 项仍需人工确认）"
+                return f"重检了 {n} 项影响较大的结果（项目累计 {kept} 项未决）"
             if n:
                 return f"重检了 {n} 项影响较大的结果，均已确认"
             return "没有影响较大的结果需要重检"
@@ -968,7 +968,17 @@ def _run_stage_task(task, stage_key: str, stages: list[dict], task_id: str,
             _stage(stages, stage_key)["detail"] = detail or "已完成"
         # 剖析：把子任务进度里的统计（切片数/缓存命中/批次数等）带进阶段指标
         if sub_prog and isinstance(sub_prog.get("stats"), dict):
-            profile_metric(f"{stage_key}_stats", sub_prog["stats"])
+            metrics = sub_prog["stats"]
+            if stage_key == "schema" and "same_type_predicates" in metrics:
+                _stage(stages, stage_key)["same_type_predicates"] = metrics["same_type_predicates"]
+            if stage_key == "instances" and metrics.get("identity_fusion") is not None:
+                fusion = metrics["identity_fusion"]
+                _stage(stages, stage_key)["identity_summary"] = {
+                    **{key: fusion.get(key, 0) for key in ("groups", "merged_groups", "different", "pending")},
+                    "model_decisions": fusion.get("model_decisions"),
+                    "missing_evidence": metrics.get("missing_evidence_count", 0),
+                }
+            profile_metric(f"{stage_key}_stats", metrics)
     except Exception:  # noqa: BLE001 —— 摘要拿不到不影响主流程
         pass
     return res.result if isinstance(res.result, dict) else {}
@@ -1008,7 +1018,7 @@ def _mine_business_rules(db, project_id: int) -> dict:
         "relations": sorted(str(o.get("label")) for o in
                             (schema.get("object_properties") or [])
                             if isinstance(o, dict)),
-        "rule_version": 2,
+        "rule_version": 3,
         "source_rules": doc_rules,
         "signatures": schema.get("object_properties"),
         "facts_digest": facts.hexdigest(),
@@ -1021,8 +1031,16 @@ def _mine_business_rules(db, project_id: int) -> dict:
     existing_n = (db.query(OntologyRule)
                   .filter(OntologyRule.project_id == project_id).count())
     added = 0
+    from app.services.rule_scope import declared_signatures, valid_implication
+    classes, declarations = declared_signatures(schema)
+    rejected = 0
     for i, cand in enumerate(candidates or []):
         try:
+            signature = (cand["if_subject_class"], cand["if_predicate"], cand["if_object_class"])
+            conclusion = cand["then_predicate"]
+            if not valid_implication(signature, conclusion, classes, declarations):
+                rejected += 1
+                continue
             db.add(OntologyRule(
                 project_id=project_id,
                 name=str(cand.get("name") or f"自动规则{existing_n + i + 1}")[:128],
@@ -1036,7 +1054,7 @@ def _mine_business_rules(db, project_id: int) -> dict:
             continue
     if added:
         db.commit()
-    result = {"rules_added": added, "mined": len(candidates or []),
+    result = {"rules_added": added, "invalid_signatures": rejected, "mined": len(candidates or []),
               "doc_rules": len(doc_rules), "skipped": stats.get("skipped")}
     if stats.get("skipped"):
         return result
@@ -1051,6 +1069,8 @@ def _mine_business_rules(db, project_id: int) -> dict:
             "cached_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
         db.execute(_sa_update(_Project).where(_Project.id == project_id)
                    .values(graph_data=gd2))
+        from app.services.graph_revision import bump_graph_version
+        bump_graph_version(db, project_id)
         db.commit()
     except Exception:  # noqa: BLE001
         pass
@@ -1076,6 +1096,24 @@ def _default_guidance(proj) -> Optional[str]:
 # 其余任务保持全局 1h 不变。
 PIPELINE_SOFT_TIME_LIMIT = 6 * 3600
 PIPELINE_TIME_LIMIT = 6 * 3600 + 300
+
+
+def _merge_extraction_health(summary: dict, stage_key: str, res: Any) -> None:
+    """Record model/extraction partial failures without failing a completed run."""
+    if not isinstance(res, dict):
+        return
+    warnings = [str(w)[:240] for w in (res.get("warnings") or [])]
+    failures = [w for w in warnings if "抽取失败" in w]
+    entry: dict[str, Any] = {
+        "failed_chunks": int(res.get("failed_chunks") or 0),
+        "failure_reasons": failures[:5],
+        "warnings": warnings[:5],
+    }
+    if stage_key == "instances" and isinstance(res.get("identity_fusion"), dict):
+        fusion = res["identity_fusion"]
+        entry["identity_limited"] = bool(fusion.get("limited"))
+        entry["identity_pending"] = int(fusion.get("pending") or 0)
+    summary.setdefault("extraction_health", {})[stage_key] = entry
 
 
 @celery_app.task(name="app.tasks.pipeline_tasks.run_pipeline",
@@ -1252,6 +1290,18 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                      stats={"project_id": project_id, "stages": stages})
                 return {"status": "failed", "reason": "project_not_found"}
 
+            # 本轮审核基线：项目累计待办保持不变，仅统计/裁决本轮新增项。
+            from sqlalchemy import func as _sa_func0
+
+            from app.infrastructure.database import ReviewItem as _ReviewItem0
+
+            _review_baseline_id = int(
+                db.query(_sa_func0.coalesce(_sa_func0.max(_ReviewItem0.id), 0))
+                .filter(_ReviewItem0.project_id == project_id).scalar() or 0
+            )
+            summary["review_baseline_id"] = _review_baseline_id
+            summary["task_id"] = task_id
+
             # ── 阶段 1：解析文档（backend=auto，自动路由含扫描件嗅探）──
             # 已解析文档是否复用由后端按指纹判定（见 document_pipeline 顶部说明）：
             # 文件/切片策略变 → 重新解析；仅嵌入模型或集合变 → 只重嵌入；否则复用。
@@ -1369,10 +1419,12 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 action = "reparse"
                 if d.parse_status in ("uploaded", "failed"):
                     action = "reparse"
-                elif d.parse_status == "parsed":
+                elif d.parse_status == "parsed" and not restart:
                     action = decide_parse_action(
                         d, db, backend="auto", vector_fp=vector_fp,
                         vm_getter=_vec_manager)
+                if restart and d.parse_status == "parsed":
+                    _reason_map["reparse"] = "已选择重新构建，重新解析原件并抽取"
                 _plog.info(f"[pipeline] 解析复用判定 doc={d.id}({d.filename}): {action}")
                 if action == "reparse":
                     todo.append(d)
@@ -1770,6 +1822,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     model_config_id=model_config_id, strict_config=None,
                     merge_base=schema, evolution_changed_docs=changed_doc_ids)
                 _check_stage_result(_schema_res, "schema")
+                _merge_extraction_health(summary, "schema", _schema_res)
                 _evolution = (_schema_res or {}).get("evolution") or {}
                 _added = (_evolution.get("added") or {})
                 _n_cls = len(_added.get("classes") or [])
@@ -1848,12 +1901,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     guidance = guidance_from_cqs(db, project_id, guidance)
                 except Exception:  # noqa: BLE001
                     pass
-                _check_stage_result(_run_stage_task(
+                _schema_res = _run_stage_task(
                     tasks["schema"], "schema", stages, task_id,
                     project_id=project_id, document_ids=None,
                     request_interval=_extract_request_interval(db, project_id, model_config_id),
                     guidance=guidance,
-                    model_config_id=model_config_id, strict_config=None), "schema")
+                    model_config_id=model_config_id, strict_config=None)
+                _check_stage_result(_schema_res, "schema")
+                _merge_extraction_health(summary, "schema", _schema_res)
                 st["status"] = "done"
                 _prog("schema", "语义提炼完成")
                 profile_stage_end("schema", status="done",
@@ -1866,12 +1921,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             st["status"] = "running"
             _prog("instances", "正在把具体数据归到对象上…", 0.0)
             _init_stage_sub(task_id, "instances", "准备抽取实例…")
-            _check_stage_result(_run_stage_task(
+            _inst_res = _run_stage_task(
                 tasks["instances"], "instances", stages, task_id,
                 project_id=project_id, document_ids=None,
                 strict_gate=True, promote_policy="review",
                 request_interval=_extract_request_interval(db, project_id, model_config_id),
-                model_config_id=model_config_id), "instances")
+                model_config_id=model_config_id)
+            _check_stage_result(_inst_res, "instances")
+            _merge_extraction_health(summary, "instances", _inst_res)
             # 实例属性 → 框架类属性补全（保证实例属性是其类属性的子集）
             _fresh_read()
             _props_added = _sync_instance_props_to_classes(db, project_id)
@@ -1955,10 +2012,12 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 from app.services.auto_adjudication import run_auto_adjudication
 
                 _conf_adj = run_auto_adjudication(
-                    project_id, db=db, level="fast",
+                    project_id, db=db, level="llm", model_config_id=model_config_id,
+                    build_task_id=task_id, build_stage="conflicts",
                     item_types=["conflict_value", "conflict_type",
                                 "conflict_relationship", "conflict_axiom"],
-                    skip_priority=("critical", "high"))
+                    skip_priority=("critical", "high"),
+                    min_review_id=summary.get("review_baseline_id"))
             except Exception as _ce:  # noqa: BLE001 —— 单项失败留给结果核检
                 from app.core.logging import logger as _clog
 
@@ -2030,7 +2089,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                     "骨架已锁定，未自动修改")
                 else:
                     st["detail"] = (f"检查发现 {_sc_n0} 个结构问题，AI 修正 {_sc_fixed} 处"
-                                    + (f"，仍有 {_sc_rem} 处待人工确认" if _sc_rem else "，复核通过"))
+                                    + (f"，仍有 {_sc_rem} 处结构问题未解决" if _sc_rem else "，复核通过"))
                 _patch_sub_stats(task_id, "selfcheck", {
                     "selfcheck_initial": _sc_n0,
                     "selfcheck_fixed": _sc_fixed,
@@ -2270,11 +2329,12 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             _adj_thread = _threading.Thread(
                 target=_adj_ticker, name=f"adj-tick-{task_id}", daemon=True)
             _adj_thread.start()
-            # fast 档（2026-11-09 用户决策）：模型抽取结果不再 LLM 复核，默认通过；
-            # 保留零成本的确定性安全检查（矛盾公理撤回/低相似度合并不执行），
-            # "结果确认"阶段从分钟级缩到 10-30s
+            # 本轮高优先级项也交给所选抽取模型复核。
             try:
-                adj = run_auto_adjudication(project_id, db=db, level="fast")
+                adj = run_auto_adjudication(
+                    project_id, db=db, level="llm", include_high=True, model_config_id=model_config_id,
+                    build_task_id=task_id, build_stage="adjudicate",
+                    min_review_id=summary.get("review_baseline_id"))
             finally:
                 _adj_stop.set()
                 _adj_thread.join(timeout=1)
@@ -2315,24 +2375,90 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             })
             _adj_parts = [f"重检影响较大的结果 {_hi_reviewed} 项"]
             if _hi_pending:
-                _adj_parts.append(f"{_hi_pending} 项仍需人工确认")
-            elif _hi_reviewed:
+                _adj_parts.append(f"项目累计 {_hi_pending} 项尚未解决")
+            if adj.get("llm", {}).get("llm_adjudicated"):
+                _adj_parts.append(f"模型通过 {adj['llm']['llm_approved']} 项，驳回 {adj['llm']['llm_rejected']} 项")
+            elif _hi_reviewed and not _hi_pending:
                 _adj_parts.append("均已确认")
             if adj.get("rolled_back"):
                 _adj_parts.append(f"撤回 {adj['rolled_back']} 条引发矛盾的公理")
             st["detail"] = "，".join(_adj_parts)
             profile_stage_end("adjudicate", status="done", detail=st["detail"])
 
-            # 收尾统计：剩余需人裁决的数量
+            # 收尾统计：项目累计待办与本轮待办分开呈现（历史待办不自动处理）
             profile_stage_begin("finalize_stats", "收尾统计", tracked=False)
+            _base_id = int(summary.get("review_baseline_id") or 0)
             pending_rows = (db.query(ReviewItem.priority, sa_func.count())
                             .filter(ReviewItem.project_id == project_id,
                                     ReviewItem.status == "pending")
                             .group_by(ReviewItem.priority).all())
-            by_priority = {p: int(c) for p, c in pending_rows}
+            project_by_priority = {p: int(c) for p, c in pending_rows}
+            project_need_human = (project_by_priority.get("critical", 0)
+                                  + project_by_priority.get("high", 0))
+            current_rows = (db.query(ReviewItem.priority, sa_func.count())
+                            .filter(ReviewItem.project_id == project_id,
+                                    ReviewItem.status == "pending",
+                                    ReviewItem.id > _base_id)
+                            .group_by(ReviewItem.priority).all())
+            by_priority = {p: int(c) for p, c in current_rows}
             need_human = by_priority.get("critical", 0) + by_priority.get("high", 0)
+            summary["review_scope"] = {
+                "baseline_id": _base_id,
+                "task_id": task_id,
+                "current": {"pending_by_priority": by_priority,
+                            "pending_total": sum(by_priority.values()),
+                            "need_human": need_human},
+                "project": {"pending_by_priority": project_by_priority,
+                            "pending_total": sum(project_by_priority.values()),
+                            "need_human": project_need_human},
+            }
+            # 区分完整成功 / 部分结果 / 待复查：模型结构输出或身份分析部分失败
+            # 不能伪装成全部成功；本轮高优先级待审项需要用户复查。
+            health = summary.get("extraction_health") or {}
+            partial_reasons = []
+            for stage_key, entry in health.items():
+                failed_n = int((entry or {}).get("failed_chunks") or 0)
+                if failed_n:
+                    first = ((entry or {}).get("failure_reasons") or [""])[0]
+                    partial_reasons.append(
+                        f"{stage_key} 阶段 {failed_n} 个切片抽取失败"
+                        + (f"（{str(first)[:100]}）" if first else "")
+                    )
+                if (entry or {}).get("identity_limited"):
+                    partial_reasons.append(f"{stage_key} 阶段身份分析未覆盖全部候选")
+            review_reasons = []
+            if sum(by_priority.values()):
+                review_reasons.append(f"本轮 {sum(by_priority.values())} 项未完成自动复核")
+            if project_need_human > need_human:
+                review_reasons.append(f"项目累计另有 {project_need_human - need_human} 项历史待办未改动")
+            # 事实审计中的悬空端点/约束冲突不能伪装成完整成功。
+            try:
+                import json as _json
+                _fa_raw = db.execute(
+                    __import__("sqlalchemy").text(
+                        "SELECT JSON_EXTRACT(graph_data, '$.fact_audit') FROM projects WHERE id = :p"
+                    ), {"p": project_id},
+                ).scalar()
+                if isinstance(_fa_raw, (bytes, bytearray)):
+                    _fa_raw = _fa_raw.decode()
+                _fa = _json.loads(_fa_raw) if isinstance(_fa_raw, str) and _fa_raw else (_fa_raw or {})
+                if isinstance(_fa, dict):
+                    if int(_fa.get("missing_endpoints") or 0) > 0:
+                        partial_reasons.append(f"事实审计发现 {int(_fa['missing_endpoints'])} 条关系端点缺失")
+                    if int(_fa.get("incompatible") or 0) > 0:
+                        review_reasons.append(f"事实审计发现 {int(_fa['incompatible'])} 条端点/约束不一致待复查")
+                    if int(_fa.get("cardinality") or 0) > 0:
+                        review_reasons.append(f"事实审计发现 {int(_fa['cardinality'])} 条基数约束冲突待复查")
+            except Exception:  # noqa: BLE001
+                pass
+            summary["result_status"] = (
+                "partial" if partial_reasons
+                else "needs_review" if review_reasons
+                else "complete"
+            )
+            summary["result_reasons"] = partial_reasons + review_reasons
             profile_stage_end("finalize_stats", status="done",
-                              detail=f"待人工 {need_human} 项")
+                              detail=f"本轮未决 {sum(by_priority.values())} 项（项目累计 {sum(project_by_priority.values())} 项）")
 
             # ── 能力问题评测（外部方法论对照：CQ 在真实产物上验证）：
             #    先补 SPARQL 模板（骨架就绪后才能生成），再双口径评测——
@@ -2386,10 +2512,10 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     summary["cq_graph_state"] = "cached"
                     ok = ev.answerable_count == ev.total_cq
                     mode_note = "（复用上次评测）"
-                    cq_note = (f"，能力问题答对答全 {ev.answerable_count}/{ev.total_cq}{mode_note}")
-                    _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题能答对答全（缓存）"
+                    cq_note = (f"，能力问题可回答 {ev.answerable_count}/{ev.total_cq}{mode_note}")
+                    _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题可回答（缓存）"
                                if ev.answerable_count < ev.total_cq else
-                               f"{ev.total_cq} 个能力问题全部能答对答全（缓存）")
+                               f"{ev.total_cq} 个能力问题全部可回答（缓存）")
                 elif list_cqs(db, project_id, enabled_only=True):
                     _cq_steps: dict = {}
                     _t = time.perf_counter()
@@ -2434,12 +2560,12 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                 repair_logger.warning("CQ 定向补抽未完成 %s", type(repair_error).__name__)
                         _report_cache = cq_cache_entry(cq_eval_fingerprint(db, project_id), ev)
                         ok = ev.answerable_count == ev.total_cq
-                        mode_note = "（SPARQL 实查）" if ev.mode == "sparql+retrieval" else ""
-                        cq_note = (f"，能力问题答对答全 {ev.answerable_count}/{ev.total_cq}{mode_note}"
+                        mode_note = "（图查询与检索评测）" if ev.mode == "sparql+retrieval" else ""
+                        cq_note = (f"，能力问题可回答 {ev.answerable_count}/{ev.total_cq}{mode_note}"
                                    + ("" if ok else "（部分问题暂无证据，可补充文档后重新构建）"))
-                        _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题能答对答全"
+                        _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题可回答"
                                    if ev.answerable_count < ev.total_cq else
-                                   f"{ev.total_cq} 个能力问题全部能答对答全")
+                                   f"{ev.total_cq} 个能力问题全部可回答")
                     else:
                         _cq_msg = "能力问题验证结束：暂无评测结果"
                 else:
@@ -2456,6 +2582,8 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _cq_thread.join(timeout=1)
             _adj_steps = _phase_steps("adjudicate", "cq_eval", _cq_step_state, 100)
             _auto_n = int((adj or {}).get("auto_approved") or 0)
+            # llm 档单列模型裁决；全自动档的 llm_leftover 已计入 auto_approved。
+            _auto_n += int(((adj or {}).get("llm") or {}).get("llm_adjudicated") or 0)
             for _sp in _adj_steps:
                 if _sp.get("state") == "skipped":
                     continue
@@ -2629,9 +2757,13 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         ModelPurpose.EXTRACT, project_id, db=db).model_name
                 except Exception:  # noqa: BLE001
                     pass
-                report_res = generate_build_report(db, project_id,
-                                                   depth_label=profile["label"],
-                                                   model_name=model_name, cq_cache=_report_cache)
+                report_res = generate_build_report(
+                    db, project_id, depth_label=profile["label"], model_name=model_name,
+                    cq_cache=_report_cache,
+                    review_baseline_id=summary.get("review_baseline_id"),
+                    result_status=summary.get("result_status"),
+                    result_reasons=summary.get("result_reasons") or [],
+                    extraction_health=summary.get("extraction_health") or {})
                 summary["build_report"] = {k: report_res[k] for k in
                                            ("sections", "chars", "pending",
                                             "rules", "doc_rules") if k in report_res}
@@ -2652,13 +2784,16 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             remaining = int(sc.get("remaining") or 0)
             sc_note = ("结构自检通过" if remaining == 0
                        else f"结构自检发现 {remaining} 处提示（已记录）") if sc else ""
-            auto_done = int((adj or {}).get("auto_approved") or 0)
-            done_note = (f"AI 自动处理 {auto_done} 项" if auto_done
+            done_note = (f"AI 自动处理 {_auto_n} 项" if _auto_n
                          else "本次没有需要额外处理的内容")
             if "_hi_reviewed" in locals() and _hi_reviewed:
                 done_note += f"（影响较大重检 {_hi_reviewed} 项）"
-            if need_human:
-                done_note += f"，{need_human} 项需要你确认"
+            if sum(by_priority.values()):
+                done_note += f"，本轮 {sum(by_priority.values())} 项未完成自动复核"
+            if project_need_human > need_human:
+                done_note += f"（项目另有历史待办 {project_need_human - need_human} 项未改动）"
+            if summary.get("result_status") == "partial":
+                done_note += "；部分结果，详见构建报告"
             if _prof is not None:
                 _prof.status = "completed"
             finish_task_progress(
@@ -2667,10 +2802,16 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 f"{done_note}{cq_note}",
                 stats={"project_id": project_id, "pipeline": True, "stages": stages,
                        "depth": depth, "pending_by_priority": by_priority,
-                       "need_human": need_human, **_prof_extra(), **summary})
+                       "project_pending_by_priority": project_by_priority,
+                       "need_human": need_human,
+                       "project_need_human": project_need_human, **_prof_extra(), **summary})
             profile_stage_end("finalize", status="done", detail="完成")
             return {"status": "completed", "need_human": need_human,
-                    "pending_by_priority": by_priority, "adjudication": adj}
+                    "pending_by_priority": by_priority,
+                    "project_need_human": project_need_human,
+                    "project_pending_by_priority": project_by_priority,
+                    "result_status": summary.get("result_status"),
+                    "adjudication": adj}
         finally:
             hb_stop.set()  # 停心跳：终态已落，别再刷新主键
             # SIGTERM（revoke terminate）不会走 _PipelineCancelled 分支，但 finally

@@ -25,6 +25,7 @@ def patch_metadata(db, project_id, **fields):
         .values(graph_data=patched)
         .execution_options(synchronize_session=False)
     )
+    # build_report/cq_eval_cache 是派生展示元数据，不改变拓扑快照语义，无需递增图版本。
     loaded = db.identity_map.get(db.identity_key(Project, project_id))
     if loaded is not None:
         db.expire(loaded, ["graph_data"])

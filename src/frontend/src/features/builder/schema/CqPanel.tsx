@@ -191,7 +191,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
         setEvaluating(true);
         try {
             const ev = await cqApi.evaluate(projectId);
-            message.success(`评测完成：${ev.answerable_count}/${ev.total_cq} 能答对答全，覆盖率 ${(ev.coverage_rate * 100).toFixed(0)}%`);
+            message.success(`评测完成：${ev.answerable_count}/${ev.total_cq} 可回答，覆盖率 ${(ev.coverage_rate * 100).toFixed(0)}%`);
             const evals = await cqApi.evaluations(projectId, 10);
             setEvaluations(evals.items || []);
             setActiveEvalId(ev.id);
@@ -343,7 +343,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                         <Space wrap>
                             <Tag color="geekblue">{TRIGGER_META[activeEval.trigger] || activeEval.trigger}</Tag>
                             <span className="text-sm">
-                                能答对答全 <b>{activeEval.answerable_count}</b> / {activeEval.total_cq}
+                                可回答 <b>{activeEval.answerable_count}</b> / {activeEval.total_cq}
                             </span>
                             <span className="text-sm">证据覆盖率 <b>{(activeEval.coverage_rate * 100).toFixed(0)}%</b></span>
                             <span className="text-xs text-gray-500">

@@ -217,11 +217,11 @@ def merge_schema(existing: dict | None, incoming: dict | None, *,
         if name and _norm(name) not in dt_names:
             dt.append(item)
             dt_names.add(_norm(name))
+            added_datatypes.append(name)
         elif name:
             existing = next((d for d in dt if isinstance(d, dict) and _norm(d.get("name")) == _norm(name)), None)
             if existing is not None:
                 _refresh_anchor(existing, item, active)
-            added_datatypes.append(name)
     base["datatype_properties"] = dt
 
     # ── 业务规则：按语句追加 ──
@@ -250,11 +250,11 @@ def merge_schema(existing: dict | None, incoming: dict | None, *,
         if sig and sig not in map_sigs:
             maps.append(m)
             map_sigs.add(sig)
+            added_maps.append(sig)
         elif sig:
             existing = next((x for x in maps if isinstance(x, dict) and str(x.get("signature") or "") == sig), None)
             if existing is not None:
                 _refresh_anchor(existing, m, active)
-            added_maps.append(sig)
     base["structure_maps"] = maps
 
     # ── 删除文档 → 仅由该文档支撑的元素进入"待移除"（不自动删） ──

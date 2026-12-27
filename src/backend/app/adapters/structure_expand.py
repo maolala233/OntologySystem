@@ -251,7 +251,17 @@ def generate_structure_maps(prepared: list, classes: list[str],
         if progress_cb is not None:
             progress_cb(done, total)
 
-    have = {_norm_signature(str(m.get("signature") or "")) for m in (existing_maps or [])}
+    # 多跳表不能强行展开为单主体星形图。列名明确指向另一已知类时，
+    # 整表回退到逐片抽取；只删错列仍会命中映射并跳过原文。
+    def aligned(mapping: dict) -> bool:
+        key = mapping.get("key_column")
+        if key in classes and key != mapping.get("subject_class"):
+            return False
+        return all(c.get("column") not in classes or c["column"] == c.get("target_class")
+                   for c in mapping.get("columns") or [] if c.get("kind") == "relation")
+
+    existing_maps = [m for m in existing_maps or [] if aligned(m)]
+    have = {_norm_signature(str(m.get("signature") or "")) for m in existing_maps}
     prepared = _normalize_chunks(prepared)
     counts = detect_patterns(prepared)
     # 行数优先（大表先展开）→ 频次降序 → 签名序，保证确定性
@@ -416,7 +426,7 @@ def generate_structure_maps(prepared: list, classes: list[str],
     generated = 0
     for i in range(len(sigs)):
         m = by_idx.get(i)
-        if not m:
+        if not m or not aligned(m):
             continue
         maps.append(m)
         generated += 1

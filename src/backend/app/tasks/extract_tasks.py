@@ -126,6 +126,26 @@ def _extract_worker_alive(timeout: float = 1.0) -> bool:
     return alive
 
 
+def _review_baseline(project_id: int) -> int:
+    from sqlalchemy import func
+    from app.infrastructure.database import ReviewItem, SessionLocal
+
+    with SessionLocal() as db:
+        return int(db.query(func.max(ReviewItem.id)).filter_by(project_id=project_id).scalar() or 0)
+
+
+def _review_standalone(task_id, stats, baseline, model_config_id=None):
+    # Pipeline subtasks use the parent's final review instead.
+    if baseline is None or is_cancelled(task_id):
+        return
+    from app.services.auto_adjudication import run_auto_adjudication
+
+    set_task_progress(task_id, "extracting", 99, "模型正在复核本轮结果", stats, queue="extract")
+    stats["adjudication"] = run_auto_adjudication(
+        stats["project_id"], level="llm", min_review_id=baseline,
+        include_high=True, model_config_id=model_config_id)
+
+
 def _dispatch(task, args: tuple, kwargs: dict, project_id: int) -> dict:
     """通用派发：worker 存活 → Celery 入队；否则进程内后台线程同步执行。
 
@@ -136,6 +156,7 @@ def _dispatch(task, args: tuple, kwargs: dict, project_id: int) -> dict:
 
     from app.core.logging import logger
 
+    kwargs = {**kwargs, "review_baseline": _review_baseline(project_id)}
     if _extract_worker_alive():
         try:
             ar = task.apply_async(args=args, kwargs=kwargs)
@@ -247,7 +268,8 @@ def run_schema_extraction(self, project_id: int,
                           model_config_id: Optional[int] = None,
                           strict_config: Optional[list[dict]] = None,
                           merge_base: Optional[dict] = None,
-                          evolution_changed_docs: Optional[list[int]] = None) -> dict:
+                          evolution_changed_docs: Optional[list[int]] = None,
+                          review_baseline: Optional[int] = None) -> dict:
     """Schema 阶段抽取（TBox）。失败置 failed 并上抛（需人工诊断模型配置后重跑）。
 
     guidance：用户注入的抽取引导（规则表单组装的纯文本），进每次切片抽取的 prompt
@@ -502,14 +524,11 @@ def run_schema_extraction(self, project_id: int,
             # 避免小步结论在阶段结束时从 97 种关系跳成 66 种
             _stitched_pre = sum(1 for o in result.object_properties
                                 if isinstance(o, dict) and o.get("_stitched"))
-            _has_stitched = any(isinstance(o, dict) and o.get("_stitched")
-                                for o in result.object_properties)
             _report("writing", 92, "写入画布与行表", {
                 "classes": len(result.classes),
                 "object_properties": len(result.object_properties),
                 "structure_maps": len(result.structure_maps),
-                "stitched_relations": (_stitched_pre if _has_stitched
-                                       else result.stitched_relations),
+                "stitched_relations": _stitched_pre,
             })
             nodes, id_by_class = _build_nodes(result.classes, chunks, [r[0] for r in rows])
             # R28：把节点上的文档锚点回填到 schema.classes（节点带定位、schema 键此前不带；
@@ -585,7 +604,8 @@ def run_schema_extraction(self, project_id: int,
                     from app.core.logging import logger
                     from app.services.axiom_store import carry_over_axioms
 
-                    _carried = carry_over_axioms(_old_schema, _new_schema)
+                    _carried = carry_over_axioms(
+                        _old_schema, _new_schema, records=(gd.get("data") or {}).get("axiom_records"))
                     if _carried.get("op_axioms") or _carried.get("class_axioms"):
                         logger.info(f"[extract] 重建保留公理 project={project_id}: {_carried}")
                 except Exception as _carry_err:  # noqa: BLE001 —— 保留失败不阻断抽取
@@ -604,18 +624,19 @@ def run_schema_extraction(self, project_id: int,
             # 缝合条数以最终保留下来的关系为准：result.stitched_relations 是缝合调用
             # 当时新增的计数，后续守卫可能再剔除一些，直接展示会出现「步骤说 33 条、
             # 点开明细只有 12 条」的口径差。
-            _stitched_flag = any(isinstance(o, dict) and o.get("_stitched")
-                                 for o in result.object_properties)
             _stitched_final = sum(1 for o in result.object_properties
                                   if isinstance(o, dict) and o.get("_stitched"))
             stats = {"project_id": project_id,
                      "classes": len(result.classes),
                      "object_properties": len(result.object_properties),
+                     "same_type_predicates": sum(bool(op.get("domain")) and op["domain"] == op.get("range")
+                                                 for op in result.object_properties),
                      "datatype_properties": len(result.datatype_properties),
                      "chunks_processed": result.chunks_processed,
+                     "failed_chunks": result.failed_chunks,
+                     "failure_reasons": [w for w in result.warnings if "抽取失败" in str(w)][:5],
                      "cache_hits": result.cache_hits,
-                     "stitched_relations": (_stitched_final if _stitched_flag
-                                            else result.stitched_relations),
+                     "stitched_relations": _stitched_final,
                      "stitch_segments": result.stitch_segments,
                      "consumed_parents": result.consumed_parents,
                      "pruned_classes": result.pruned_classes,
@@ -635,7 +656,7 @@ def run_schema_extraction(self, project_id: int,
                      "schema_checks": checks.summary(),
                      "explicit_graph": graphs.stats(),
                      "warnings": result.warnings[:10]}
-            _stitch_count = _stitched_final if _stitched_flag else result.stitched_relations
+            _stitch_count = _stitched_final
             stitch_note = (f"（含跨段落缝合 {_stitch_count} 条/{result.stitch_segments} 段）"
                            if _stitch_count else "")
             assemble_bits = []
@@ -653,6 +674,7 @@ def run_schema_extraction(self, project_id: int,
             if checks.error_count or checks.warning_count:
                 check_note = (f"；机检发现 {checks.error_count} 个结构问题 / "
                               f"{checks.warning_count} 条建议")
+            _review_standalone(task_id, stats, review_baseline, model_config_id)
             finish_task_progress(task_id, "completed",
                                  f"骨架抽取完成：{len(result.classes)} 类 / "
                                  f"{len(result.object_properties)} 关系{stitch_note}"
@@ -828,7 +850,8 @@ def run_instance_extraction(self, project_id: int,
                             request_interval: float = 0.0,
                             chunk_limit: int = 200,
                             schema_version_no: Optional[int] = None,
-                            model_config_id: Optional[int] = None) -> dict:
+                            model_config_id: Optional[int] = None,
+                            review_baseline: Optional[int] = None) -> dict:
     """Instance 阶段抽取（ABox，04 §4）：读切片+TBox → extract_instances（严格闸门）
     → ABox 节点/边并入 graph_data → 行表双写 → 违例物化 review_items。
     schema_version_no 非空时基于该历史框架版本快照抽取（框架复用），否则用当前画布骨架。
@@ -1036,13 +1059,8 @@ def run_instance_extraction(self, project_id: int,
                 except Exception as e:  # noqa: BLE001 —— 展开失败不影响 LLM 通道
                     expansion_stats = {"error": str(e)[:200]}
 
-            # O2-B7 反向属性自动补全：声明了 inverse_of 的谓词对，写入一边补另一边
+            # inverse_of 是推理声明，不把反向推论写作有原文依据的事实。
             inverse_added = 0
-            if source_schema:
-                from app.adapters.inverse_props import expand_inverse_relations
-
-                result.relations, inverse_added = expand_inverse_relations(
-                    result.relations, source_schema)
 
             # O3-B15 抽取定向修复：闸门违例率超阈值 → 违例最重 chunk 带反馈重抽回并
             repair_stats: dict | None = None
@@ -1122,6 +1140,11 @@ def run_instance_extraction(self, project_id: int,
             from app.adapters.candidate_guards import check_orphan_relations as _check_orphan
             from app.services import issue_sink as _issue_sink
 
+            from app.adapters.extraction import consolidate_prose_relations
+            before = len(result.relations)
+            result.relations = consolidate_prose_relations(result.relations, result.entities)
+            result.narrative_stats["duplicate_predicates"] = before - len(result.relations)
+
             # 展开/修复合并后的最终关系再查一次端点完整性（issue_sink 内部去重）
             result.issues.extend(_check_orphan(result.relations,
                                                [e.label for e in result.entities]))
@@ -1187,9 +1210,10 @@ def run_instance_extraction(self, project_id: int,
                 _table_subjects = {str(m.get("subject_class")) for m in
                                    ((source_schema or {}).get("structure_maps") or [])
                                    if isinstance(m, dict) and m.get("subject_class")}
-                collapse_stats = _collapse_single_child_chains(
-                    source_schema, _inst_counts, _table_subjects,
-                    class_nodes, old_edges)
+                if not (getattr(proj, "schema_locked", False) or (source_schema or {}).get("locked")):
+                    collapse_stats = _collapse_single_child_chains(
+                        source_schema, _inst_counts, _table_subjects,
+                        class_nodes, old_edges)
             except Exception:  # noqa: BLE001 —— 收敛失败不阻塞
                 pass
             # steward 优先：人工编辑/新增的实例与关系、已批准的合并决策不因重抽丢失
@@ -1207,6 +1231,10 @@ def run_instance_extraction(self, project_id: int,
             summary = {k: discovery.get(k, 0) for k in ("groups", "calls", "reused", "merged", "duplicate_edges")}
             summary["pending"] = discovery["groups"] - sum(
                 bool(d.get("canonical")) or d["decision"] == "DIFFERENT" for d in discovery["decisions"])
+            summary["merged_groups"] = sum(bool(d.get("canonical")) for d in discovery["decisions"])
+            summary["model_decisions"] = sum(bool((d.get("evidence") or {}).get("model_verdict"))
+                                             for d in discovery["decisions"])
+            summary["different"] = sum(d["decision"] == "DIFFERENT" for d in discovery["decisions"])
             summary["paths"] = len(discovery["paths"])
             summary["limited"] = bool(discovery.get("limited"))
             gd["identity_candidates"] = identity_snapshot(inst_nodes)
@@ -1217,8 +1245,45 @@ def run_instance_extraction(self, project_id: int,
             if isinstance(source_schema, dict):
                 gd["schema"] = source_schema  # 收敛后的 TBox（含 collapsed_classes 留痕）
             from app.services.fact_audit import project_audit
+            from app.services.axiom_store import retire_conflicting_estimates
+            retired = retire_conflicting_estimates(gd)
             gd["fact_audit"] = project_audit(db, project_id, gd)
+            gd["retired_estimates"] = retired
             gd["fact_audit"]["missing_endpoints"] += edge_stats["missing_endpoints"]
+            _compact_graph_payload(gd)
+            try:
+                import json as _json
+                from app.core.logging import logger as _glog
+                _dumps = lambda v: _json.dumps(v, ensure_ascii=False, default=str)
+                _sizes = {}
+                for k, v in gd.items():
+                    try:
+                        _sizes[k] = len(_dumps(v))
+                    except Exception as exc:  # noqa: BLE001
+                        _sizes[k] = -1
+                _big_n = max((len(_dumps(n)) for n in gd.get("nodes") or []), default=0)
+                _big_e = max((len(_dumps(e)) for e in gd.get("edges") or []), default=0)
+                _big_n_key = {}
+                if gd.get("nodes"):
+                    _n0 = max(gd["nodes"], key=lambda n: len(_dumps(n)))
+                    _big_n_key = {k: len(_dumps(v)) for k, v in ((_n0.get("data") or {})).items()}
+                _big_e_key = {}
+                if gd.get("edges"):
+                    _e0 = max(gd["edges"], key=lambda e: len(_dumps(e)))
+                    _big_e_key = {k: len(_dumps(v)) for k, v in ((_e0.get("data") or {})).items()}
+                _glog.info("[graph-size] project=%s total_chars=%d nodes_chars=%d edges_chars=%d "
+                            "max_node=%d max_edge=%d keys=%s nkeys=%s ekeys=%s",
+                            project_id, sum(v for v in _sizes.values() if v > 0),
+                            _sizes.get("nodes", 0), _sizes.get("edges", 0),
+                            _big_n, _big_e,
+                            {k: v for k, v in sorted(_sizes.items(), key=lambda kv: -kv[1])[:8]},
+                            _big_n_key, _big_e_key)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    from app.core.logging import logger as _glog2
+                    _glog2.warning("[graph-size] log failed: %r", exc)
+                except Exception:
+                    pass
             proj.graph_data = gd
             db.info["require_graph_rows"] = True
             flag_modified(proj, "graph_data")
@@ -1264,6 +1329,8 @@ def run_instance_extraction(self, project_id: int,
                      "missing_evidence_count": result.missing_evidence_count,
                      "low_confidence_count": result.low_confidence_count,
                      "chunks_processed": result.chunks_processed,
+                     "failed_chunks": result.failed_chunks,
+                     "failure_reasons": [w for w in result.warnings if "抽取失败" in str(w)][:5],
                      "cache_hits": result.cache_hits,
                      "review_items_created": review_created,
                      "issues": inst_issue_stats,
@@ -1283,6 +1350,7 @@ def run_instance_extraction(self, project_id: int,
                      "cq_evaluation_id": cq_eval_id,
                      "explicit_graph": graphs.stats(),
                      "warnings": result.warnings[:10]}
+            _review_standalone(task_id, stats, review_baseline, model_config_id)
             exp_note = ""
             if expansion_stats and expansion_stats.get("entities_added"):
                 exp_note = f"，其中 {expansion_stats['entities_added']} 条由表格/条款结构展开得到"
@@ -1448,13 +1516,37 @@ def _collapse_single_child_chains(schema: dict | None, inst_counts: dict,
                         op[side] = child
             id_by_label = {str((n.get("data") or {}).get("label")): str(n.get("id"))
                            for n in class_nodes if isinstance(n.get("data"), dict)}
-            for node in [n for n in class_nodes
-                         if str((n.get("data") or {}).get("label")) == p]:
+            removed_nodes = [n for n in class_nodes
+                             if str((n.get("data") or {}).get("label")) == p]
+            removed_ids = {str(n.get("id")) for n in removed_nodes if n.get("id") is not None}
+            for node in removed_nodes:
                 class_nodes.remove(node)
             class_edges[:] = [e for e in class_edges if not (
-                str((e.get("data") or {}).get("relation")) == "subclass_of"
-                and str((e.get("data") or {}).get("domain")) == p)]
+                str((e.get("data") or {}).get("relation")) in ("subclass_of", "SUBCLASS_OF")
+                and (str((e.get("data") or {}).get("domain")) == p
+                     or str(e.get("source")) in removed_ids))]
             cid = id_by_label.get(child)
+            if cid:
+                # Collapse must not leave dangling class edges: remap non-hierarchy
+                # edges that referenced the removed parent node to the surviving child.
+                fixed_edges = []
+                for e in class_edges:
+                    src = str(e.get("source"))
+                    tgt = str(e.get("target"))
+                    if src in removed_ids or tgt in removed_ids:
+                        if src in removed_ids:
+                            e["source"] = cid
+                        if tgt in removed_ids:
+                            e["target"] = cid
+                        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+                        if str(d.get("domain") or "") == p:
+                            d["domain"] = child
+                        if str(d.get("range") or "") == p:
+                            d["range"] = child
+                        if str(e.get("source")) == str(e.get("target")):
+                            continue
+                    fixed_edges.append(e)
+                class_edges[:] = fixed_edges
             if cid:
                 existing = {(str((e.get("data") or {}).get("domain")),
                              str((e.get("data") or {}).get("range")))
@@ -1490,6 +1582,87 @@ def _collapse_single_child_chains(schema: dict | None, inst_counts: dict,
     return {"collapsed": collapsed}
 
 
+def _quote512(value) -> str:
+    text = str(value or "")
+    return text if len(text) <= 512 else text[:511] + "…"
+
+
+def _quote256(value) -> str:
+    text = str(value or "")
+    return text if len(text) <= 256 else text[:255] + "…"
+
+
+def _cap_props(props, limit: int = 4096):
+    if not isinstance(props, dict):
+        return props
+    out = {}
+    for k, v in props.items():
+        if isinstance(v, str) and len(v) > limit:
+            out[k] = v[:limit - 1] + "…"
+        elif isinstance(v, list):
+            out[k] = [x[:limit - 1] + "…" if isinstance(x, str) and len(x) > limit else x for x in v]
+        else:
+            out[k] = v
+    return out
+
+
+def _compact_graph_payload(gd: dict) -> None:
+    """Keep graph_data under MySQL packet limits for 15k-node long-cell projects.
+
+    Rich JSON row locators repeat long record hashes on every node/edge; the
+    table-row/prose locators used by the UI stay intact. Duplicate source refs
+    are bounded to two compact entries.
+    """
+    for coll in ("nodes", "edges"):
+        for item in gd.get(coll) or []:
+            d = item.get("data") if isinstance(item, dict) else None
+            if not isinstance(d, dict):
+                continue
+            loc = d.get("locator")
+            if isinstance(loc, dict) and loc.get("kind") == "json":
+                # Rich JSON row locators repeat record/parent hashes + field lists on every
+                # node/edge (~17MB in a 15k graph). Keep row identity + offsets; UI-backed
+                # table_row/prose locators are untouched.
+                keep = ("kind", "start", "end", "record_id", "record_fields", "original_label")
+                d["locator"] = {k: loc[k] for k in keep if k in loc}
+            refs = d.get("additional_sources")
+            if isinstance(refs, list) and len(refs) > 2:
+                d["additional_sources"] = refs[:2]
+
+
+def _sanitize_locator(loc):
+    """Cap locator quote snippets so long-cell rows cannot bloat graph_data past DB packet limits."""
+    if not isinstance(loc, dict):
+        return loc
+    out = dict(loc)
+    for k in ("quote", "quote_excerpt", "evidence"):
+        if isinstance(out.get(k), str) and len(out[k]) > 512:
+            out[k] = _quote512(out[k])
+    if isinstance(out.get("parts"), list):
+        parts = []
+        for part in out["parts"][:8]:
+            if isinstance(part, dict):
+                p2 = dict(part)
+                for k in ("quote", "quote_excerpt", "evidence"):
+                    if isinstance(p2.get(k), str) and len(p2[k]) > 256:
+                        p2[k] = _quote256(p2[k])
+                parts.append(p2)
+            else:
+                parts.append(part)
+        out["parts"] = parts
+    return out
+
+
+def _attach_record_locator(data, row):
+    meta = getattr(row, "meta", None)
+    if not isinstance(meta, dict):
+        return
+    source = {k: meta[k] for k in ("record_id", "parent_id", "sheet", "record_column",
+                                   "record_start", "record_end", "fragment_start") if k in meta}
+    if source:
+        data["locator"] = {**(data.get("locator") or {}), **source}
+
+
 def _build_instance_nodes(entities: list, chunks: list,
                           chunk_rows: Optional[list] = None) -> tuple[list[dict], dict, dict]:
     """实体 → ABox 画布节点（type=owl:NamedIndividual；溯源字段供 graph_rows 拆行）。
@@ -1513,21 +1686,25 @@ def _build_instance_nodes(entities: list, chunks: list,
         label_ids[key] = node_id
         by_label.setdefault(e.label, node_id)
         data = {"label": e.label, "type": "owl:NamedIndividual",
-                "class_label": e.class_label, "properties": e.props or {},
+                "class_label": e.class_label, "properties": _cap_props(e.props or {}, 512),
                 "confidence": e.confidence,
                 "source_document": doc_by_idx.get(e.chunk_index, ""),
                 "source_chunk_index": e.chunk_index}
         if e.evidence:
-            data["source_quote"] = e.evidence
+            data["source_quote"] = _quote512(e.evidence)
         _loc = getattr(e, "locator", None)
         if _loc:
-            data["locator"] = _loc
+            data["locator"] = _sanitize_locator(_loc)
+            _orig = str((_loc or {}).get("original_label") or "").strip()
+            if _orig and _orig != e.label:
+                data["aliases"] = [_orig]
         # 证据字符定位 + 库内定位键（多文档下 source_chunk_index 是全量序号，与库内 chunk_index 不同）
         _row = chunk_rows[e.chunk_index] if (chunk_rows and isinstance(e.chunk_index, int)
                                              and 0 <= e.chunk_index < len(chunk_rows)) else None
         if _row is not None:
             data["source_document_id"] = _row.document_id
             data["source_chunk_no"] = _row.chunk_index
+            _attach_record_locator(data, _row)
             if e.evidence and 0 <= e.chunk_index < len(chunks):
                 pos = locate_quote(str(chunks[e.chunk_index].get("text") or ""), e.evidence)
                 if pos is not None:
@@ -1566,12 +1743,12 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
         citations.add(citation)
         data: dict[str, Any] = {"relation": r.predicate, "type": "ObjectProperty"}
         if getattr(r, "props", None):
-            data["properties"] = r.props
+            data["properties"] = _cap_props(r.props, 512)
         _loc = getattr(r, "locator", None)
         if _loc:
-            data["locator"] = _loc
+            data["locator"] = _sanitize_locator(_loc)
         if r.evidence:
-            data["source_quote"] = r.evidence
+            data["source_quote"] = _quote512(r.evidence)
             data["source_document"] = doc_by_idx.get(r.chunk_index, "")
             data["source_chunk_index"] = r.chunk_index
             _row = chunk_rows[r.chunk_index] if (chunk_rows and isinstance(r.chunk_index, int)
@@ -1579,14 +1756,21 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
             if _row is not None:
                 data["source_document_id"] = _row.document_id
                 data["source_chunk_no"] = _row.chunk_index
+                _attach_record_locator(data, _row)
                 if r.chunk_index < len(chunks or []):
                     pos = locate_quote(str((chunks or [])[r.chunk_index].get("text") or ""), r.evidence)
                     if pos is not None:
                         data["source_char_start"], data["source_char_end"] = pos
         if key in seen:
             if data.get("source_quote"):
-                seen[key].setdefault("additional_sources", []).append(
-                    {k: v for k, v in data.items() if k.startswith("source_") or k == "locator"})
+                refs = seen[key].setdefault("additional_sources", [])
+                if len(refs) < 2:
+                    extra = {k: v for k, v in data.items()
+                             if k in ("source_document", "source_chunk_index", "source_document_id",
+                                      "source_chunk_no", "source_char_start", "source_char_end")}
+                    if data.get("source_quote"):
+                        extra["source_quote"] = _quote256(data["source_quote"])
+                    refs.append(extra)
             continue
         seen[key] = data
         edges.append({"id": f"e_{len(edges)}_{abs(hash(key)) % 100000}",
@@ -1979,7 +2163,7 @@ def _build_edges(object_properties: list[dict], id_by_class: dict[str, str],
                  bind=True, max_retries=0, acks_late=True)
 def run_resolution_task(self, project_id: int, scope: str = "all",
                         thresholds: Optional[dict] = None,
-                        blocking: str = "pinyin") -> dict:
+                        blocking: str = "pinyin", review_baseline: Optional[int] = None) -> dict:
     """三层实体消解（04 §5）：自动合并 + 待审聚类物化 review_items(entity_merge)。"""
     task_id = self.request.id
     set_task_progress(task_id, "queued", 1, "消解任务已入队", {"project_id": project_id},
@@ -2013,6 +2197,7 @@ def run_resolution_task(self, project_id: int, scope: str = "all",
         # 中途报"X 待审"只会让用户以为要自己一条条处理；需人工的数量由完成消息统一说
         # 这里不报合并组数：相似叫法的最终判断在「结果核检」阶段由 AI 完成，
         # 此处 auto_merged 只是确定性合并数，提前报数会和小步明细对不上。
+        _review_standalone(task_id, stats, review_baseline)
         finish_task_progress(task_id, "completed", "同义收敛完成", stats=stats)
         return {"status": "completed", **stats}
     except Exception as e:  # noqa: BLE001
@@ -2029,7 +2214,8 @@ def run_resolution_task(self, project_id: int, scope: str = "all",
 @celery_app.task(name="app.tasks.extract_tasks.run_conflict_detection_task",
                  bind=True, max_retries=0, acks_late=True)
 def run_conflict_detection_task(self, project_id: int,
-                                types: Optional[list[str]] = None) -> dict:
+                                types: Optional[list[str]] = None,
+                                review_baseline: Optional[int] = None) -> dict:
     """冲突检测（04 §6）：消解之后运行，检出项物化 review_items(conflict_*)。"""
     task_id = self.request.id
     set_task_progress(task_id, "queued", 1, "冲突检测已入队", {"project_id": project_id},
@@ -2058,8 +2244,9 @@ def run_conflict_detection_task(self, project_id: int,
         stats["project_id"] = project_id
         # 措辞（2026-11-08 用户反馈）：冲突是"结果之间的不一致"，去处是审核确认，
         # 不是"检出问题等着修"——和下一阶段"结构自检：通过，无需修复"区分开
+        _review_standalone(task_id, stats, review_baseline)
         finish_task_progress(task_id, "completed",
-                             (f"分歧调和完成：发现 {stats['detected']} 处说法不一致，已按 AI 判断处理" if stats['detected'] else "分歧调和完成：资料之间没有发现矛盾"),
+                             f"分歧检测完成：发现 {stats['detected']} 处说法不一致",
                              stats=stats)
         return {"status": "completed", **stats}
     except Exception as e:  # noqa: BLE001
@@ -2075,7 +2262,8 @@ def run_conflict_detection_task(self, project_id: int,
 
 @celery_app.task(name="app.tasks.extract_tasks.run_axiom_suggestion_task",
                  bind=True, max_retries=0, acks_late=True)
-def run_axiom_suggestion_task(self, project_id: int, channel: str = "all") -> dict:
+def run_axiom_suggestion_task(self, project_id: int, channel: str = "all",
+                               review_baseline: Optional[int] = None) -> dict:
     """AI 公理扫描（O4-B18 双通道）异步化（S12）：进度分阶段上报 + 阶段边界取消。
 
     LLM 单次调用本身不可中断（阻塞 HTTP），取消在阶段边界生效：
@@ -2110,6 +2298,7 @@ def run_axiom_suggestion_task(self, project_id: int, channel: str = "all") -> di
             finish_task_progress(task_id, "cancelled", "已取消（未物化任何审核项）",
                                  stats={"project_id": project_id})
             return {"status": "cancelled", **stats}
+        _review_standalone(task_id, stats, review_baseline)
         finish_task_progress(task_id, "completed",
                              f"公理扫描完成：新增公理建议 {stats.get('review_created', 0)} 条"
                              + (f"，合并双佐证 {stats['merged_both']} 条"

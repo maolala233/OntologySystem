@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -229,6 +230,18 @@ def _build_started_at(proj: Project):
     import datetime as _dt
 
     bp = proj.build_progress if isinstance(proj.build_progress, dict) else {}
+    # 持久快照只在结束后写入，运行期间优先使用本项目当前管线的时间。
+    try:
+        from app.tasks.pipeline_tasks import pipeline_running_task_id
+        from app.tasks.progress import get_task_progress
+
+        running = pipeline_running_task_id(proj.id)
+        if running:
+            stats = (get_task_progress(running) or {}).get("stats") or {}
+            if stats.get("stages") and str(stats.get("project_id")) == str(proj.id):
+                bp = stats
+    except Exception:
+        pass  # Redis 不可用时使用持久快照
     vals: list[_dt.datetime] = []
     for st in bp.get("stages") or []:
         raw = st.get("started_at") if isinstance(st, dict) else None
@@ -245,37 +258,11 @@ def _build_started_at(proj: Project):
 
 
 def _current_pipeline_task_id(proj: Project) -> str | None:
-    """当前/最近一次管线 task_id。
+    """从项目锁或完成快照取任务，避免扫描其他项目的全部进度。"""
+    from app.tasks.pipeline_tasks import pipeline_running_task_id
 
-    build_progress 快照只在构建结束时写，构建进行中点开小步明细拿不到当前
-    task_id；这里扫 progress 键按 project_id + 更新时间找最新一份。
-    """
     bp = proj.build_progress if isinstance(proj.build_progress, dict) else {}
-    fallback = bp.get("task_id")
-    try:
-        from app.services.env_config_service import get_redis_client
-
-        r = get_redis_client(decode_responses=True)
-        best: tuple[int, str] | None = None
-        for key in r.scan_iter("progress:pipeline-*", count=200):
-            raw = r.get(key)
-            if not raw:
-                continue
-            try:
-                data = json.loads(raw)
-            except Exception:  # noqa: BLE001
-                continue
-            stats = data.get("stats") or {}
-            if int(stats.get("project_id") or 0) != int(proj.id) or not stats.get("pipeline"):
-                continue
-            upd = int(data.get("updated_at") or 0)
-            if best is None or upd > best[0]:
-                best = (upd, str(key).split("progress:", 1)[-1])
-        if best is not None:
-            return best[1]
-    except Exception:  # noqa: BLE001 —— 读不到退回快照 task_id
-        pass
-    return fallback
+    return pipeline_running_task_id(proj.id) or bp.get("task_id")
 
 
 @router.get("/ai-actions")
@@ -409,6 +396,35 @@ def list_ai_actions(project_id: int,
         },
         "items": items,
     }
+
+
+_FIELD_NAMES = {
+    "name": "名称", "id": "编号", "ip": "IP 地址", "interface_name": "接口名称",
+    "net_dist_nam": "网络区域", "system_code": "系统编码", "system_name": "系统名称",
+    "record_context": "来源信息", "update_time": "更新时间", "category": "类别",
+    "level": "级别", "type": "类型", "version": "版本",
+}
+
+
+def _field_name(text: str) -> str:
+    return re.sub(r"(?<![a-zA-Z0-9_-])[a-z_]+(?![a-zA-Z0-9_-])",
+                  lambda m: _FIELD_NAMES.get(m[0], m[0]), text)
+
+
+def _readable_evidence(value) -> str:
+    if isinstance(value, str) and value.strip().startswith(("{", "[")):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return "原始记录不完整，无法展示具体内容。"
+    if isinstance(value, dict):
+        if "from" in value and "to" in value:
+            return f"起点：{value['from']}\n终点：{value['to']}"
+        return "；".join(f"{_field_name(str(k))}：{v}" for k, v in value.items()
+                        if isinstance(v, (str, int, float)))
+    if isinstance(value, list):
+        return "；".join(_readable_evidence(v) for v in value[:5])
+    return str(value or "").strip()
 
 
 @router.get("/build-details")
@@ -548,89 +564,19 @@ def build_step_details(project_id: int, stage: str, step: str,
                  table=({"columns": ["表头列名", "整理结果"], "rows": rows[:20]}
                         if rows else None))
     elif stage == "schema" and step == "stitch":
-        # 缝合分两种：同一份资料不同切片/段落之间的「跨段落关系」，
-        # 以及同一对象在多份资料中出现。单文档项目只有前者，不能叫「跨资料」。
-        from app.infrastructure.database import ProvenanceRecord
-
-        ops = [o for o in (schema.get("object_properties") or []) if isinstance(o, dict)]
-        class_names = {str(c.get("label")) for c in (schema.get("classes") or [])
-                       if isinstance(c, dict)}
-        # 只看两端都是类的真关系：表格列伪关系会出现 domain/range 为空的行，别混进明细
-        ops = [o for o in ops
-               if str(o.get("domain") or "") in class_names
-               and str(o.get("range") or "") in class_names]
-        stitched = [o for o in ops if o.get("_stitched")]
-        if not stitched:
-            # 旧构建没有 _stitched 标记：退化为带切片锚点/证据的类间关系
-            stitched = [o for o in ops
-                        if str(o.get("evidence") or "").strip()
-                        and (o.get("_source_chunk_index") is not None
-                             or o.get("source_chunk_no") is not None)]
+        # 来源定位不是补全标记。多文档同名对象也不属于本步骤。
+        title = "补全的跨段落关系"
+        stitched = [o for o in schema.get("object_properties") or []
+                    if isinstance(o, dict) and o.get("_stitched")]
+        total = len(stitched)
         for o in stitched[:limit]:
             chunk = o.get("_source_chunk_index")
             if chunk is None:
                 chunk = o.get("source_chunk_no")
-            section = (f"来源：第 {int(chunk) + 1} 段" if chunk is not None
-                       else "来源：跨切片缝合")
-            push(f"{o.get('domain') or '?'} —[{o.get('label') or '?'}]→ {o.get('range') or '?'}",
-                 str(o.get("evidence") or "").strip().replace("\n", " ")[:300]
-                 or f"由跨段落缝合补上，置信度 {o.get('confidence', '—')}",
-                 badge="跨段落", section=section)
-
-        provs = (db.query(ProvenanceRecord)
-                 .filter(ProvenanceRecord.project_id == project_id,
-                         ProvenanceRecord.target_type == "entity")
-                 .all())
-        by_entity: dict[int, list] = {}
-        for p in provs:
-            by_entity.setdefault(int(p.target_id), []).append(p)
-        doc_names = {int(d.id): d.filename for d in
-                     db.query(UploadedDocument.id, UploadedDocument.filename)
-                     .filter(UploadedDocument.project_id == project_id).all()}
-        multi = []
-        for eid, rows in by_entity.items():
-            docs = {int(x.source_document_id) for x in rows if x.source_document_id}
-            if len(docs) >= 2:
-                multi.append((eid, rows, docs))
-        ents = {int(e.id): e for e in (db.query(Entity)
-                .filter(Entity.id.in_([x[0] for x in multi[:limit]] or [-1])).all())}
-        for eid, rows, docs in multi[:limit]:
-            e = ents.get(eid)
-            label = e.label if e is not None else f"实体 {eid}"
-            seen: set[tuple] = set()
-            tbl_rows = []
-            for r in rows:
-                key = (int(r.source_document_id or 0), int(r.chunk_index or 0))
-                if key in seen:
-                    continue
-                seen.add(key)
-                ev = str(r.evidence_text or "").strip().replace("\n", " ")
-                tbl_rows.append([doc_names.get(int(r.source_document_id or 0), "资料"),
-                                 f"第 {int(r.chunk_index or 0) + 1} 段",
-                                 ev[:120]])
-            push(label, f"在 {len(docs)} 份资料中出现，按名称/属性归并为同一对象",
-                 badge="跨资料", section="提及该对象的资料",
-                 table={"columns": ["资料", "位置", "证据原文"], "rows": tbl_rows[:12]})
-
-        total = len(stitched) + len(multi)
-        if stitched and multi:
-            title = "补全的跨段落关系与跨资料对象"
-        elif stitched:
-            title = "补全的跨段落关系"
-        else:
-            title = "在多份资料中出现的同一对象"
-        # 旧构建没有 _stitched 标记，只能按证据/切片锚点追溯一部分；把两个数字
-        # 都写出来，避免“步骤说 33 条、点开只有 12 条”被当成数据丢失。
-        try:
-            from app.tasks.pipeline_tasks import get_task_progress
-
-            _tid = _current_pipeline_task_id(proj)
-            _sub = get_task_progress(f"{_tid}:schema") if _tid else {}
-            _reported = int((( _sub or {}).get("stats") or {}).get("stitched_relations") or 0)
-        except Exception:  # noqa: BLE001
-            _reported = 0
-        if _reported and stitched and _reported != len(stitched):
-            title += f"（本轮 {_reported} 条，可逐条追溯 {len(stitched)} 条）"
+            section = f"来源：第 {int(chunk) + 1} 段" if str(chunk).isdigit() else None
+            push(f"{o.get('domain')} → {o.get('range')}", _readable_evidence(o.get("evidence")),
+                 badge="已补全", section=section,
+                 table={"columns": ["关系名称"], "rows": [[o.get("label") or "未命名"]]})
     elif stage == "instances" and step in ("extract", "enrich"):
         exp_labels: list[str] = []
         exp_added = 0
@@ -741,7 +687,7 @@ def build_step_details(project_id: int, stage: str, step: str,
                 and ((r.payload or {}).get("cluster") or {}).get("member_labels")]
         total = len(rows)
         rows = rows[:limit]
-        title = "需要 AI 判断的相似叫法"
+        title = "相似名称的比对结果"
         for r in rows:
             payload = r.payload or {}
             cluster = payload.get("cluster") or {}
@@ -751,16 +697,18 @@ def build_step_details(project_id: int, stage: str, step: str,
             _title = (f"「{members[0]}」×{len(members)}" if _same
                       else (" / ".join(members) or canonical))
             layer = str(cluster.get("layer") or payload.get("layer") or "")
-            _why = ("跨类同名，需要确认是否同一对象" if layer == "crossclass"
-                    else "同类别下叫法相近，需要确认是否同一对象")
+            _why = ("名称相同，但所属类别不同" if layer == "crossclass"
+                    else "同一类别中的名称相近")
             mc = payload.get("member_classes")
             if isinstance(mc, list) and mc:
                 cls = [str(x.get("class")) for x in mc
                        if isinstance(x, dict) and x.get("class")]
                 if len(set(cls)) > 1:
                     _why += "；分属：" + " / ".join(dict.fromkeys(cls))
-            push(_title, _why + "（在「合并重复对象」里查看 AI 判断结果）",
-                 badge="待判断" if r.status == "pending" else "已判断")
+            ref = r.result_ref or {}
+            badge = {"approved": "已合并", "edited": "已合并", "rejected": "未合并"}.get(r.status, "暂不合并")
+            push(_title, ("大模型判断：" + ref["llm_reason"]) if ref.get("llm_reason") else _why,
+                 badge=badge)
     elif stage == "resolution" and step == "merge":
         title = "相似叫法的判断结果"
         groups: list[dict] = []
@@ -1120,7 +1068,7 @@ def build_step_details(project_id: int, stage: str, step: str,
         report = gd.get("identity_discovery") or {}
         decisions = report.get("decisions") or []
         if decisions or report.get("limited"):
-            title = "同一对象候选与依据" if step == "detect" else "实体身份判断与合并结果"
+            title = "相似记录的比对结果" if step == "detect" else "合并结果"
             original = items
             items = []
             labels = {}
@@ -1131,19 +1079,41 @@ def build_step_details(project_id: int, stage: str, step: str,
                     labels[record.get("original_id")] = record.get("label")
             for d in decisions[:limit]:
                 names = d.get("labels") or [labels.get(i) or str(i) for i in d["members"]]
-                policy = d.get("policy") or report.get("policies", {}).get(d["type"], {})
-                badge = "已统一" if d.get("canonical") else (
-                    "不同对象" if d["decision"] == "DIFFERENT" else "保留待定")
-                why = [d.get("reason") or ""]
-                for field, display in (("keys", "身份键"), ("scope", "作用域"), ("context", "上下文")):
-                    if policy.get(field):
-                        why.append(display + " · " + "、".join(policy[field]))
-                if d.get("conflicts"):
-                    why.append("差异或缺失 · " + "、".join(d["conflicts"]))
-                push(" / ".join(names), " ｜ ".join(why), badge=badge, section=d["type"])
-            if report.get("limited"):
-                push("部分候选尚未完成判断", "保留原记录，未自动合并", badge="保留待定")
-            total += len(decisions) + int(bool(report.get("limited")))
+                display = f"{names[0]}（{len(names)} 条同名记录）" if len(set(names)) == 1 else " / ".join(names)
+                evidence = d.get("evidence") or {}
+                verdict = {"SAME": "同一对象", "DIFFERENT": "不同对象",
+                           "UNCERTAIN": "证据不足"}.get(evidence.get("model_verdict"))
+                badge = "已合并" if d.get("canonical") else (
+                    "保持独立" if d["decision"] == "DIFFERENT" else "暂不合并")
+                facts = []
+                if verdict:
+                    facts.append(["大模型判断", verdict])
+                for label, fields in (("相同信息", evidence.get("shared_fields")),
+                                      ("不同或缺失", d.get("conflicts") or evidence.get("conflicting_fields"))):
+                    if fields:
+                        facts.append([label, "、".join(_field_name(str(k)) for k in fields)])
+                for span in (evidence.get("source_spans") or [])[:5]:
+                    if span.get("quote_excerpt"):
+                        no = span.get("chunk_no")
+                        facts.append([f"第 {no + 1} 段" if isinstance(no, int) else "原文",
+                                      _readable_evidence(span["quote_excerpt"])])
+                reason = _field_name(str(d.get("reason") or ""))
+                if report.get("model") and verdict:
+                    facts.append(["使用模型", report["model"]])
+                if evidence.get("shared_fields") or d.get("conflicts"):
+                    if reason:
+                        facts.append(["判断说明", reason])
+                    shared = "、".join(_field_name(str(k)) for k in (evidence.get("shared_fields") or [])[:4])
+                    reason = (f"{shared}一致。" if shared else "") + (
+                        "这些记录已合并为一个对象。" if d.get("canonical") else
+                        "这些记录指向不同对象，已分别保留。" if d["decision"] == "DIFFERENT" else
+                        "目前不能确认是同一对象，已保留各条记录。")
+                push(display, reason, badge=badge, section=d["type"],
+                     table={"columns": ["判断依据", "具体内容"], "rows": facts} if facts else None)
+            total += len(decisions)
             items.extend(original)
-    return {"title": title, "total": total,
+    notice = None
+    if stage == "resolution" and step in ("detect", "merge") and (gd.get("identity_discovery") or {}).get("limited"):
+        notice = "部分记录尚未完成比对，已保留原记录。"
+    return {"title": title, "total": total, "notice": notice,
             "items": items[:limit], "truncated": total > min(limit, len(items))}

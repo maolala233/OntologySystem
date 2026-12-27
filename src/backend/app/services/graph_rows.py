@@ -106,6 +106,9 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
     seen_edges: set[tuple[int, str, int]] = set()
     relation_prov: list[tuple[Relation, dict]] = []  # (关系行, 边 data) → 溯源落库用
     for edge in edges:
+        # 画布可展示公理推导，但原始关系索引只接受事实。
+        if isinstance(edge.get("data"), dict) and edge["data"].get("inferred"):
+            continue
         s_id = id_map.get(str(edge.get("source")))
         o_id = id_map.get(str(edge.get("target")))
         if s_id is None or o_id is None:
@@ -142,7 +145,7 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
 
     # 3) 溯源：实体级 + 关系级。文档 id 优先取节点自带 source_document_id（抽取时记录），
     #    缺失时按文件名回查；char_start/end 为切片内证据偏移（locate_quote 定位，M3-6）。
-    doc_by_name = _doc_index(db, project_id)
+    doc_by_name, active_doc_ids = _doc_index(db, project_id)
     n_prov = 0
     skipped_prov = 0
     prov_rows: list[dict] = []
@@ -151,8 +154,8 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
         nonlocal n_prov, skipped_prov
         doc_id = data.get("source_document_id") if isinstance(data.get("source_document_id"), int) \
             else doc_by_name.get(str(data.get("source_document") or ""))
-        if doc_id is None:
-            if data.get("source_document"):
+        if doc_id not in active_doc_ids:
+            if data.get("source_document") or doc_id is not None:
                 skipped_prov += 1
             return
         evidence = str(data.get("source_quote") or "")[:1024]
@@ -200,16 +203,22 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
             "skipped_prov": skipped_prov}
 
 
-def _doc_index(db: Session, project_id: int) -> dict[str, int]:
+def _doc_index(db: Session, project_id: int) -> tuple[dict[str, int], set[int]]:
     rows = db.execute(
         select(UploadedDocument.id, UploadedDocument.filename)
         .where(UploadedDocument.project_id == project_id,
                UploadedDocument.deleted_at.is_(None))
     ).all()
     idx: dict[str, int] = {}
+    active = set()
+    ambiguous = set()
     for doc_id, filename in rows:
-        idx.setdefault(str(filename), doc_id)
-    return idx
+        active.add(doc_id)
+        name = str(filename)
+        if name in idx:
+            ambiguous.add(name)
+        idx[name] = doc_id
+    return {name: did for name, did in idx.items() if name not in ambiguous}, active
 
 
 def reconcile_project(db: Session, project_id: int) -> dict:

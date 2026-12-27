@@ -238,6 +238,8 @@ const statChips = (stats?: Record<string, any>): Array<[string, string]> => {
     if (!stats) return [];
     const num = (v: any): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const chips: Array<[string, string]> = [];
+    const sameType = num(stats.same_type_predicates);
+    if (sameType != null) chips.push(['同类对象间的关系类型', String(sameType)]);
     const done = num(stats.chunks_done);
     const total = num(stats.chunks_total);
     if (done != null && total != null) chips.push(['已读内容', `${done.toLocaleString()} / ${total.toLocaleString()}`]);
@@ -249,7 +251,7 @@ const statChips = (stats?: Record<string, any>): Array<[string, string]> => {
     return chips;
 };
 
-const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, built, onPipeStatus }) => {
+const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeStatus }) => {
     const [status, setStatus] = useState<PipelineStatus | null>(null);
     // R30：AI 处理记录（构建完成后展示"做了什么"）
     const [aiActions, setAiActions] = useState<AiActionsPayload | null>(null);
@@ -946,6 +948,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
         ].filter(Boolean).join(' · ')
         : '';
 
+    const fusionStats = stages.find(st => st.key === 'instances')?.identity_summary;
     const chips = activeKey === s?.stage ? statChips(s?.sub?.stats) : [];
 
     // 明细区的第二行（2026-11-25）：只放「状态句子之外的补充信息」。
@@ -1441,11 +1444,31 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                             );
                         })()
                     )}
+                    {activeStage?.same_type_predicates != null && (
+                        <p className="mt-3 text-xs text-slate-600">同类对象间的关系类型 {activeStage.same_type_predicates} 种，实际关系以实例证据为准。</p>
+                    )}
+                    {fusionStats && activeStage && ['instances', 'resolution', 'conflicts'].includes(activeStage.key) && (
+                        <section aria-label="实例抽取与身份判断" className="my-3 rounded-lg border border-indigo-100 bg-indigo-50/50 p-3">
+                            <strong className="text-sm text-slate-800">实例抽取与身份判断</strong>
+                            <div className="mt-2 flex flex-wrap gap-3 text-xs text-slate-700">
+                                <span>候选 {fusionStats.groups} 组</span>
+                                {fusionStats.model_decisions != null && (
+                                    <span className="font-medium text-blue-700">大模型已判断 {fusionStats.model_decisions} 组</span>
+                                )}
+                                <span>已合并 {fusionStats.merged_groups} 组</span>
+                                <span>不同对象 {fusionStats.different} 组</span><span>暂不合并 {fusionStats.pending} 组</span>
+                                <span>缺少证据 {fusionStats.missing_evidence} 条</span>
+                            </div>
+                        </section>
+                    )}
                     {/* R30：只展示当前阶段的构建过程（随横向进度条切换）。
                         还没开始（pending）的阶段不渲染：头部那句「等待…」已经说明状态，
                         再挂一个空的构建过程只会重复一遍（2026-12-07 沟通确认） */}
                     {activeStage && activeStage.status !== 'pending' && (
                         <BuildTraceTree
+                            key={projectId + ':' + s?.task_id}
+                            taskId={s?.task_id}
+                            visible={visible}
                             projectId={projectId}
                             stages={stages}
                             stepsByStage={cacheTaskOk ? stepsByStage : EMPTY_STEPS}
@@ -1536,19 +1559,6 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, onNavigate, bui
                         : '已登记定时构建，等待到点自动开始'}
                 </InlineNotice>
             )}
-            {!runningNow && !finished && s?.reviews.pending_total ? (
-                <InlineNotice
-                    className="mt-2"
-                    action={(
-                        <Button type="link" size="small" className="!h-auto !px-0 !text-[12px]"
-                                onClick={() => onNavigate?.('reviews')}>
-                            查看明细
-                        </Button>
-                    )}
-                >
-                    {`有 ${s.reviews.pending_total} 个结果待审核，请检查需要人工确认的项目`}
-                </InlineNotice>
-            ) : null}
         </Card>
     );
 };

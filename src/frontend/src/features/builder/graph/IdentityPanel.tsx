@@ -63,7 +63,19 @@ export default function IdentityPanel({ report, nodes }: Props) {
                     <Tag color={d.canonical ? 'blue' : 'default'}>{d.canonical ? '已统一' : d.decision === 'DIFFERENT' ? '不同对象' : '保留待定'}</Tag>
                     <strong>{name}</strong>
                     <p className="my-2 leading-6 text-slate-600">{d.reason}</p>
+                    {d.counterfactual && <p className="my-1 rounded-md bg-slate-50 px-2 py-1 text-xs leading-5 text-slate-600">{d.counterfactual}</p>}
+                    {!!d.evidence?.shared_fields?.length && <p className="text-xs text-slate-600">一致字段 · {d.evidence.shared_fields.join('、')}</p>}
                     {!!d.conflicts.length && <p className="text-amber-800">冲突或缺失字段 · {d.conflicts.join('、')}</p>}
+                    {!!d.evidence?.source_spans?.length && <details className="mt-1 text-xs text-slate-600">
+                        <summary className="cursor-pointer text-indigo-700">原文位置与模型判定 · {d.evidence.source_spans.length} 条跨度</summary>
+                        <div className="mt-1 space-y-1">
+                            {d.evidence.source_spans.map((span, si) => <div key={si} className="rounded bg-slate-50 px-2 py-1">
+                                {span.original_label || '—'} · 文档 {span.document_id ?? '—'} · 切片 {span.chunk_no ?? '—'}
+                                {span.quote_excerpt ? ' · ' + span.quote_excerpt : ''}
+                            </div>)}
+                            <div>模型原始判定：{d.evidence.model_verdict || '—'} · 方法：{d.evidence.method || d.method || '—'}</div>
+                        </div>
+                    </details>}
                     <details><summary className="cursor-pointer text-xs text-indigo-700">{d.type} · {records.length} 条来源记录</summary>
                         {records.map((r: RecordData, i: number) => <div key={i} className="mt-2 rounded-lg bg-slate-50 p-3 text-xs leading-6">
                             <b>{r.label}</b> · {r.source_document} {r.source_chunk_no != null && ' · 切片 ' + r.source_chunk_no}

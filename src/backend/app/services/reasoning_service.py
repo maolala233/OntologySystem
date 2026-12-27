@@ -136,7 +136,7 @@ def _abox_into_graph(g: Graph, db: Session, project: Project) -> dict[str, str]:
     ents = db.query(Entity).filter(
         Entity.project_id == project.id,
         Entity.is_class_node.is_(False),
-        Entity.status.notin_(("rejected", "merged")),
+        Entity.status.in_(("auto", "approved")),
     ).all()
     for e in ents:
         if e.uri:
@@ -149,7 +149,7 @@ def _abox_into_graph(g: Graph, db: Session, project: Project) -> dict[str, str]:
     rels = db.query(Relation).filter(
         Relation.project_id == project.id,
         Relation.is_class_edge.is_(False),
-        Relation.status.notin_(("rejected",)),
+        Relation.status.in_(("auto", "approved")),
     ).all()
     ent_by_id = {e.id: e for e in ents}
     # instance_of 边的宾语是类节点（不在 ents 里）：单独取 id→label，翻译成 rdf:type。
@@ -282,7 +282,7 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
     ents = db.query(Entity).filter(
         Entity.project_id == project.id,
         Entity.is_class_node.is_(False),
-        Entity.status.notin_(("rejected", "merged")),
+        Entity.status.in_(("auto", "approved")),
     ).all()
     ent_by_id = {e.id: e for e in ents}
     from app.services.rule_scope import preserves_endpoints
@@ -293,7 +293,7 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
     rels = db.query(Relation).filter(
         Relation.project_id == project.id,
         Relation.is_class_edge.is_(False),
-        Relation.status.notin_(("rejected",)),
+        Relation.status.in_(("auto", "approved")),
     ).all()
     # 事实谓词去重集：规则推导不重复已存在的事实
     fact_keys = {(r.subject_id, r.predicate, r.object_id) for r in rels}
@@ -306,6 +306,8 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
     results: list[dict] = []
 
     def _emit(rule: OntologyRule, s_ent: Entity, o_ent: Entity) -> None:
+        if s_ent.id == o_ent.id or rule.if_predicate == rule.then_predicate:
+            return
         s_cls = s_ent.class_label or ""
         o_cls = o_ent.class_label or ""
         for cls in (s_cls, o_cls):
@@ -383,13 +385,13 @@ def mine_rule_suggestions(db: Session, project: Project,
     ents = db.query(Entity).filter(
         Entity.project_id == project.id,
         Entity.is_class_node.is_(False),
-        Entity.status.notin_(("rejected", "merged")),
+        Entity.status.in_(("auto", "approved")),
     ).all()
     ent_by_id = {e.id: e for e in ents}
     rels = db.query(Relation).filter(
         Relation.project_id == project.id,
         Relation.is_class_edge.is_(False),
-        Relation.status.notin_(("rejected",)),
+        Relation.status.in_(("auto", "approved")),
     ).all()
 
     # A shared subject is insufficient: both predicates must hold on the same pair.
@@ -451,7 +453,7 @@ def llm_rule_suggestions(db: Session, project: Project,
     ents = db.query(Entity).filter(
         Entity.project_id == project.id,
         Entity.is_class_node.is_(False),
-        Entity.status.notin_(("rejected", "merged")),
+        Entity.status.in_(("auto", "approved")),
     ).all()
     index = {e.id: e for e in ents}
     rel_dicts = [{"subject_id": r.subject_id, "predicate": r.predicate,
@@ -461,7 +463,8 @@ def llm_rule_suggestions(db: Session, project: Project,
                  for r in db.query(Relation).filter(
                      Relation.project_id == project.id,
                      Relation.is_class_edge.is_(False),
-                     Relation.status.notin_(("rejected",))).all()]
+                     Relation.status.in_(("auto", "approved"))).all()
+                 if r.subject_id in index and r.object_id in index]
 
     if llm is None:
         llm = _build_rule_llm(db, project.id)

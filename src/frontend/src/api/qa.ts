@@ -114,9 +114,74 @@ export interface QaSource {
     /** 溯源详情端点附加字段 */
     doc_name?: string;
     doc_url?: string;
+    /** 文档已删除/不在当前项目/当前权限不可见时为 false */
+    available?: boolean;
+    unavailable_reason?: string;
+}
+
+export interface TopologyContractEdge {
+    src: string;
+    dst: string;
+    src_id?: string;
+    dst_id?: string;
+    predicate: string | null;
+    kind?: string;
+    non_factual?: boolean;
+    basis?: string;
+    doc?: number | null;
+    file?: string;
+    chunk?: number | null;
+    fact_id?: number | null;
+    status?: string | null;
+    refs: number[];
+}
+export interface TopologyContractRoute {
+    kind: string;
+    basis?: string;
+    target?: string | null;
+    target_id?: string | null;
+    via?: string | null;
+    via_id?: string | null;
+    nodes: string[];
+    node_ids: string[];
+    edges: TopologyContractEdge[];
+    refs: number[];
+}
+export interface TopologyContractInference {
+    rule_id?: number | null;
+    rule?: string;
+    premise_ids: (string | number)[];
+    conclusion: { src?: string; dst?: string; src_id?: string | null; dst_id?: string | null; predicate?: string };
+    refs: number[];
+}
+export interface TopologyContract {
+    schema_version: string;
+    snapshot_id: string;
+    status: 'ok' | 'ambiguous' | 'object_not_found' | 'no_match_in_scope' | 'partial' | 'unavailable' | 'forbidden' | string;
+    intent: string;
+    scope: { anchor?: string | null; anchor_id?: string | null; anchors?: string[]; resource_type?: string | null; max_hops?: number | null };
+    targets: string[];
+    target_ids?: string[];
+    total: number;
+    complete: boolean;
+    routes_complete: boolean;
+    next_cursor: string | null;
+    truncated_reason: string | null;
+    routes: TopologyContractRoute[];
+    inferences: TopologyContractInference[];
+    quality?: QaQuality;
+    trace_id?: string | null;
+    evidence_count?: number;
 }
 
 export interface QaTraceStep {
+    origin?: 'model' | 'platform' | string;
+    diagnostics?: {
+        inference_enabled?: boolean; rules_loaded?: number | null; rules_usable?: number | null;
+        request_id: string; reason?: string | null; graph_generation?: string | null;
+        status: 'running' | 'stopped' | 'failed' | 'complete' | 'partial' | 'fallback';
+        elapsed_ms: number; tool_ms: number; source_count: number;
+    };
     state?: 'running' | 'done' | 'retry' | 'error' | 'partial';
     tool?: string;
     rows?: string[];
@@ -141,6 +206,7 @@ export interface QaDonePayload {
     latency_ms: number;
     history_id: number;
     conversation_id?: string;
+    result?: TopologyContract | null;
 }
 
 export interface QaHistoryItem {
@@ -155,6 +221,11 @@ export interface QaHistoryItem {
     confidence: number | null;
     /** ok / repaired / failed / stopped（R45：用户中途停止生成也会留痕） */
     status?: string | null;
+    result?: TopologyContract | null;
+    /** 保存该轮回答时的图谱快照与当前快照；不同表示历史版本 */
+    snapshot_id?: string | null;
+    current_snapshot_id?: string | null;
+    is_historical?: boolean;
     /** 结构化问答整包结果（步骤 / SQL / 结果表）：回看时按结构化答案卡渲染（R46） */
     structured?: QaAnswer | null;
     created_at: string | null;

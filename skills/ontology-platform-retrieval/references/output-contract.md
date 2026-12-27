@@ -1,5 +1,27 @@
 # 输出契约
 
+## 统一结构化结果（topology.v1）
+
+`query_relationships` / `explain_result` 与网页问答共用字段：
+
+```json
+{
+  "schema_version": "topology.v1",
+  "snapshot_id": "snap-…",
+  "status": "ok|ambiguous|object_not_found|no_match_in_scope|partial|unavailable|forbidden",
+  "intent": "shared_resource|direct_relation|path|rule_inference|...",
+  "scope": {"anchor": "...", "resource_type": "宿主机", "max_hops": 6},
+  "targets": ["DB-B"], "total": 1,
+  "routes": [{"kind": "shared", "via": "HOST-1", "nodes": [], "edges": [{"src": "...", "predicate": "...", "dst": "...", "refs": [1]}]}],
+  "inferences": [{"rule_id": 1, "premise_ids": [12], "conclusion": {}, "refs": [2]}],
+  "complete": true, "routes_complete": true, "next_cursor": null, "truncated_reason": null
+}
+```
+
+- 状态为 `ambiguous` / `object_not_found` / `no_match_in_scope` / `partial` 时必须如实说明边界；
+- `complete` 仅指目标集合完整，`routes_complete` 单独描述代表路径是否展示完整；
+- 引用编号只在本响应 `sources`/`evidence_refs` 内解析，不跨响应复用。
+
 ## 事实回答
 
 ```json

@@ -84,7 +84,11 @@ def _stats(db: Session, project_id: int, schema: dict) -> dict:
 
 def generate_build_report(db: Session, project_id: int,
                           depth_label: str = "", model_name: str = "",
-                          cq_cache: dict | None = None) -> dict:
+                          cq_cache: dict | None = None,
+                          review_baseline_id: int | None = None,
+                          result_status: str | None = None,
+                          result_reasons: list[str] | None = None,
+                          extraction_health: dict | None = None) -> dict:
     """渲染构建报告并写入 graph_data["build_report"]。返回 {sections: N} 概要。
 
     数据全部来自库内已有资产（零 LLM）：schema 类树 / 行表统计 / CQ 最近评测 /
@@ -109,6 +113,13 @@ def generate_build_report(db: Session, project_id: int,
         meta.append(f"- 抽取模型：{model_name}")
     if depth_label:
         meta.append(f"- 构建档位：{depth_label}")
+    _status_label = {"complete": "完整成功", "partial": "部分结果",
+                     "needs_review": "待复查"}.get(str(result_status or ""), "")
+    if _status_label:
+        line = f"- 构建状态：{_status_label}"
+        if result_reasons:
+            line += "（" + "；".join(str(x)[:160] for x in result_reasons[:4]) + "）"
+        meta.append(line)
     lines += meta + ["", "## 一、规模统计", "",
                      f"类 **{st['classes']}**（层次关系 {st['hierarchy']} 条，"
                      f"{st['inst_classes']} 个类有实例）｜实例 **{st['instances']}**｜"
@@ -125,6 +136,21 @@ def generate_build_report(db: Session, project_id: int,
         lines += [f"同名冲突 {stats['identity_conflicts']} 组，暂缓 {stats.get('ambiguous_edges', 0)} 条端点不明确的关系。", ""]
     if "identity_groups" in stats:
         lines += [f"实例身份候选 {stats['identity_groups']} 组，待核实，未计入事实关系。", ""]
+    if extraction_health:
+        lines += ["### 抽取完整性", ""]
+        for stage_key, entry in sorted(extraction_health.items()):
+            entry = entry if isinstance(entry, dict) else {}
+            failed_n = int(entry.get("failed_chunks") or 0)
+            reasons = [str(x)[:160] for x in (entry.get("failure_reasons") or [])[:3]]
+            label = "骨架抽取" if stage_key == "schema" else "实例抽取"
+            if failed_n:
+                lines.append(f"- {label}：{failed_n} 个切片在重试后仍失败"
+                             + (f"，原因示例：{'；'.join(reasons)}" if reasons else ""))
+            else:
+                lines.append(f"- {label}：全部切片完成")
+            if entry.get("identity_limited"):
+                lines.append(f"- {label}：跨来源身份分析仅覆盖部分候选，未覆盖项保持待定")
+        lines.append("")
     if stats:
         lines += [f"文本补抽窗口 {stats.get('windows', 0)} 个，失败 {stats.get('failed', 0)} 个。"
                   f"新增候选实体 {stats.get('added_entities', 0)} 个，候选关系 {stats.get('added_relations', 0)} 条。"
@@ -193,19 +219,26 @@ def generate_build_report(db: Session, project_id: int,
         lines.append("骨架阶段未采集到业务规则")
     lines.append("")
 
-    # 待确认项
-    query = (db.query(ReviewItem.priority, ReviewItem.reason, ReviewItem.item_type)
-               .filter(ReviewItem.project_id == project_id,
-                       ReviewItem.status == "pending"))
-    pending_count = query.count()
-    pending = (query
+    # 待确认项：项目累计与本次构建分开统计，历史待办不自动处理。
+    base_query = db.query(ReviewItem.priority, ReviewItem.reason, ReviewItem.item_type).filter(
+        ReviewItem.project_id == project_id, ReviewItem.status == "pending")
+    pending_count = base_query.count()
+    current_query = base_query
+    if review_baseline_id is not None:
+        current_query = base_query.filter(ReviewItem.id > int(review_baseline_id))
+    current_count = current_query.count()
+    pending = (current_query
                .order_by(ReviewItem.priority.desc(), ReviewItem.id.asc()).limit(MAX_RULE_ROWS).all())
     lines += ["## 六、待确认项", ""]
+    lines.append(f"- 本次构建新增待确认：{current_count} 项")
+    lines.append(f"- 项目累计待确认：{pending_count} 项（含历史待办，本次构建未改动）")
     if pending:
         for it in pending[:MAX_RULE_ROWS]:
             lines.append(f"- [{it.priority}] {it.reason or it.item_type}")
-        if pending_count > MAX_RULE_ROWS:
-            lines.append(f"…（共 {pending_count} 条）")
+        if current_count > MAX_RULE_ROWS:
+            lines.append(f"…（本次共 {current_count} 条）")
+    elif pending_count:
+        lines.append("- 本次构建没有新增待确认项；历史待办请在审核页处理。")
     else:
         lines.append("无 —— 全部结果已自动确认")
 

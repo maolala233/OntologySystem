@@ -537,6 +537,16 @@ def test_graph_evidence_uses_natural_channel_language():
     assert "《端到端拓扑》" not in agent._naturalize_answer("《端到端拓扑》显示 A 关联 B [1]")
 
 
+def test_answer_does_not_start_with_conclusion_label():
+    assert agent._strip_conclusion_label("**结论：A 连接 B [1]。**\n\n推理依据：...") == (
+        "**A 连接 B [1]。**\n\n推理依据：...")
+    assert agent._strip_conclusion_label("**结论：** A 连接 B [1]。") == "A 连接 B [1]。"
+    assert agent._strip_conclusion_label("结论：A 连接 B [1]。") == "A 连接 B [1]。"
+    assert agent._strip_conclusion_label("### 结论\nA 连接 B [1]。") == "A 连接 B [1]。"
+    # Keep "结论" when it is part of a real sentence rather than a leading label.
+    assert agent._strip_conclusion_label("结论表明 A 连接 B [1]。") == "结论表明 A 连接 B [1]。"
+
+
 def test_candidate_terms_extracts_subject_from_content_question():
     terms = agent._candidate_terms("职场切换预案涉及哪些岗位和系统？")
     assert terms and terms[0] == "职场切换预案"
@@ -571,7 +581,8 @@ def test_invalid_followup_does_not_fall_through_to_a_new_summary(draft):
     from app.api.qa import _quality
 
     m = Model(final(draft))
-    result = agent.run_agent(_followup_query(), DB(), m)
+    result = agent.run_agent(_followup_query().model_copy(update={"trace_id": "fallback-test"}), DB(), m)
+    assert result.retrieval_trace[0]["diagnostics"]["reason"]
     assert _quality(result.retrieval_trace) == "fallback"
     assert "未找到" not in result.answer and "南方大学" in result.answer
     assert len(m.prompts) == 1 and result.confidence == 0
@@ -627,3 +638,141 @@ def test_final_answer_call_uses_full_timeout_and_8192_tokens():
     assert action["action"] == "final"
     assert seen["timeout"] > 30
     assert seen["max_tokens"] == 8192
+
+
+def test_request_diagnostics_keep_final_status_and_do_not_echo_question():
+    model = Model(call("neighbors", source=1), final("北方大学与天文中心合作 [1]。"))
+    result = list(retrieval.iter_answer(query(trace_id="req-test"), DB(), model))[-1][1]
+    d = result.retrieval_trace[0]["diagnostics"]
+    assert d["request_id"] == "req-test"
+    assert d["inference_enabled"] and d["rules_loaded"] >= d["rules_usable"] >= 0
+    assert d["status"] == result.retrieval_trace[-1]["quality"]
+    assert d["source_count"] == len(result.sources)
+    assert d["elapsed_ms"] >= d["tool_ms"] >= 0
+    assert "大学" not in str(d)
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_stream_interruption_retains_diagnostic_snapshot(monkeypatch, stop):
+    from types import SimpleNamespace
+    from app.api import qa
+
+    saved = {}
+    def events(*args, **kwargs):
+        yield "trace", [{"stage": "工具", "state": "running", "tool": "search",
+                         "elapsed_ms": 3, "diagnostics": {"graph_generation": "v1"}}]
+        yield "error", "service failure"
+
+    def capture(*args, **kwargs):
+        saved.update(kwargs)
+
+    monkeypatch.setattr(qa, "iter_answer", events)
+    monkeypatch.setattr(qa, "_save_stopped_history" if stop else "_save_failed_history", capture)
+    stream = qa._sse_stream(DB(), 1, SimpleNamespace(id=1), "question", query(trace_id="abc"), None, "conv")
+    assert "event: trace" in next(stream)
+    if stop:
+        stream.close()
+    else:
+        assert "event: error" in next(stream)
+    d = saved["trace"][0]["diagnostics"]
+    assert d["status"] == ("stopped" if stop else "failed")
+    assert d["graph_generation"] == "v1" and d["request_id"] == "abc" and d["tool_ms"] == 3
+
+
+def test_failed_agent_preserves_diagnostics_without_switching_rule_scope(monkeypatch):
+    failed = retrieval.QAResult(answer="服务不可用", failed=True,
+                                retrieval_trace=[{"diagnostics": {"request_id": "id"}}])
+    monkeypatch.setattr(agent, "run_agent", lambda *a, **kw: failed)
+    monkeypatch.setattr(retrieval, "_grounded_fallback", lambda *a, **kw: pytest.fail("changed policy"))
+    assert retrieval.query_with_repair(query(trace_id="id", qa_mode="agent"), DB(), None) is failed
+
+
+def test_rules_can_be_first_tool_and_read_project_templates():
+    index = graph()
+    index.path_templates = [[("学校", "合作", "研究机构")]]
+    state = agent.SessionTools(index, query("可用的规则有哪些？"), [rule()])
+    obs = state.execute("rules", {"term": "有向连接模板"})
+    assert obs.count == 1 and "学校 —合作→ 研究机构" in obs.rows[0]
+    disabled = agent.SessionTools(index, query("可用的规则有哪些？", use_inferred=False), [])
+    assert disabled.execute("rules", {}).count == 0
+
+
+def test_listing_inference_rules_does_not_require_applying_them():
+    model = Model(call("rules"), final("可用规则包括合作授权 [1]。"))
+    result = agent.run_agent(query("列出当前项目的推理规则定义"), DB(), model)
+    assert result.answer == "可用规则包括合作授权 [1]。"
+    assert len(model.prompts) == 2
+
+
+def test_rules_definition_separates_enabled_from_usable_without_other_projects():
+    state = agent.SessionTools(graph(), query("规则定义"), [rule(), rule(project_id=902), rule(enabled=False)])
+    assert state.enabled_rule_count == 1
+    obs = state.execute("rules", {"term": "不匹配"})
+    assert obs.count == 0 and "项目已启用 1 条规则" in obs.sources[0].quote
+    assert state.schema()["rule_scope"] in obs.sources[0].quote
+
+
+@pytest.mark.parametrize("status", ["rejected", "pending_review", "candidate", "disabled", "merged"])
+def test_unverified_topology_cannot_supply_rule_premise(status):
+    state = agent.SessionTools(graph(), query(use_inferred=True), [rule()])
+    state.sources.extend(state.execute("neighbors", {"source": 1}).sources)
+    for ref in state.sources:
+        for edge in ref.topology["edges"]:
+            edge["status"] = status
+    with pytest.raises(ValueError, match="尚无原始关系"):
+        state.execute("apply_rules", {})
+
+
+@pytest.mark.parametrize("change", [
+    {"then_predicate": "合作"}, {"if_predicate": "授权"},
+    {"if_subject_class": "实验室"}, {"if_object_class": "高校"},
+    {"then_predicate": "部署于设施"}, {"enabled": False}, {"project_id": 902},
+])
+def test_rule_scope_requires_real_typed_premise(change):
+    state = agent.SessionTools(graph(), query(use_inferred=True), [rule(**change)])
+    state.sources.extend(state.execute("neighbors", {"source": 1}).sources)
+    assert state.execute("apply_rules", {}).count == 0
+
+
+@pytest.mark.parametrize("first,mid,last,p,q", [
+    ("院校","实验室","设备","设立","购入"),
+    ("订单","物料","供应商","包含","采购自"),
+    ("应用","计算实例","宿主机","运行于","部署于"),
+    ("流程","步骤","岗位","包含","由其执行"),
+])
+def test_typed_path_requires_same_middle_and_direction(first, mid, last, p, q):
+    from app.services.identity_discovery import path_conclusions
+    g = SimpleNamespace(nodes={i: Vertex(i, str(i), kind, {}, 1, 1)
+                               for i,kind in enumerate([first,mid,mid,last])})
+    templates = [[[first,p,mid],[mid,q,last]]]
+    for invalid in [[(0,p,1),(2,q,3)], [(0,p,1),(3,q,1)], [(0,p,1),(1,q,0)]]:
+        assert not list(path_conclusions(g, invalid, templates))
+    facts = [(0,p,1),(1,q,3)]
+    assert list(path_conclusions(g, facts, templates)) == [(0,"经多步关系连接至",3,facts)]
+
+
+def test_explicit_definition_excludes_scope_and_parallel_names():
+    from app.services.identity_evidence import definition_matches
+    assert definition_matches("项目A", "项目A蓝海计划", "声明：项目A即蓝海计划，区域为东区")
+    assert not definition_matches("项目A", "项目A蓝海计划", "项目A与蓝海计划同时立项")
+    assert not definition_matches("项目A", "项目A第二版", "项目A为第二版")
+    assert not definition_matches("项目A", "项目A蓝海计划", "子项目A为蓝海计划")
+
+
+def test_native_batch_executes_distinct_validated_tools_without_extra_rounds():
+    class BatchModel:
+        model = "batch"
+        calls = 0
+
+        def call_llm_text(self, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                return {"tool_calls": [{"function": {"name": "inspect",
+                        "arguments": json.dumps({"source": i})}} for i in (1, 1, 2)]}
+            return {"content": "两所高校均有记录 [1][2]。"}
+
+    model = BatchModel()
+    result = agent.run_agent(query("北方大学和南方大学的属性"), DB(), model)
+    assert not result.failed
+    assert model.calls == 2
+    assert [s["tool"] for s in result.retrieval_trace if s["tool"]] == ["inspect", "inspect"]

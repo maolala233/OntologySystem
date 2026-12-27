@@ -1032,3 +1032,14 @@ def test_followup_recognizes_inline_reference_not_only_at_start():
         "围绕「宁波分行挖掘环境数据服务」的关联对象，系统间关联情况介绍一下")
     assert _followup("其他问题", sources) == "其他问题"
     assert _followup("这个数据集里有哪些微服务系统？", sources) == "这个数据集里有哪些微服务系统？"
+
+
+def test_shared_guard_distinguishes_no_additional_peers_from_denied_fact():
+    from app.adapters.retrieval import RetrievedSource, _shared_answer_violation
+    src = RetrievedSource(doc_file="t", quote="q", predicate="共享资源候选", verified_claims={
+        "operation": "shared_meeting", "groups_total": 1, "targets_total": 1,
+        "groups": [{"confirmed": True, "meetings": ["设施甲"], "paths": [],
+                    "peers": ["机构乙"], "anchors": ["机构甲"]}]})
+    q = "机构甲和哪些机构共用设施？"
+    assert not _shared_answer_violation(q, [src], "机构甲与机构乙共用设施甲 [1]。未发现其他机构共用。")
+    assert _shared_answer_violation(q, [src], "机构甲没有与机构乙共用设施甲 [1]。")

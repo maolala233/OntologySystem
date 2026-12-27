@@ -130,6 +130,9 @@ function AgentTrace({ steps, streaming, onCite }: {
             {collapsed ? <DownOutlined /> : <UpOutlined />}
         </button>
         {!collapsed && <ol className="mt-3 space-y-2" aria-live="polite">
+            {steps[0]?.diagnostics && <li className="rounded-lg bg-white px-3 py-2 text-xs leading-5 text-slate-600">
+                <RunSummary info={steps[0].diagnostics} />
+            </li>}
             {steps.map((step, index) => {
                 const running = step.state === 'running' && streaming;
                 const warn = step.state === 'retry' || step.state === 'error' || step.state === 'partial';
@@ -144,6 +147,8 @@ function AgentTrace({ steps, streaming, onCite }: {
                             <strong className="text-[#244371]">{step.stage}</strong>
                             <span className="max-w-full text-[#647898] [overflow-wrap:anywhere]">{step.what}</span>
                             {step.tool && !running && <span className="text-[#315dcc]">{step.tool === 'evidence' ? `${step.count} 段原文` : `命中 ${step.count}`}</span>}
+                            {step.tool && step.origin === 'platform' && <span className="rounded bg-[#eef3fd] px-1.5 py-[1px] text-[10.5px] text-[#4b6b9c]">平台补充</span>}
+                            {step.tool && step.origin === 'model' && <span className="rounded bg-[#eef3fd] px-1.5 py-[1px] text-[10.5px] text-[#4b6b9c]">模型调用</span>}
                             <span className="ml-auto text-[11px] text-[#647898]">
                                 {running ? <Elapsed /> : step.elapsed_ms != null && step.elapsed_ms > 0
                                     ? step.elapsed_ms < 1000 ? step.elapsed_ms + 'ms' : (step.elapsed_ms / 1000).toFixed(1) + 's' : ''}
@@ -184,4 +189,18 @@ function AgentTrace({ steps, streaming, onCite }: {
             })}
         </ol>}
     </section>;
+}
+
+function RunSummary({info}: {info: NonNullable<QaTraceStep['diagnostics']>}) {
+    const status = {running: '执行中', stopped: '已中断', failed: '失败', complete: '完成', partial: '证据有限', fallback: '仅显示证据'};
+    return <>
+        <div>{status[info.status]}{info.status !== 'running' && <> · {info.source_count} 条证据 · 工具累计 {info.tool_ms} ms · 总计 {info.elapsed_ms} ms</>}</div>
+        {info.inference_enabled === false ? <div>本轮未启用规则推理</div> :
+            info.rules_loaded != null && info.rules_usable != null && <div>
+                可用规则 {info.rules_usable} / {info.rules_loaded}
+                {info.rules_loaded > info.rules_usable && <span> · {info.rules_loaded - info.rules_usable} 条未通过端点类型检查</span>}
+            </div>}
+        {info.reason && <div className="text-amber-800">{info.reason}</div>}
+        <div className="select-text break-all font-mono">图谱版本 {info.graph_generation ?? '未记录'} · 请求号 {info.request_id}</div>
+    </>;
 }

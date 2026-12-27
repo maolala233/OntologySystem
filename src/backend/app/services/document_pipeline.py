@@ -4,6 +4,7 @@
 #       → document_chunks 落库 → 元数据回填（text_key/page_count/language/parse_backend）。
 # 兼容期：同步双写 text_content（旧 extract-* 端点直接读该列，M3-3 R5 行表双写后收口）。
 
+import re
 import hashlib
 import json
 import time
@@ -125,7 +126,7 @@ def _default_chunk_params(project_id: int | None = None) -> ChunkParams:
 # 的空行；孤立图片占位符不再单独成 10 token 碎片。旧 v8 切片需重解析。
 # v10：稀疏宽表不再把所有行补到最宽列，超长表格行分段，偏移和向量需随之更新。
 # v11：按结构化记录边界分片，允许抽取和检索按原始偏移关联同一条记录。
-PARSE_FINGERPRINT_VERSION = 13
+PARSE_FINGERPRINT_VERSION = 14
 
 
 def _hash_signature(payload: dict) -> str:
@@ -261,6 +262,24 @@ def resync_document_vectors(doc: UploadedDocument, db: Session,
     return n
 
 
+def annotate_record_sources(chunks, full_text, document_id, digest, filename):
+    """Use document-local offsets, never a display name, to identify record windows."""
+    sheets = iter(re.finditer(r"^### Sheet: ([^\r\n]+)", full_text, re.M)) if _file_ext(filename) in {"xls", "xlsx"} else iter(())
+    upcoming = next(sheets, None)
+    sheet = None
+    for chunk in chunks:
+        meta = chunk.meta
+        start = meta.get("record_start", chunk.start_index)
+        while upcoming and upcoming.start() <= start:
+            sheet = upcoming.group(1).strip()
+            upcoming = next(sheets, None)
+        if sheet:
+            meta["sheet"] = sheet
+        if "record_start" in meta:
+            meta["record_id"] = f"{document_id}:{digest}:{start}"
+            meta["parent_id"] = meta["record_id"]
+
+
 def run_parse(document_id: int, backend: str = "auto",
               chunk_params: dict | None = None, task_id: str = "") -> dict:
     """解析 + 切片 + 落库全流程（自带会话，任务/请求两侧均可调）。
@@ -339,6 +358,7 @@ def run_parse(document_id: int, backend: str = "auto",
         _progress("chunk", 70, "中文切片中", {"chars": len(full_text)})
         params = effective_chunk_params(doc.project_id, chunk_params)
         chunks = chunk_text(full_text, params)
+        annotate_record_sources(chunks, full_text, document_id, digest, doc.filename)
         if not chunks:
             raise ValueError(f"文档 {doc.filename} 未产生有效切片，请检查内容或更换解析方式")
         quality = assess_parse_quality(full_text, chunks)

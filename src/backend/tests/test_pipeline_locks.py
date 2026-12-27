@@ -67,7 +67,7 @@ def test_reconcile_keeps_reserved_and_scheduled_tasks(fake_redis, progress_state
 def test_reconcile_cancels_missing_task_when_worker_online(
         fake_redis, progress_state, fake_celery, pipeline_module):
     fake_redis.store["pipeline:running:5"] = "task-a"
-    progress_state["task-a"] = _prog()
+    progress_state["task-a"] = _prog(idle_seconds=61)
     # worker 在线，但任务不在 active/reserved/scheduled → 已死
     fake_celery.inspector.active_data = {"extract@host": []}
 
@@ -152,3 +152,12 @@ def test_active_project_ids_filters_dead_locks(fake_redis, progress_state,
 
     assert running == {5}
     assert scheduled == {7}
+
+
+def test_just_dispatched_lock_waits_for_worker_registration(
+        fake_redis, progress_state, fake_celery, pipeline_module):
+    fake_redis.store["pipeline:running:5"] = "new-task"
+    progress_state["new-task"] = _prog()
+    fake_celery.inspector.active_data = {"extract@host": []}
+    assert pipeline_module.reconcile_pipeline_locks()["unknown"] == [5]
+    assert fake_redis.get("pipeline:running:5") == "new-task"

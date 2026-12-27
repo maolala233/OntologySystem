@@ -158,7 +158,7 @@ const TaskProgressModal: React.FC<Props> = ({
             {/* 一行式提示条：Alert 的 message+description 组合在进度弹窗里太占地方 */}
             {status === 'completed' && (pendingReviews ?? 0) > 0 && (
                 <InlineNotice tone="warning" className="mt-3" icon={<AuditOutlined />}>
-                    {`抽取完成，有 ${pendingReviews} 项待人工确认，请在「审核」页逐项核验后通过或驳回`}
+                    {`抽取完成，项目累计有 ${pendingReviews} 项未决结果（含历史记录）`}
                 </InlineNotice>
             )}
             {cancelReq && status !== 'cancelled' && !TERMINAL.has(status) && (

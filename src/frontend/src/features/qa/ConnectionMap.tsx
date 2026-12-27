@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { DownloadOutlined, NodeIndexOutlined, SwapOutlined } from '@ant-design/icons';
 import { Button, Pagination, Select } from 'antd';
 import type { QaSource, QaTopology, TopologyNode, TopologyRoute } from '../../api/qa';
@@ -35,7 +35,7 @@ function NodeBox({ n, x, y, primary, width, onClick }: {
     </g>;
 }
 
-export default function ConnectionMap({ data, onQuery }: { data: QaTopology; onQuery: (value: string) => void }) {
+export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource }: { data: QaTopology; onQuery: (value: string) => void; focusNode?: string; onLocateSource?: () => void }) {
     const svg = useRef<SVGSVGElement>(null);
     const marker = 'arrow' + useId().replace(/:/g, '');
     const nodes = useMemo(() => new Map(data.nodes.map(n => [n.id, n])), [data]);
@@ -59,6 +59,19 @@ export default function ConnectionMap({ data, onQuery }: { data: QaTopology; onQ
         setRoute(0);
         if (id != null) setTo(id);
     };
+    useEffect(() => {
+        if (!focusNode) return;
+        for (const r of data.routes) {
+            if (r.nodes.some(id => nodes.get(id)?.name === focusNode)) {
+                const routesFor = byTarget.get(r.target) ?? [];
+                const idx = routesFor.indexOf(r);
+                setSelected(r.target);
+                setRoute(idx >= 0 ? idx : 0);
+                setTo(r.target);
+                return;
+            }
+        }
+    }, [focusNode, data, nodes, byTarget]);
     const anchor = nodes.get(data.anchor)!;
     const routes = selected == null ? [] : byTarget.get(selected) ?? [];
     const route = routes[routeIndex];
@@ -98,6 +111,7 @@ export default function ConnectionMap({ data, onQuery }: { data: QaTopology; onQ
             <Button size="small" onClick={() => onQuery(`请逐项介绍「${anchor.name}」(#${anchor.id}) 的这些关联路径，说明每个对端的依据。`)}>逐项介绍</Button>
             {targets.length > 1 && <Button size="small" onClick={() => onQuery(`请比较「${anchor.name}」(#${anchor.id}) 的这些对端路径，说明异同。`)}>比较路径</Button>}
             {route && <Button size="small" onClick={() => onQuery(`请展开「${anchor.name}」(#${anchor.id}) 到「${nodes.get(route.target)!.name}」(#${route.target}) 的这条路径，逐跳说明。`)}>展开两点路径</Button>}
+            {route && onLocateSource && <Button size="small" type="link" onClick={onLocateSource}>定位到溯源</Button>}
         </div>
         {data.historical && <p className="mt-1 text-xs text-[#506784]">根据历史引用中保存的双侧路径还原，原回答保持不变。</p>}
         {(data.partial || data.truncated) && <p className="mt-1 text-xs text-amber-700">
@@ -209,9 +223,15 @@ export default function ConnectionMap({ data, onQuery }: { data: QaTopology; onQ
     </section>;
 }
 
-export function ConnectionMaps({sources, cited, onQuery}: {sources: QaSource[]; cited?: Set<number>; onQuery: (q: string) => void}) {
+export function ConnectionMaps({sources, cited, onQuery, focusRef, focusNode, onLocateSource}: {
+    sources: QaSource[]; cited?: Set<number>; onQuery: (q: string) => void;
+    focusRef?: number; focusNode?: string; onLocateSource?: (ref: number) => void;
+}) {
     const items = sources.flatMap((s, index) => s.topology?.routes?.length && (!cited || cited.has(index + 1)) ? [{index, data: s.topology}] : []);
     const [choice, setChoice] = useState<number | null>(null);
+    useEffect(() => {
+        if (focusRef != null && items.some(t => t.index === focusRef - 1)) setChoice(focusRef - 1);
+    }, [focusRef, items.length]);
     const item = items.find(t => t.index === choice) ?? items[items.length - 1];
     if (!item) return null;
     const proofs = sources.filter(s => {
@@ -224,7 +244,8 @@ export function ConnectionMaps({sources, cited, onQuery}: {sources: QaSource[]; 
             onChange={setChoice} aria-label="切换检索结果" options={items.map(t => ({
                 value: t.index, label: `证据 [${t.index + 1}] · ${sources[t.index].subject} · ${t.data.targets_total} 个对端`,
             }))} />}
-        <ConnectionMap key={item.index} data={item.data} onQuery={onQuery} />
+        <ConnectionMap key={item.index} data={item.data} onQuery={onQuery} focusNode={focusNode}
+            onLocateSource={onLocateSource ? () => onLocateSource(item.index + 1) : undefined} />
         {proofs.length > 0 && <div className="mt-2 rounded-lg bg-[#f4f1ff] p-2 text-xs leading-6 text-[#5d448e]">
             <strong>图中原文关系触发的规则</strong>
             {proofs.map((s,i) => <p key={i}>{s.quote}</p>)}

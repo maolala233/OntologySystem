@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import json
+import re
 import time
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
@@ -49,27 +51,63 @@ def _require_any_module(db: Session, user: User, codes: tuple[str, ...]) -> None
         raise APIError("未开通构建相关模块", code="MODULE_NOT_GRANTED", http_status=403)
 
 
-def _reviews_summary(db: Session, project_id: int) -> dict:
-    """审核队列统计：需人裁决（critical/high pending/claimed）+ AI 已自动处理数。"""
+def _reviews_summary(db: Session, project_id: int,
+                     baseline_id: int | None = None,
+                     task_id: str | None = None) -> dict:
+    """审核队列统计：项目累计待办与本轮新增待办分开呈现。
+
+    顶层字段保留项目累计口径兼容旧前端；`project` / `current` 为显式双口径。
+    历史待办不会被新一轮构建自动审批或删除。
+    """
     from sqlalchemy import func as sa_func
 
-    rows = (db.query(ReviewItem.status, ReviewItem.priority, sa_func.count())
-            .filter(ReviewItem.project_id == project_id)
-            .group_by(ReviewItem.status, ReviewItem.priority).all())
-    pending_by_priority: dict[str, int] = {}
-    need_human = 0
-    for status, priority, cnt in rows:
-        if status in ("pending", "claimed") and priority in ("critical", "high"):
-            need_human += int(cnt)
-        if status == "pending":
-            pending_by_priority[priority] = pending_by_priority.get(priority, 0) + int(cnt)
-    auto_handled = (db.query(sa_func.count(ReviewItem.id))
-                    .filter(ReviewItem.project_id == project_id,
-                            ReviewItem.status.in_(("approved", "edited", "rejected")),
-                            ReviewItem.result_ref["auto_rule"].as_string() != "").scalar() or 0)
-    return {"pending_by_priority": pending_by_priority,
-            "pending_total": sum(pending_by_priority.values()),
-            "need_human": need_human, "auto_handled": auto_handled}
+    def _scope(query_filter) -> dict:
+        rows = (db.query(ReviewItem.status, ReviewItem.priority, sa_func.count())
+                .filter(ReviewItem.project_id == project_id, query_filter)
+                .group_by(ReviewItem.status, ReviewItem.priority).all())
+        by_priority: dict[str, int] = {}
+        need_human = 0
+        for status, priority, cnt in rows:
+            if status in ("pending", "claimed") and priority in ("critical", "high"):
+                need_human += int(cnt)
+            if status == "pending":
+                by_priority[priority] = by_priority.get(priority, 0) + int(cnt)
+        auto_handled = (db.query(sa_func.count(ReviewItem.id))
+                        .filter(ReviewItem.project_id == project_id, query_filter,
+                                ReviewItem.status.in_(("approved", "edited", "rejected")),
+                                ReviewItem.result_ref["auto_rule"].as_string() != "").scalar() or 0)
+        return {"pending_by_priority": by_priority,
+                "pending_total": sum(by_priority.values()),
+                "need_human": need_human, "auto_handled": auto_handled}
+
+    project_scope = _scope(True)
+    current_scope = None
+    if baseline_id is not None:
+        current_scope = {
+            **_scope(ReviewItem.id > int(baseline_id)),
+            "baseline_id": int(baseline_id),
+            "task_id": task_id,
+        }
+    return {
+        **project_scope,
+        "scope": "project",
+        "project": project_scope,
+        "current": current_scope,
+        "review_baseline_id": int(baseline_id) if baseline_id is not None else None,
+        "task_id": task_id,
+    }
+
+
+def _review_scope_from(stats: dict | None, snapshot: dict | None = None) -> tuple[int | None, str | None]:
+    stats = stats if isinstance(stats, dict) else {}
+    baseline = stats.get("review_baseline_id")
+    if baseline is None and isinstance(snapshot, dict):
+        baseline = snapshot.get("review_baseline_id")
+    tid = stats.get("task_id") or (snapshot.get("task_id") if isinstance(snapshot, dict) else None)
+    try:
+        return (int(baseline) if baseline is not None else None, tid)
+    except (TypeError, ValueError):
+        return None, tid
 
 
 @router.post("/run")
@@ -161,7 +199,6 @@ def pipeline_status_endpoint(
             release_pipeline_lock(project_id)
         tid = None
         prog = None
-    summary = _reviews_summary(db, project_id)
     if prog is None and not task_id:
         # 锁不在（未构建/已释放）→ 回落最近一次构建登记（dispatch 时写，7d）：
         # 失败/完成态在页面刷新后仍可见，不再依赖前端 localStorage 猜测。
@@ -184,12 +221,13 @@ def pipeline_status_endpoint(
             # schedule 带档位/是否重头开始/触发人，前端无需再解析原始 Redis payload
             return {"status": "scheduled", "task_id": None, "stages": [],
                     "scheduled_at": sched.get("fire_at"), "schedule": sched,
-                    "reviews": summary}
+                    "reviews": _reviews_summary(db, project_id)}
         # Redis 进度键 24h 过期 / 清库后：回退 MySQL 里「最近一次构建」的 8 阶段
         # 时间线（终态时写，一次构建一次）。否则页面会显示成「没有进行中的构建」，
         # 用户以为项目从没构建过。
         snap = load_pipeline_snapshot(project_id)
         if snap:
+            _b, _tid = _review_scope_from(None, snap)
             return {"status": snap.get("status") or "completed",
                     "task_id": snap.get("task_id"),
                     "stage": snap.get("stage") or "",
@@ -198,13 +236,16 @@ def pipeline_status_endpoint(
                     "stages": snap.get("stages") or [],
                     # v2 快照带阶段小步（结果/详情入口）；v1 老快照没有，前端走兜底小步
                     "stage_subs": snap.get("stage_subs") or {},
-                    "reviews": summary,
+                    "reviews": _reviews_summary(db, project_id, baseline_id=_b, task_id=_tid),
                     "from_snapshot": True}
-        return {"status": "idle", "task_id": None, "stages": [], "reviews": summary}
+        return {"status": "idle", "task_id": None, "stages": [],
+                "reviews": _reviews_summary(db, project_id)}
     if int((prog.get("stats") or {}).get("project_id") or -1) != project_id:
         raise NotFoundError(f"任务不存在: {tid}")  # 不泄露他项目任务
     stage = prog.get("stage")
     sub = get_task_progress(f"{tid}:{stage}") if tid and stage else None
+    _b, _tid = _review_scope_from(prog.get("stats"), None)
+    summary = _reviews_summary(db, project_id, baseline_id=_b, task_id=tid or _tid)
     out = {"status": prog.get("status"), "task_id": tid,
            "stage": stage, "percent": prog.get("percent"),
            "message": prog.get("message"),
@@ -226,6 +267,114 @@ def pipeline_status_endpoint(
         # 副本（SSE 帧才需要），这里不再随包下发。实测 9.4KB → 6.2KB
         out.pop("stats", None)
     return out
+
+
+def _decision_row(item: ReviewItem) -> dict:
+    ref, payload = item.result_ref or {}, item.payload or {}
+    cluster = payload.get("cluster") or {}
+    labels = cluster.get("member_labels") or []
+    subject = ("、".join(str(x) for x in labels[:12]) or payload.get("label")
+               or payload.get("summary") or item.reason or f"记录 #{item.id}")
+    rule = str(ref.get("auto_rule") or "")
+    reason = ref.get("llm_reason") or ref.get("note") or ""
+    details = []
+    sources = [str(s["label"]) for s in payload.get("sources") or []
+               if isinstance(s, dict) and s.get("label")]
+    values = [str(v) for v in payload.get("conflicting_values") or [] if isinstance(v, (str, int, float))]
+    logical = payload.get("conflict_type") == "logical" or str(subject).lower().startswith("logical 冲突")
+    if logical:
+        subject = "数据一致性检查"
+    if sources:
+        details.append(["涉及对象", "、".join(dict.fromkeys(sources[:20]))[:500]])
+    if payload.get("message") and payload["message"] != subject:
+        details.append(["检查说明", str(payload["message"])[:500]])
+    outcome = {"approved": "通过", "edited": "调整后通过", "rejected": "未采纳"}[item.status]
+    if item.item_type == "entity_merge":
+        outcome = "保持独立" if item.status == "rejected" else "已合并"
+    if rule == "stale_merge":
+        outcome = "已跳过"
+        reason = "原来的对象已更新，这次没有合并。"
+    elif rule.endswith(":fast"):
+        reason = "系统沿用抽取结果，未单独调用大模型复核。"
+        if item.item_type.startswith("conflict_"):
+            outcome = "沿用原结果"
+    elif rule.startswith("auto_close:"):
+        reason = "大模型没有给出明确结论，系统保留了原有数据。"
+    elif rule == "axiom_auto_declare":
+        reason = "这条规则通过了系统的一致性检查，已加入图谱。"
+    elif rule == "entity_merge:auto":
+        reason = "这些对象的相似度达到了自动合并标准。"
+    elif rule == "schema_change:auto":
+        reason = "支撑这项定义的文档已删除，系统同步移除了对应定义。"
+    elif rule.endswith(":auto"):
+        outcome = "保留原数据"
+        reason = "系统将此项标为低风险，只记录问题，没有修改图谱。"
+    if logical and values:
+        message = values[0]
+        skipped = re.search(r"数据图 (\d+) 三元组超过护栏 (\d+)", message)
+        if skipped:
+            subject = "数据量超过单次检查上限"
+            outcome = "已跳过检查"
+            details.append(["检查范围", f"图中有 {int(skipped[1]):,} 条数据，单次最多检查 {int(skipped[2]):,} 条。"])
+            details.append(["对结果的影响", "此次检查未执行，不能据此判断数据是否符合要求。"])
+        else:
+            subject = "数据不符合校验要求"
+            message = re.sub(r"^\[[^\]]+\]\s*", "", message)
+            message = (message.replace("谓词", "关系").replace("声明为函数性，每个主体至多一个客体", "只允许关联一个对象")
+                       .replace("客体", "关联对象").replace("（disjointWith）", ""))
+            details.append(["校验要求", message[:500]])
+    elif values:
+        details.append(["检查内容", "；".join(values)[:500]])
+    if ref.get("rolled_back"):
+        outcome = "已撤回"
+        reason = ref.get("rollback_reason") or "加入后与已有规则冲突，系统已撤回这项变更。"
+    return {"id": item.id, "kind": item.item_type, "subject": str(subject)[:500], "details": details,
+            "actor": "model" if rule.startswith("llm_review:") else "rule",
+            "model": ref.get("model"), "stage": ref.get("build_stage"),
+            "outcome": outcome, "at": item.decided_at.isoformat() + "Z" if item.decided_at else None,
+            "reason": str(reason)[:1200]}
+
+
+@router.get("/decisions")
+def pipeline_decisions(project_id: int, task_id: str = Query(..., min_length=1, max_length=128),
+                       actor: str = Query("all", pattern="^(all|model|rule)$"),
+                       page: int = Query(1, ge=1), current_user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db),
+                       stage: Literal["conflicts", "adjudicate"] | None = None):
+    from datetime import datetime, timezone
+    from sqlalchemy import func
+
+    require_project_role(project_id, "viewer", current_user, db)
+    rule = ReviewItem.result_ref["auto_rule"].as_string()
+    task = ReviewItem.result_ref["build_task_id"].as_string()
+    query = db.query(ReviewItem).filter(
+        ReviewItem.project_id == project_id, ReviewItem.decided_by.is_(None),
+        ReviewItem.status.in_(("approved", "rejected", "edited")), rule != "")
+    scope = task == task_id
+    # Only the persisted previous-format snapshot has a bounded legacy window.
+    legacy = False
+    if pipeline_running_task_id(project_id) != task_id:
+        snap = load_pipeline_snapshot(project_id) or {}
+        if (snap.get("task_id") == task_id and not snap.get("decision_scope")
+                and snap.get("review_baseline_id") is not None and snap.get("saved_at")):
+            legacy = True
+            end = datetime.fromtimestamp(snap["saved_at"], timezone.utc).replace(tzinfo=None)
+            scope = scope | (task.is_(None) & (ReviewItem.id > int(snap["review_baseline_id"]))
+                             & (ReviewItem.decided_at <= end))
+    query = query.filter(scope)
+    if stage:
+        recorded = ReviewItem.result_ref["build_stage"].as_string()
+        # Older snapshots have no stage; show them once in the final review.
+        query = query.filter((recorded == stage) | recorded.is_(None)
+                             if stage == "adjudicate" else recorded == stage)
+    is_model = rule.startswith("llm_review:", autoescape=True)
+    total, models = query.with_entities(func.count(ReviewItem.id),
+                                       func.count(func.nullif(is_model, False))).one()
+    if actor != "all":
+        query = query.filter(is_model if actor == "model" else ~is_model)
+    rows = query.order_by(ReviewItem.decided_at.desc(), ReviewItem.id.desc()).offset((page-1)*5).limit(5)
+    return {"total": total, "models": models, "legacy": legacy,
+            "items": [_decision_row(item) for item in rows]}
 
 
 @router.get("/events")
@@ -552,7 +701,12 @@ def build_summary_endpoint(
     from types import SimpleNamespace
 
     axioms = list_axioms(SimpleNamespace(graph_data={"schema": schema}))
-    reviews = _reviews_summary(db, project_id)
+    _review_b, _review_tid = _review_scope_from(
+        (get_task_progress(pipeline_last_task_id(project_id)).get("stats") or {})
+        if pipeline_last_task_id(project_id) and get_task_progress(pipeline_last_task_id(project_id)) else None,
+        None,
+    )
+    reviews = _reviews_summary(db, project_id, baseline_id=_review_b, task_id=_review_tid)
 
     # ── 结果总览明细（2026-11 交互改版）：类属性/类间关系/实例清单/实例关系 ──
     # 类属性 = schema 类目 properties + 挂类的 datatype_properties；类间关系 = ops

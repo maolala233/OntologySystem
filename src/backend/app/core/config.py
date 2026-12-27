@@ -21,6 +21,16 @@ class Settings(BaseSettings):
     SQLITE_PATH: Optional[str] = "./ontology_system.db"
 
     JWT_SECRET_KEY: str = "your_super_secret_jwt_key_here"
+    # 运行环境：production 时启动阶段拒绝默认 JWT/游标签名密钥。
+    APP_ENV: str = "development"
+    # topology_query 游标签名使用独立受管密钥（生产必填，至少 32 字符）。
+    # 轮换：设置新 TOPOLOGY_CURSOR_SECRET / TOPOLOGY_CURSOR_KEY_ID，把旧密钥放入
+    # TOPOLOGY_CURSOR_PREVIOUS（kid:secret,kid2:secret2），旧游标在轮换窗口内可验签；
+    # 窗口由 TOPOLOGY_CURSOR_ROTATION_WINDOW_SECONDS 控制且不超过游标 TTL 余量。
+    TOPOLOGY_CURSOR_SECRET: str = ""
+    TOPOLOGY_CURSOR_KEY_ID: str = "c1"
+    TOPOLOGY_CURSOR_PREVIOUS: str = ""
+    TOPOLOGY_CURSOR_ROTATION_WINDOW_SECONDS: int = 3600
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 120   # M1：2h（01 §8），refresh 负责续期
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -138,6 +148,31 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+_DEFAULT_JWT_SECRETS = {
+    "", "your_super_secret_jwt_key_here", "change-me", "changeme", "secret",
+    "ontology-local", "dev-secret",
+}
+
+
+def is_production() -> bool:
+    return str(getattr(settings, "APP_ENV", "development") or "").strip().lower() in (
+        "prod", "production", "staging", "release")
+
+
+def validate_security_settings() -> None:
+    """Fail closed on production boot if signing keys are absent/default/weak."""
+    if not is_production():
+        return
+    jwt_secret = str(getattr(settings, "JWT_SECRET_KEY", "") or "")
+    if jwt_secret.strip().lower() in _DEFAULT_JWT_SECRETS or len(jwt_secret) < 32:
+        raise RuntimeError("生产环境拒绝默认或过弱的 JWT_SECRET_KEY（至少 32 字符随机密钥）")
+    cursor_secret = str(getattr(settings, "TOPOLOGY_CURSOR_SECRET", "") or "")
+    if cursor_secret.strip().lower() in _DEFAULT_JWT_SECRETS or len(cursor_secret) < 32:
+        raise RuntimeError(
+            "生产环境必须独立配置 TOPOLOGY_CURSOR_SECRET（至少 32 字符，且不得与 JWT 密钥相同）")
+    if cursor_secret == jwt_secret:
+        raise RuntimeError("TOPOLOGY_CURSOR_SECRET 必须与 JWT_SECRET_KEY 独立管理")
 
 
 def ensure_dirs():

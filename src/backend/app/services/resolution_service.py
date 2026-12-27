@@ -324,6 +324,8 @@ def _sync_resolution_to_blob(db: Session, project_id: int,
         db.execute(update(Project).where(Project.id == project_id).values(
             graph_data=func.json_array_append(Project.graph_data, *args)
         ).execution_options(synchronize_session=False))
+        from app.services.graph_revision import bump_graph_version
+        bump_graph_version(db, project_id)
         db.expire(proj, ["graph_data"])
         db.add(OutboxEvent(aggregate_type="project", aggregate_id=project_id,
                            event_type="project.graph_rebuilt", payload={"project_id": project_id}))

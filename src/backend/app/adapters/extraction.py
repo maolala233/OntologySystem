@@ -148,6 +148,7 @@ SYSTEM_PROMPT = (
     "6. 类间关系必须写入 object_properties 数组，每个关系含 label（关系名）、domain（源类名）、"
     "range（目标类名）、confidence（0-1 自报置信度，依据充分约 0.9，仅措辞推断约 0.6-0.7，不要全给 1.0），"
     "不要使用 relations 等其他键名。\n"
+    "允许同类不同实例之间的有向关系，domain 和 range 可相同。逐字摘录关系证据，保留方向，不推断传递关系。\n"
     "6b. 页眉、页脚、页码、水印与密级/内部资料标识（如「内部资料 禁止外传」「机密」「仅供内部使用」"
     "以及页脚公司名、页边日期）属于版式文字，不是业务内容：不要把它们当作类、属性、关系或规则。\n"
     "7. 同步盘点切片中的业务规则与约束（业务阈值、枚举取值、必填/校验、操作流程"
@@ -211,6 +212,7 @@ class SchemaExtractionResult(BaseModel):
     object_properties: list[dict] = Field(default_factory=list)  # {label, domain, range}
     datatype_properties: list[dict] = Field(default_factory=list)
     chunks_processed: int = 0
+    failed_chunks: int = 0
     warnings: list[str] = Field(default_factory=list)
     cache_hits: int = 0
     stitched_relations: int = 0   # 跨切片关系缝合补上的关系数
@@ -569,7 +571,7 @@ STITCH_SYSTEM_PROMPT = (
     "规则：\n"
     "1. domain 与 range 必须严格取自【类清单】中的类名，逐字一致，不要发明新类或同义替换。\n"
     "2. 只输出有原文证据支持的关系，evidence 必须从文档内容摘录中逐字摘录原句；没有证据的不要输出。\n"
-    "3. 关系名用中文动词短语（2-4 字）；同一对类之间只输出一条最主要的关系。\n"
+    "3. 关系名用中文动词短语（2-4 字）；不同谓词分别记录。两个不同实例属于同一类时，允许 domain 与 range 相同。\n"
     "4. 每条关系给出 confidence（0-1 自报置信度，依据充分约 0.9，仅措辞推断约 0.6-0.7，不要全给 1.0）。\n"
     "5. 只输出一个 JSON 对象，结构严格遵循给定的 JSON Schema，不要输出任何其他文字。"
 )
@@ -793,7 +795,8 @@ def extract_schema(chunks: list, base_uri: str,
                    cancel_cb: Optional[Callable] = None,
                    guidance: Optional[str] = None,
                    strict_config: Optional[list[dict]] = None,
-                   structure_maps_seed: Optional[list[dict]] = None) -> SchemaExtractionResult:
+                   structure_maps_seed: Optional[list[dict]] = None,
+                   parallelism: int | None = None) -> SchemaExtractionResult:
     """分块并行抽取 TBox → 归并去重（label_normalized）→ 跨切片关系缝合 → 悬空引用建占位类标记 pending。
 
     - 并行线程预算统一取 settings.LLM_MAX_CONCURRENCY（与全局模型并发闸同源）
@@ -810,6 +813,9 @@ def extract_schema(chunks: list, base_uri: str,
     model_config_id：显式指定 model_configs 行（用户个人选择，API 层已校验可见性）；
     llm_call 注入用于测试；生产走 resolve_provider(EXTRACT) + LLMClient。
     """
+    workers = _llm_max_workers()
+    if parallelism is not None:
+        workers = min(workers, max(1, int(parallelism)))
     result = SchemaExtractionResult()
     _phases: dict = {}
     prepared = _chunk_iter(chunks)
@@ -887,13 +893,13 @@ def extract_schema(chunks: list, base_uri: str,
     cache_hits = 0
 
     _t_parallel = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=_llm_max_workers()) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         doc_by_idx = {idx: doc for idx, _text, doc, _h in prepared}
         # ★ 确定性关键①：先按切片序收齐全部结果，再按【固定切片顺序】归并——
         #   不用 as_completed 的完成序（线程调度随机）：完成序会打乱 merged 插入序
         #   → 类清单顺序变 → 缝合 prompt 变 → 缓存 miss + 缝合结果漂移
         #   （2026-11-05 确定性实测：缓存 8/8 命中仍出现 27→29 关系漂移的根因）
-        # 滑动窗口：始终 _llm_max_workers() 个在途、完成一个补一个（2026-11-12）。
+        # 滑动窗口：始终 workers 个在途、完成一个补一个（2026-11-12）。
         # 旧版“每批等最慢的”会让 4 路只有 2.4 路有效；窗口调度只去掉批屏障，
         # 不提高并发上限，取消语义不变（每完成一个都检查 cancel_cb）。
         results_by_idx: dict[int, tuple] = {}
@@ -905,6 +911,7 @@ def extract_schema(chunks: list, base_uri: str,
             results_by_idx[idx] = (idx, payload, hit, err)
             cache_hits += 1 if hit else 0
             if payload is None:
+                result.failed_chunks += 1
                 result.warnings.append(f"chunk #{idx} 骨架抽取失败（已重试）: {err}")
             if progress_cb is not None:
                 progress_cb(done, len(prepared), cache_hits)
@@ -913,7 +920,7 @@ def extract_schema(chunks: list, base_uri: str,
             pool, prepared,
             lambda item: submit_with_context(pool, one, item[0], item[1], item[3]),
             _on_chunk_done,
-            max_workers=_llm_max_workers(), request_interval=request_interval,
+            max_workers=workers, request_interval=request_interval,
             cancel_cb=cancel_cb)
 
         _phases["parallel_extract_seconds"] = round(
@@ -934,8 +941,7 @@ def extract_schema(chunks: list, base_uri: str,
                     d = normalize_label(str(op.get("domain") or "").strip())
                     g = normalize_label(str(op.get("range") or "").strip())
                     # 键含 domain/range：同名关系在不同类对之间不互相吞并
-                    if d and g and d == g:
-                        continue  # 自环（两端同类）：抽取噪声，丢弃
+                    # Domain and range are types, not instance identities.
                     obj_props.setdefault(f"{normalize_label(label)}|{d}|{g}", {
                         "label": label,
                         "domain": str(op.get("domain") or "").strip(),
@@ -1114,7 +1120,7 @@ def extract_schema(chunks: list, base_uri: str,
         done_si = 0
         if stitch_progress_cb is not None:
             stitch_progress_cb(0, len(segs))
-        with ThreadPoolExecutor(max_workers=_llm_max_workers()) as spool:
+        with ThreadPoolExecutor(max_workers=workers) as spool:
             futures = {submit_with_context(spool, _stitch_one, si, seg): si
                        for si, seg in enumerate(segs)}
             for fut in as_completed(futures):
@@ -1138,8 +1144,8 @@ def extract_schema(chunks: list, base_uri: str,
                 label = str(r.get("label") or "").strip()
                 d = normalize_label(str(r.get("domain") or "").strip())
                 g = normalize_label(str(r.get("range") or "").strip())
-                if d == g or d not in norm2label or g not in norm2label:
-                    continue  # 缝合只连已知类，不造类不自环
+                if d not in norm2label or g not in norm2label:
+                    continue  # 缝合只连已知类
                 if wl is not None and wl["rel_norms"] is not None \
                         and normalize_label(label) not in wl["rel_norms"]:
                     continue  # 严格模式：缝合关系谓词同样必须在白名单内
@@ -1322,8 +1328,6 @@ def _semantic_normalize(merged: dict[str, dict], obj_props: dict[str, dict]) -> 
             d = alias2canon.get(normalize_label(op.get("domain") or ""), op.get("domain") or "")
             g = alias2canon.get(normalize_label(op.get("range") or ""), op.get("range") or "")
             op["domain"], op["range"] = d, g
-            if normalize_label(d) == normalize_label(g):
-                continue  # 端点归并后自环（原两端本是同义类）→ 丢弃
             rk = (f"{normalize_label(op['label'])}|{normalize_label(d)}|{normalize_label(g)}")
             rebuilt.setdefault(rk, op)
         obj_props.clear()
@@ -1750,12 +1754,6 @@ def _apply_assembly_action(merged: dict[str, dict], obj_props: dict[str, dict],
         for op in obj_props.values():
             _remap_endpoint(op, "domain", src["label"], tgt["label"])
             _remap_endpoint(op, "range", src["label"], tgt["label"])
-        # 端点并入后自环的关系一并清掉
-        for rk in [rk for rk, op in obj_props.items()
-                   if normalize_label(str(op.get("domain") or ""))
-                   == normalize_label(str(op.get("range") or ""))
-                   and op.get("domain")]:
-            obj_props.pop(rk, None)
         return f"把「{label}」并入「{into}」作别名"
     if action == "set_parent":
         parent = str(act.get("parent") or "").strip()
@@ -1878,6 +1876,7 @@ INSTANCE_SYSTEM_PROMPT = (
     "实体元素必须含 label（实例名）与 class_label（类名）字段。\n"
     "规则：\n"
     "1. class_label 必须严格取自【本体类清单】；predicate 必须严格取自【关系清单】，不要发明新类/新关系。\n"
+    "同类不同实例之间的关系也要逐条抽取。同一原句对同一对端点表达一个事实时，只选一个最符合原句和类型的谓词，不能重复输出同义谓词。原文明示多个不同事实时分别保留。环中的每条边分别保留原文方向，禁止按可达性补边。仅声明两个对象彼此独立、不同或并列时，不得据此添加它们之间的从属或版本关系。不同域或版本不能仅凭同名合并。同名但标识、版本或域不同的实例必须分别输出，保留原名并将标识、版本、作用域写入 props，evidence 逐字摘录含区分字段的原句。关系引用同名实例时使用同一句证据。原文单独陈述了未指明版本的主体和它的关系时，另列该主体并以其原名作端点，版本实例的 label 带原文版本限定。禁止把制度中的条件赋给未声明该条件的具体实例。\n"
     "2. 实例必须是文中具体的、可与其他个体区分开的对象（具体名称、编号、单据、组织）——"
     "类本身、类的子类型、泛指的一类事物不是实例：例如类「结算账户」下的「基本存款账户」是子类概念，"
     "不能抽成实例；实例的 label 也不得与任何类名相同。"
@@ -2108,7 +2107,8 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
                       coref_enabled: bool = False,
                       pattern_enabled: bool = False,
                       structure_maps: list[dict] | None = None,
-                      questions: list[dict] | None = None) -> ExtractionResult:
+                      questions: list[dict] | None = None,
+                      parallelism: int | None = None) -> ExtractionResult:
     """ABox 抽取（04 §4）：分块并行 → 严格闸门（apply_gate）→ 统计。
 
     tbox_summary：{"classes": {类名: [别名]}, "object_properties": {谓词: {domain, range}}}
@@ -2213,7 +2213,10 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
     done = 0
     cache_hits = 0
     _t_parallel = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=_llm_max_workers()) as pool:
+    workers = _llm_max_workers()
+    if parallelism is not None:
+        workers = min(workers, max(1, int(parallelism)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         # 滑动窗口调度（2026-11-12）：不再整批等待，完成一个补一个。
         def _on_chunk_done(item, payload_result):
             nonlocal done, cache_hits
@@ -2257,7 +2260,7 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
             pool, _llm_prepared,
             lambda item: submit_with_context(pool, one, item[0], item[1]),
             _on_chunk_done,
-            max_workers=_llm_max_workers(), request_interval=request_interval,
+            max_workers=workers, request_interval=request_interval,
             cancel_cb=cancel_cb)
     _phases["parallel_extract_seconds"] = round(
         time.perf_counter() - _t_parallel, 6)
@@ -2385,3 +2388,39 @@ __all__ = [
     "INSTANCE_PROMPT_JSON_SCHEMA", "INSTANCE_SYSTEM_PROMPT",
     "LLM_CACHE_TTL", "_cache_key", "_cache_get", "_cache_put",
 ]
+
+
+def consolidate_prose_relations(relations, entities):
+    """Collapse only a type-qualified restatement of the same supported predicate."""
+    import re
+    from collections import defaultdict
+
+    types = defaultdict(set)
+    for entity in entities:
+        types[entity.label].add(entity.class_label)
+    buckets = defaultdict(list)
+    for i, rel in enumerate(relations):
+        if (rel.evidence and not rel.props and (rel.locator or {}).get("kind") == "prose"
+                and len(types[rel.object_label]) == 1):
+            buckets[rel.subject_label, rel.object_label, rel.chunk_index, rel.evidence].append(i)
+    removed = set()
+    for (_, target, _, quote), indices in buckets.items():
+        if len(indices) < 2:
+            continue
+        cls = next(iter(types[target]))
+        if not cls:
+            continue
+        forms = defaultdict(list)
+        for i in indices:
+            name = relations[i].predicate
+            # Keep semantic modifiers. Only strip an explicit target type and locative particles.
+            match = re.fullmatch(r"(.{2,}?)(?:在|于)?" + re.escape(cls) + r"(?:上|中|内)?", name)
+            stem = match.group(1) if match else re.sub(r"[于在]$", "", name)
+            forms[stem].append((i, bool(match)))
+        for stem, candidates in forms.items():
+            if len(stem) < 2 or quote.count(stem) != 1:
+                continue
+            qualified = {relations[i].predicate for i, specific in candidates if specific}
+            if len(qualified) == 1 and stem + "在" + cls in quote.replace(" ", ""):
+                removed.update(i for i, specific in candidates if not specific)
+    return [rel for i, rel in enumerate(relations) if i not in removed]

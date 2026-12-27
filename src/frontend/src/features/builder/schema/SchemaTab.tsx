@@ -3098,7 +3098,7 @@ const SchemaTab: React.FC<{ projectId: string; active?: boolean }> = ({ projectI
                                         {(ssePendingReviews ?? 0) > 0 && (
                                             <div className="p-3 bg-orange-50 rounded-lg border border-orange-200 text-sm text-gray-700 flex items-center justify-between gap-3">
                                                 <span>
-                                                    有 <b>{ssePendingReviews}</b> 项待人工确认（低置信实体/关系、新类、冲突等），通过后才会落地生效。
+                                                    项目累计有 <b>{ssePendingReviews}</b> 项未决结果（含历史记录）。
                                                 </span>
                                                 <Button type="primary" size="small" icon={<AuditOutlined />} onClick={() => navigate(`/projects/${projectId}/reviews`)}>
                                                     去审核

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, Text, JSON, DateTime, ForeignKey, Enum, UniqueConstraint, LargeBinary, Numeric, Text as SQLAlchemyText
+from sqlalchemy import Column, Integer, BigInteger, String, Boolean, Text, JSON, DateTime, ForeignKey, Enum, UniqueConstraint, LargeBinary, Numeric, Text as SQLAlchemyText
 from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.mysql import VARCHAR, LONGTEXT
 from sqlalchemy.ext.declarative import declarative_base
@@ -52,6 +52,8 @@ class Project(Base):
     status = Column(Enum("draft", "building", "ready", "published", name="project_status"),
                     nullable=False, server_default="draft")
     current_version_id = Column(Integer, nullable=True)
+    # 图快照/游标/索引缓存版本的单调递增代次（同秒原位修改也可检测）。
+    graph_version = Column(BigInteger, nullable=False, server_default="1")
     # 最近一次一键构建的 8 阶段时间线快照（约 1KB；Redis 24h 过期后详情页回退展示）。
     # 列随迁移 b2c3d4e5f6a7 已存在，这里补上 ORM 声明；读写都在 services/pipeline_snapshot.py。
     build_progress = Column(JSON, nullable=True)
@@ -533,6 +535,8 @@ class QaHistory(Base):
     repaired_rounds = Column(Integer, nullable=False, server_default="0")
     # 结构化问答的整包结果（步骤 / SQL / 结果表，R46）：回看历史会话时答案卡才能原样渲染
     structured = Column(JSON, nullable=True)
+    # 统一输出契约 topology.v1（M2 §4.4）：流式终态、非流式、历史回放共用
+    result = Column(JSON, nullable=True)
     error = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
 
@@ -970,6 +974,9 @@ def _register_graph_rows_listener() -> None:
         for proj in dirty:
             rows = SessionLocal()
             try:
+                # 主事务已持有项目行锁并会提交 graph_version；行表重建会话不再
+                # 反向 UPDATE projects（否则与未提交主事务互相等待直至 50s 超时）。
+                rows.info["defer_graph_version_bump"] = True
                 # 不同项目同时重建行表时避免 DELETE 的间隙锁互相阻塞后续 INSERT。
                 if rows.get_bind().dialect.name == "mysql":
                     rows.connection(execution_options={"isolation_level": "READ COMMITTED"})
@@ -1331,3 +1338,8 @@ class CqElementLink(Base):
         UniqueConstraint("project_id", "cq_id", "element_type", "element_label",
                          name="uk_cqel"),
     )
+
+# R48：任何实体/关系/审核/规则/文档/图指针写入都在同一事务递增 graph_version。
+from app.services.graph_revision import register_graph_revision_listeners as _register_graph_revision
+from sqlalchemy.orm import Session as _RevisionSession
+_register_graph_revision(_RevisionSession)

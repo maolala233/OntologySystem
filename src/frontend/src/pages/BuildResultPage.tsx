@@ -12,7 +12,7 @@ import ExplorerCanvas from '../components/OntologyGraph/ExplorerCanvas';
  *   原来「白卡头部 + bg-gray-900 圆角块 + 浮在画布中央的工具条」那套是旧版拼装：
  *   头部白卡和深色画布硬切、工具条压在列表头上、列表树箭头和圆点不共线。
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { message, notifyError } from '../shared/feedback';
 import { Button, Input, Modal, Tag, Tooltip, Tree } from 'antd';
@@ -107,6 +107,7 @@ const DocBuildResultPage: React.FC = () => {
     const [selectedNode, setSelectedNode] = useState<{ type: 'node'; id: string } | null>(null);
     const [selectedEdge, setSelectedEdge] = useState<any>(null);
     // 类/实例列表树（与资产中心同款）+ 展开收起所有实例
+    const [summaryOpen, setSummaryOpen] = useState(() => window.innerWidth >= 1280);
     const [isLeftPanelExpanded, setIsLeftPanelExpanded] = useState(false);
     // 列表树搜索（2026-11-25）：输入框即时回显，组字结束/停顿 200ms 后才重算整棵树
     const {
@@ -118,39 +119,216 @@ const DocBuildResultPage: React.FC = () => {
     const [manualExpandedKeys, setManualExpandedKeys] = useState<Set<string>>(new Set());
     // 节点间距（0–100）：控件摆在工具条里，值由页面持有再传给画布（受控模式）
     const [nodeSpacing, setNodeSpacing] = useState(50);
+    // 大图分批加载：首屏仅取类节点与索引；实例按类按稳定 ID 游标懒加载
+    const [totalInstanceCount, setTotalInstanceCount] = useState(0);
+    const [classCounts, setClassCounts] = useState<Record<string, number>>({});
+    const [instanceLoading, setInstanceLoading] = useState(false);
+    const bundleRef = useRef(false);
+    const classCountsRef = useRef<Record<string, number>>({});
+    const loadedClassesRef = useRef<Set<string>>(new Set());
+    const loadingClassesRef = useRef<Map<string, Promise<void>>>(new Map());
+    const loadAbortRef = useRef<AbortController | null>(null);
+    const snapshotRef = useRef<string | undefined>(undefined);
 
+    const mergeGraphDelta = useCallback((nodes: any[], edges: any[]) => {
+        if (!nodes.length && !edges.length) return;
+        setGraphNodes(prev => {
+            if (!prev.length) return nodes;
+            const byId = new Map(prev.map(n => [String(n.id), n]));
+            let changed = false;
+            for (const n of nodes) {
+                const key = String(n.id);
+                if (!byId.has(key)) { byId.set(key, n); changed = true; }
+            }
+            return changed ? Array.from(byId.values()) : prev;
+        });
+        setGraphEdges(prev => {
+            if (!prev.length) return edges;
+            const byId = new Map(prev.map(e => [String(e.id), e]));
+            let changed = false;
+            for (const e of edges) {
+                const key = String(e.id);
+                if (!byId.has(key)) { byId.set(key, e); changed = true; }
+            }
+            return changed ? Array.from(byId.values()) : prev;
+        });
+    }, []);
+
+    const loadInstances = useCallback(async (labels: string[], signal = loadAbortRef.current?.signal): Promise<void> => {
+        if (!signal || signal.aborted) return;
+        const snapshot = snapshotRef.current;
+        const pendingClasses = loadingClassesRef.current;
+        const wanted = Array.from(new Set(labels.filter(Boolean))).filter(
+            label => !loadedClassesRef.current.has(label) && !loadingClassesRef.current.has(label));
+        if (!wanted.length) {
+            const pending = labels.map(l => loadingClassesRef.current.get(l)).filter(Boolean);
+            if (pending.length) await Promise.all(pending.map(p => p!.catch(() => undefined)));
+            return;
+        }
+        const promise = (async () => {
+            setInstanceLoading(true);
+            try {
+                const counts = classCountsRef.current;
+                if (bundleRef.current && wanted.length > 1 && Object.keys(counts).every(k => wanted.includes(k))) {
+                    try {
+                        const bundle = await projectsApi.getInstanceBundle(pid, signal);
+                        if (signal.aborted) return;
+                        if (snapshot !== bundle.snapshot_id) throw new Error('snapshot_changed');
+                        if (bundle.nodes.length !== Object.values(counts).reduce((a, b) => a + b, 0)) {
+                            throw new Error('invalid_bundle');
+                        }
+                        mergeGraphDelta(bundle.nodes, bundle.edges);
+                        wanted.forEach(l => loadedClassesRef.current.add(l));
+                        return;
+                    } catch (e: any) {
+                        if (signal.aborted) return;
+                        if (![404, 413].includes(e?.response?.status) && e?.message !== 'invalid_bundle') throw e;
+                        bundleRef.current = false;
+                    }
+                }
+                // Accumulate pages off-screen. Rebuilding the full graph per page repeatedly
+                // restarts layout and can expose incomplete routes on version changes.
+                const nodes = new Map<string, any>();
+                const edges = new Map<string, any>();
+                const fetchGroup = async (group: string[]) => {
+                    let cursor: string | null | undefined;
+                    const seen = new Set<string>();
+                    for (let pageNo = 0; pageNo < 200; pageNo += 1) {
+                        if (signal.aborted) return;
+                        const page = await projectsApi.getGraphInstances(pid, group, cursor, 2000, signal);
+                        if (signal.aborted) return;
+                        if (snapshot && snapshot !== page.snapshot_id) throw new Error('snapshot_changed');
+                        if (!Array.isArray(page.nodes) || !Array.isArray(page.edges)) throw new Error('invalid_page');
+                        for (const n of page.nodes) nodes.set(String(n.id), n);
+                        for (const e of page.edges) edges.set(String(e.id), e);
+                        if (!page.has_more) return;
+                        if (!page.next_cursor || seen.has(page.next_cursor)) throw new Error('invalid_cursor');
+                        seen.add(page.next_cursor);
+                        cursor = page.next_cursor;
+                    }
+                    throw new Error('page_limit');
+                };
+                const groups: string[][] = Array.from({length: wanted.length >= 6 ? 3 : 1}, () => []);
+                const sizes = groups.map(() => 0);
+                for (const label of wanted.sort((a, b) => (counts[b] || 0) - (counts[a] || 0))) {
+                    const i = sizes.indexOf(Math.min(...sizes));
+                    groups[i].push(label);
+                    sizes[i] += counts[label] || 1;
+                }
+                const results = await Promise.allSettled(groups.map(fetchGroup));
+                if (signal.aborted) return;
+                for (const result of results) if (result.status === 'rejected') throw result.reason;
+                mergeGraphDelta(Array.from(nodes.values()), Array.from(edges.values()));
+                wanted.forEach(l => loadedClassesRef.current.add(l));
+            } catch (e: any) {
+                if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
+                if (!signal.aborted) message.error(e?.message === 'snapshot_changed'
+                    ? '图谱版本已更新，请刷新后重新展开' : '实例分批加载失败，请稍后重试');
+            } finally {
+                wanted.forEach(l => pendingClasses.delete(l));
+                if (!signal.aborted) setInstanceLoading(pendingClasses.size > 0);
+            }
+        })();
+        wanted.forEach(l => loadingClassesRef.current.set(l, promise));
+        await promise;
+    }, [pid, mergeGraphDelta]);
     const load = useCallback(async () => {
         setLoading(true);
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
+        loadingClassesRef.current = new Map();
+        setInstanceLoading(false);
+        snapshotRef.current = undefined;
         try {
-            // 大图谱（项目 409 约 34MB）走原始 JSON 端点；详情只要元数据用 lean，
-            // 不再让后端为拿图谱把整行 graph_data 反序列化一遍。
-            const [project, graphData, summaryData] = await Promise.all([
+            // 首屏只取类节点与索引（index）；旧后端不支持时退回 light / 原版 graph-data。
+            // 实例随后按类分批加载，避免 14k+ 实例阻塞首屏。
+            const metadata = Promise.all([
                 projectsApi.getProject(pid, { lean: true }).catch(() => null),
-                projectsApi.getGraphData(pid).catch(() => null),
                 pipelineApi.buildSummary(pid, { lean: true }).catch((e: any) => {
-                    notifyError(e, '加载构建结果失败');
+                    if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return null;
+                    if (!controller.signal.aborted) notifyError(e, '加载构建结果失败');
                     return null;
                 }),
             ]);
+            let graphData: import('../api/projects').ProjectGraphData | null = null;
+            let indexMode = false;
+            try {
+                graphData = await projectsApi.getGraphIndex(pid, controller.signal);
+                if (graphData?.projection === 'index' && Array.isArray(graphData.nodes) && Array.isArray(graphData.edges)) {
+                    indexMode = true;
+                } else {
+                    graphData = null;
+                }
+            } catch (e: any) {
+                if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
+                if ([401, 403, 429].includes(e?.response?.status)) throw e;
+                if (e?.response?.status !== 404) graphData = null;
+            }
+            if (controller.signal.aborted) return;
+            if (!graphData) {
+                try {
+                    graphData = await projectsApi.getGraphData(pid, { projection: 'light', signal: controller.signal });
+                    if (!Array.isArray(graphData?.nodes) || !Array.isArray(graphData?.edges)) graphData = null;
+                } catch (e: any) {
+                    if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
+                    if ([401, 403, 429].includes(e?.response?.status)) throw e;
+                    graphData = null;
+                }
+            }
+            if (controller.signal.aborted) return;
+            if (!graphData) {
+                graphData = await projectsApi.getGraphData(pid, { signal: controller.signal });
+                if (!Array.isArray(graphData?.nodes) || !Array.isArray(graphData?.edges)) {
+                    throw new Error('图谱数据格式异常');
+                }
+            }
+            if (controller.signal.aborted) return;
+            const [project, summaryData] = await metadata;
+            if (controller.signal.aborted) return;
             if (project) {
+                snapshotRef.current = graphData.snapshot_id;
                 setAudit(graphData?.fact_audit);
                 setFusion(graphData?.identity_discovery);
                 const ids = graphData?.identity_map;
-                const candidates = graphData?.identity_candidates?.groups?.length ?? 0;
+                const candidates = graphData?.identity_candidates?.total_groups
+                    ?? graphData?.identity_candidates?.groups?.length ?? 0;
                 setIdentity(ids || candidates ? [ids?.objects?.length ?? 0, ids?.conflicts?.length ?? 0, ids?.missing?.length ?? 0, candidates] : null);
                 setGraphNodes(graphData?.nodes || []);
                 setGraphEdges(graphData?.edges || []);
+                const indexedTotal = Number(graphData?.counts?.instances || 0);
+                setTotalInstanceCount(indexedTotal);
+                bundleRef.current = indexMode && graphData.instance_bundle === true;
+                classCountsRef.current = graphData?.class_counts || {};
+                setClassCounts(classCountsRef.current);
+                loadedClassesRef.current = new Set();
+                if (indexMode) {
+                    const classLabels = Object.keys(graphData?.class_counts || {});
+                    const classNodeLabels = (graphData?.nodes || [])
+                        .map((n: any) => n?.data?.label).filter(Boolean);
+                    const labels = classLabels.length ? classLabels : classNodeLabels;
+                    // 小图直接补齐实例，保持小图原有交互；大图首屏只画类节点，展开时再分批取。
+                    if (indexedTotal > 0 && indexedTotal <= 1000 && labels.length) {
+                        await loadInstances(labels, controller.signal);
+                        if (controller.signal.aborted) return;
+                    }
+                }
                 void loadProject(pid, project);
             } else {
                 void loadProject(pid);   // 兜底：失败也让 store 记录 loadError（左栏提示）
             }
             if (summaryData) setSummary(summaryData);
+        } catch (error) {
+            if (!controller.signal.aborted) notifyError(error, '图谱加载失败，请重试');
         } finally {
-            setLoading(false);
+            if (loadAbortRef.current === controller) setLoading(false);
         }
-    }, [pid, loadProject]);
+    }, [pid, loadProject, loadInstances]);
 
-    useEffect(() => { load(); }, [load]);
+    useEffect(() => {
+        load();
+        return () => loadAbortRef.current?.abort();
+    }, [load]);
     // 左栏身份段（知识域 / 更新时间）走共享 store：由上面的 load() 用同一份 getProject 填充
 
     // 切到别的项目时先清掉上一个项目的摘要与图谱，避免路由参数直切时短暂显示旧数据
@@ -161,6 +339,10 @@ const DocBuildResultPage: React.FC = () => {
         setFusion(undefined);
         setGraphNodes([]);
         setGraphEdges([]);
+        setTotalInstanceCount(0);
+        setClassCounts({});
+        loadedClassesRef.current = new Set();
+        loadingClassesRef.current = new Map();
         setExpandedNodeIds(new Set());
         setFocusRequest(null);
         setSelectedNode(null);
@@ -199,11 +381,11 @@ const DocBuildResultPage: React.FC = () => {
                 dataNodeId: classKey,
                 icon: <span className="inline-block w-3 h-3 rounded-full" style={{ background: '#B585F2' }} />,
                 children,
-                isLeaf: !ids.length,
+                isLeaf: !(ids.length || (classCounts[title] || 0) > 0),
                 searchableTitle: title,
             };
         });
-    }, [classNodes, classToInstances, nodeById, isLeftPanelExpanded, visibleKeys]);
+    }, [classNodes, classToInstances, nodeById, isLeftPanelExpanded, visibleKeys, classCounts]);
 
     const listTreeData = useMemo(() => {
         const nodes = treeNodes;
@@ -249,9 +431,19 @@ const DocBuildResultPage: React.FC = () => {
     }, [listTreeData, selectedNode]);
 
     const expandAllInstances = () => {
-        const classIdsWithInstances = new Set(classToInstances.keys());
+        const classIdsWithInstances = new Set<string>();
+        const labels: string[] = [];
+        for (const classNode of classNodes) {
+            const label = classNode.data?.label || '';
+            const total = classCounts[label] ?? (classToInstances.get(String(classNode.id)) || []).length;
+            if (total > 0) {
+                classIdsWithInstances.add(String(classNode.id));
+                if (label) labels.push(label);
+            }
+        }
         setExpandedNodeIds(classIdsWithInstances);
-        if (classIdsWithInstances.size === 0) message.info('当前没有实例节点');
+        if (!classIdsWithInstances.size) message.info('当前没有实例节点');
+        else void loadInstances(labels);
     };
 
     const collapseAllInstances = () => {
@@ -304,9 +496,13 @@ const DocBuildResultPage: React.FC = () => {
                     原来这些（除了图例）挤在页面顶部一张白卡里，和深色画布硬切成两块；
                     并进深色面板后，整页只剩"一块台面"这一个材质 */}
                 <div
-                    className="w-[360px] 2xl:w-[400px] flex-shrink-0 overflow-y-auto p-4"
+                    id="graph-summary"
+                    className={`${summaryOpen ? '' : 'hidden'} absolute inset-y-0 left-0 z-20 max-w-full w-[344px] xl:static xl:w-[328px] 2xl:w-[360px] flex-shrink-0 overflow-y-auto bg-[#101725] p-4`}
                     style={{ borderRight: '1px solid #1A2233' }}
                 >
+                    <div className="mb-2 flex justify-end xl:hidden">
+                        <button type="button" className="ap-tool" onClick={() => setSummaryOpen(false)}>收起概览</button>
+                    </div>
                     <div className="asset-panel">
                         {/* 身份段：名称 + 状态 + 一行元信息（知识域 · 更新时间） */}
                         <div className="border-b px-5 pb-3.5 pt-4" style={{ borderColor: AP_DIV }}>
@@ -467,6 +663,10 @@ const DocBuildResultPage: React.FC = () => {
                         >
                             返回项目详情
                         </Button>
+                        <Button className="ap-tool" aria-expanded={summaryOpen} aria-controls="graph-summary"
+                            onClick={() => setSummaryOpen(open => !open)}>
+                            {summaryOpen ? '收起概览' : '项目概览'}
+                        </Button>
                         <div className="ml-auto flex flex-wrap items-center gap-3">
                             {/* 节点间距常显滑杆；窄屏整组隐藏，图仍可缩放/拖拽 */}
                             <label className="hidden xl:flex shrink-0 items-center gap-2">
@@ -493,7 +693,8 @@ const DocBuildResultPage: React.FC = () => {
                                     不再靠悬停提示复述按钮要做什么 */}
                                 <Button
                                     icon={Array.from(expandedNodeIds).length > 0 ? <ShrinkOutlined /> : <ExpandOutlined />}
-                                    onClick={Array.from(expandedNodeIds).length > 0 ? collapseAllInstances : expandAllInstances}
+                                    loading={instanceLoading && expandedNodeIds.size > 0}
+                                    onClick={expandedNodeIds.size > 0 ? collapseAllInstances : expandAllInstances}
                                     className="ap-tool"
                                 >
                                     {Array.from(expandedNodeIds).length > 0 ? '收起实例' : '展开实例'}
@@ -564,7 +765,23 @@ const DocBuildResultPage: React.FC = () => {
                                         <Tree height={540} virtual
                                             showIcon
                                             expandedKeys={Array.from(manualExpandedKeys)}
-                                            onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}
+                                            onExpand={(keys) => {
+                                                const keySet = new Set((keys as string[]).map(String));
+                                                setManualExpandedKeys(keySet);
+                                                const classKeys = Array.from(keySet).filter(k => !k.includes('::inst::'));
+                                                setExpandedNodeIds(prev => {
+                                                    const next = new Set(prev);
+                                                    for (const k of classKeys) {
+                                                        if (keySet.has(k)) next.add(k);
+                                                        else next.delete(k);
+                                                    }
+                                                    return next;
+                                                });
+                                                const labels = classKeys
+                                                    .map(k => nodeById.get(k)?.data?.label)
+                                                    .filter(Boolean) as string[];
+                                                if (labels.length) void loadInstances(labels);
+                                            }}
                                             selectedKeys={treeSelectedKeys}
                                             onSelect={onTreeSelect}
                                             treeData={listTreeData as any}
@@ -581,7 +798,7 @@ const DocBuildResultPage: React.FC = () => {
                                         </span>
                                         <span className="flex items-center">
                                             <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ background: '#5B8DEF', boxShadow: '0 0 6px rgba(91,141,239,0.7)' }} />
-                                            实例：<span className="tk-mono ml-1" style={{ color: '#9BC0F7' }}>{instanceCount}</span>
+                                            实例：<span className="tk-mono ml-1" style={{ color: '#9BC0F7' }}>{totalInstanceCount || instanceCount}</span>
                                         </span>
                                     </div>
                                 </div>
@@ -594,6 +811,7 @@ const DocBuildResultPage: React.FC = () => {
                                 <div className="absolute inset-0">
                                     <ExplorerCanvas focusRequest={focusRequest}
                                         spacing={nodeSpacing}
+                                        totalInstances={totalInstanceCount || undefined}
                                         nodes={displayNodes}
                                         edges={displayEdges}
                                         onNodeClick={(node: any) => {
@@ -607,15 +825,14 @@ const DocBuildResultPage: React.FC = () => {
                                         onNodeRightClick={(node: any) => {
                                             if (!node) return;
                                             const nid = String(node.id);
+                                            const willExpand = !expandedNodeIds.has(nid);
                                             setExpandedNodeIds((prev) => {
                                                 const next = new Set(prev);
-                                                if (next.has(nid)) {
-                                                    next.delete(nid);
-                                                } else {
-                                                    next.add(nid);
-                                                }
+                                                if (next.has(nid)) next.delete(nid);
+                                                else next.add(nid);
                                                 return next;
                                             });
+                                            if (willExpand && node.data?.label) void loadInstances([String(node.data.label)]);
                                         }}
                                     />
                                 </div>
@@ -669,6 +886,8 @@ const DocBuildResultPage: React.FC = () => {
                         >
                             {selectedEdge.data?.label || selectedEdge.data?.relation || '未命名关系'}
                         </Tag>
+                        {selectedEdge.data?.inferred && <span>规则推导</span>}
+                        {selectedEdge.data?.archived && <span>已归档</span>}
                         {selectedEdge.data?.confidence != null && (
                             <span className="tk-mono text-[11.5px] text-[#66738F]">
                                 置信 {Number(selectedEdge.data.confidence).toFixed(2)}

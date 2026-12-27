@@ -9,14 +9,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
+from starlette.concurrency import run_in_threadpool
 
 from app.adapters.provider import build_legacy_llm_config
 from app.adapters.retrieval import RetrievalQuery, query_with_reasoning
@@ -30,6 +33,7 @@ from app.infrastructure.database import (
     Project,
     ProvenanceRecord,
     ReasoningResult,
+    SessionLocal,
     UploadedDocument,
     User,
 )
@@ -65,6 +69,21 @@ _CYPHER_FORBIDDEN = re.compile(
 _CYPHER_FORBIDDEN_PREFIX = (";", "--", "/*")
 
 WRITE_TOOLS = {"add_entity", "add_relationship"}
+
+_TOPOLOGY_TOOLS = ("describe_concept", "resolve_objects", "query_objects",
+                   "query_relationships", "get_evidence", "explain_result")
+
+
+def _topology_tools_enabled() -> bool:
+    """Independent switch for M3 topology-read surface; legacy tools stay usable."""
+    import os
+    return str(os.getenv("MCP_TOPOLOGY_TOOLS_ENABLED", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _sub_topology_tools_enabled() -> bool:
+    """Alias kept for readability in tests/tooling."""
+    return _topology_tools_enabled()
 
 
 class McpContext:
@@ -104,14 +123,23 @@ def _auth_token(request: Request, db: Session) -> McpContext:
         expires = tok.expires_at if tok.expires_at.tzinfo else tok.expires_at.replace(tzinfo=timezone.utc)
         if expires < datetime.now(timezone.utc):
             raise _rpc_auth_error("令牌已过期")
-    user = db.query(User).filter(User.id == tok.user_id).first()
-    if user is None or not user.is_active:
-        raise _rpc_auth_error("令牌绑定用户不可用")
-    project = db.query(Project).filter(Project.id == tok.project_id).first()
+    from app.api.mcp_tokens import _require_token_scope
+    try:
+        user = _require_token_scope(db, tok.user_id, tok.project_id, bool(tok.can_write))
+    except APIError as exc:
+        raise _rpc_auth_error("令牌绑定权限已失效，请重新申请") from exc
+    project = (db.query(Project).options(load_only(Project.id, Project.status, Project.is_published))
+               .filter(Project.id == tok.project_id).first())
     if project is None:
         raise _rpc_auth_error("令牌绑定项目不存在")
+    # Finish the timestamp write without expiring the project back to a full blob read.
     tok.last_used_at = datetime.now(timezone.utc)
-    db.commit()
+    expire = db.expire_on_commit
+    try:
+        db.expire_on_commit = False
+        db.commit()
+    finally:
+        db.expire_on_commit = expire
     return McpContext(tok, user, project)
 
 
@@ -164,20 +192,199 @@ def _rpc_fail(rpc_id: Any, code: int, message: str, data: Any = None) -> dict:
     return {"jsonrpc": "2.0", "id": rpc_id, "error": err}
 
 
-def _text_content(payload: Any) -> dict:
-    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
+def _fit_json_payload(data: Any, budget: int) -> tuple[Any, bool]:
+    """Shrink a JSON payload without emitting truncated JSON text."""
+    def size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"))
+
+    if size(data) <= budget:
+        return data, False
+    if isinstance(data, list):
+        lo, hi = 0, len(data)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if size(data[:mid]) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        return data[:lo], True
+    if isinstance(data, dict):
+        out = dict(data)
+        list_keys = ("items", "routes", "rows", "results", "nodes", "edges",
+                     "versions", "classes", "relations", "chunks", "sources", "messages")
+        shrunk = False
+        for key in list_keys:
+            seq = out.get(key)
+            if not isinstance(seq, list) or not seq:
+                continue
+            lo, hi = 0, len(seq)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                probe = {**out, key: seq[:mid]}
+                if size(probe) <= budget:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            out[key] = seq[:lo]
+            out["truncated"] = True
+            out["complete"] = False
+            if key == "routes":
+                out["routes_complete"] = False
+            out.setdefault("truncated_reason", "response_size")
+            if "returned" in out:
+                out["returned"] = len(out.get("items", [])) if isinstance(out.get("items"), list) else lo
+            cov = out.get("coverage")
+            if isinstance(cov, dict):
+                out["coverage"] = {**cov, "complete": False, "truncated_reason": "response_size",
+                                   "routes_returned": len(out.get("routes") or []) if isinstance(out.get("routes"), list) else cov.get("routes_returned")}
+            shrunk = True
+            break
+        if not shrunk:
+            # Drop large nested metadata while keeping identity/envelope keys.
+            for key in ("metadata", "meta", "diagnostics", "retrieval_log", "trace", "inferred"):
+                if key in out:
+                    out[key] = None
+                    shrunk = True
+                    break
+        out["truncated"] = True
+        out["complete"] = False
+        if size(out) <= budget:
+            return out, True
+        return None, True
+    return None, True
+
+
+def _text_content(payload: Any, *, is_error: bool = False) -> dict:
+    """Serialize valid JSON; never slice JSON strings mid-record."""
+    if isinstance(payload, str):
+        parsed = None
+        try:
+            parsed = json.loads(payload)
+        except Exception:  # noqa: BLE001
+            parsed = None
+        if parsed is not None:
+            return _text_content(parsed, is_error=is_error)
+        if len(payload.encode("utf-8")) <= MAX_RESPONSE_BYTES:
+            return {"content": [{"type": "text", "text": payload}], "isError": bool(is_error)}
+        envelope = {
+            "truncated": True, "complete": False, "truncated_reason": "response_size",
+            "content_preview": payload[: max(0, min(len(payload), 4000))],
+            "original_chars": len(payload), "error": "响应超过大小上限，请缩小查询范围",
+        }
+        envelope["content_preview"] = envelope["content_preview"][: max(0, (MAX_RESPONSE_BYTES // 4))]
+        return {"content": [{"type": "text", "text": json.dumps(envelope, ensure_ascii=False)}],
+                "isError": True}
+    data = payload
+    fitted, changed = _fit_json_payload(data, MAX_RESPONSE_BYTES)
+    if changed and fitted is None:
+        base = data if isinstance(data, dict) else {}
+        fitted = {
+            "error": "响应超过大小上限，请缩小查询范围或使用游标分页",
+            "code": "RESPONSE_TOO_LARGE", "truncated": True, "complete": False,
+            "truncated_reason": "response_size",
+            "snapshot_id": base.get("snapshot_id"), "status": base.get("status"),
+            "returned": 0, "items": [],
+        }
+        is_error = True
+    text = json.dumps(fitted, ensure_ascii=False, default=str)
     if len(text.encode("utf-8")) > MAX_RESPONSE_BYTES:
-        # 07 §3.3：超限截断 + next_cursor 提示
-        text = text[: MAX_RESPONSE_BYTES - 64] + f'","truncated": true, "next_cursor": "refresh-with-filters"'
-    return {"content": [{"type": "text", "text": text}], "isError": False}
+        fitted = {
+            "error": "响应超过大小上限，请缩小查询范围或使用游标分页",
+            "code": "RESPONSE_TOO_LARGE", "truncated": True, "complete": False,
+            "truncated_reason": "response_size", "returned": 0, "items": [],
+        }
+        text = json.dumps(fitted, ensure_ascii=False, default=str)
+        is_error = True
+    return {"content": [{"type": "text", "text": text}], "isError": bool(is_error)}
+
+
+_MCP_MAX_CONCURRENCY = max(1, int(os.getenv("MCP_MAX_CONCURRENCY", "8") or "8"))
+_MCP_SEMAPHORE = threading.BoundedSemaphore(_MCP_MAX_CONCURRENCY)
+
+
+class _HeaderRequest:
+    """Minimal request-like object for _auth_token inside the worker thread."""
+
+    def __init__(self, auth_header: str):
+        self.headers = {"authorization": auth_header or ""}
+
+
+def _process_rpc_request(auth_header: str, body: dict) -> Response:
+    """Run synchronous DB/traversal work in a thread pool with its own Session."""
+    method = body.get("method")
+    rpc_id = body.get("id")
+    is_notification = rpc_id is None
+    t_req = time.monotonic()
+    acquired = _MCP_SEMAPHORE.acquire(timeout=30)
+    if not acquired:
+        raise _rpc_error(ERR_RATE_LIMITED, "MCP 并发已满，请稍后重试")
+    queue_ms = int((time.monotonic() - t_req) * 1000)
+    db = None
+    try:
+        db = SessionLocal()
+        ctx = _auth_token(_HeaderRequest(auth_header), db)
+        ctx.rpc_id = rpc_id
+        auth_ms = int((time.monotonic() - t_req) * 1000) - queue_ms
+        tool_name = ""
+        tool_ms = 0
+        if method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": _tool_specs(ctx)}
+        elif method == "tools/call":
+            params = body.get("params") or {}
+            tool = params.get("name", "")
+            args = params.get("arguments", {})
+            if not isinstance(tool, str) or not tool or not isinstance(args, dict):
+                raise _rpc_error(ERR_INVALID_PARAMS, "工具名必须为字符串，arguments 必须为对象")
+            tool_name = tool
+            t_tool = time.monotonic()
+            result = _dispatch_tool(ctx, db, tool, args)
+            tool_ms = int((time.monotonic() - t_tool) * 1000)
+        elif method == "resources/list":
+            result = {"resources": _resource_specs(ctx)}
+        elif method == "resources/read":
+            uri = (body.get("params") or {}).get("uri", "")
+            result = _read_resource(ctx, db, uri)
+        elif is_notification:
+            return Response(status_code=202)
+        else:
+            raise _rpc_error(ERR_METHOD_NOT_FOUND, f"未知方法: {method}")
+        timing = result.get("timings") if isinstance(result, dict) else {}
+        if not isinstance(timing, dict):
+            timing = {}
+        if not timing and isinstance(result, dict):
+            try:
+                content = result.get("content") or []
+                if content and isinstance(content[0], dict):
+                    parsed = json.loads(content[0].get("text") or "{}")
+                    if isinstance(parsed, dict) and isinstance(parsed.get("timings"), dict):
+                        timing = parsed["timings"]
+            except Exception:  # noqa: BLE001
+                timing = {}
+        logger.info(
+            "[mcp] rpc method=%s tool=%s queue_ms=%d auth_ms=%d tool_ms=%d sql_ms=%s "
+            "traverse_ms=%s total_ms=%d limit=%d",
+            method, tool_name or "-", queue_ms, auth_ms, tool_ms,
+            timing.get("sql_ms"), timing.get("traverse_ms"),
+            int((time.monotonic() - t_req) * 1000), _MCP_MAX_CONCURRENCY,
+        )
+        return _jsonrpc_response(_rpc_result(rpc_id, result))
+    finally:
+        try:
+            if db is not None:
+                db.close()
+        finally:
+            _MCP_SEMAPHORE.release()
 
 
 @router.post("/mcp")
-async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
+async def mcp_endpoint(request: Request):
     """MCP HTTP Streamable 端点（03 §16）。
 
-    令牌校验失败仍返回 200 + JSON-RPC error（认证语义在协议层；
-    同时对未授权请求回 401 头便于客户端诊断——采用规范惯例：HTTP 401 + JSON body）。
+    同步数据库/遍历工作在独立线程的新会话中执行，避免阻塞事件循环；并发数由
+    MCP_MAX_CONCURRENCY 限制，排队/鉴权/总耗时写入日志。令牌校验失败仍返回
+    401 + JSON-RPC error。
     """
     try:
         body = await request.json()
@@ -191,8 +398,9 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
     method = body.get("method")
     rpc_id = body.get("id")
     is_notification = rpc_id is None
-
     try:
+        if "params" in body and not isinstance(body["params"], dict):
+            raise _rpc_error(ERR_INVALID_PARAMS, "params 必须为对象")
         if method == "initialize":
             result = {
                 "protocolVersion": (body.get("params") or {}).get("protocolVersion", MCP_PROTOCOL_VERSION),
@@ -200,44 +408,20 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
                 "serverInfo": SERVER_INFO,
             }
             return _jsonrpc_response(_rpc_result(rpc_id, result))
-
         if method in ("notifications/initialized", "notifications/cancelled"):
             return Response(status_code=202)
-
-        # initialize 之外的调用需要令牌
-        ctx = _auth_token(request, db)
-
-        if method == "ping":
-            return _jsonrpc_response(_rpc_result(rpc_id, {}))
-
-        if method == "tools/list":
-            return _jsonrpc_response(_rpc_result(rpc_id, {"tools": _tool_specs(ctx)}))
-
-        if method == "tools/call":
-            params = body.get("params") or {}
-            tool = params.get("name", "")
-            args = params.get("arguments") or {}
-            return _jsonrpc_response(_rpc_result(rpc_id, _dispatch_tool(ctx, db, tool, args)))
-
-        if method == "resources/list":
-            return _jsonrpc_response(_rpc_result(rpc_id, {"resources": _resource_specs(ctx)}))
-
-        if method == "resources/read":
-            uri = (body.get("params") or {}).get("uri", "")
-            return _jsonrpc_response(_rpc_result(rpc_id, _read_resource(ctx, db, uri)))
-
-        if is_notification:
-            return Response(status_code=202)
-        return _jsonrpc_response(_rpc_fail(rpc_id, ERR_METHOD_NOT_FOUND, f"未知方法: {method}"))
+        auth_header = request.headers.get("authorization", "")
+        return await run_in_threadpool(_process_rpc_request, auth_header, body)
     except _RpcError as e:
         if is_notification:
             return Response(status_code=202)
-        return _jsonrpc_response(_rpc_fail(rpc_id, e.code, e.message, e.data), status=401 if e.code == ERR_UNAUTHORIZED else 200)
-    except Exception as e:
+        return _jsonrpc_response(_rpc_fail(rpc_id, e.code, e.message, e.data),
+                                 status=401 if e.code == ERR_UNAUTHORIZED else 200)
+    except Exception:
         logger.exception("[mcp] 网关内部错误")
         if is_notification:
             return Response(status_code=202)
-        return _jsonrpc_response(_rpc_fail(rpc_id, ERR_INTERNAL, f"内部错误：{e}"))
+        return _jsonrpc_response(_rpc_fail(rpc_id, ERR_INTERNAL, "服务内部错误，请稍后重试"))
 
 
 @router.get("/mcp")
@@ -248,8 +432,16 @@ async def mcp_get():
 
 
 def _jsonrpc_response(payload: dict, status: int = 200) -> Response:
+    body = json.dumps(payload, ensure_ascii=False, default=str).encode()
+    if len(body) > MAX_RESPONSE_BYTES:
+        error = _rpc_fail(payload.get("id"), ERR_INTERNAL, "响应过大，请缩小查询范围",
+                          {"code": "RESPONSE_TOO_LARGE"})
+        body = json.dumps(error, ensure_ascii=False).encode()
+        if len(body) > MAX_RESPONSE_BYTES:
+            error["id"] = None
+            body = json.dumps(error, ensure_ascii=False).encode()
     return Response(
-        content=json.dumps(payload, ensure_ascii=False, default=str),
+        content=body,
         media_type="application/json",
         status_code=status,
     )
@@ -342,7 +534,120 @@ def _doc_graph_tool_specs() -> list[dict]:
 
 
 def _tool_specs(ctx: McpContext) -> list[dict]:
-    specs: list[dict] = [
+    from app.services.topology_query import TOOL_IMPL as _TOPOLOGY_IMPL
+
+    topology_specs = [
+        {
+            "name": "describe_concept",
+            "description": "查询概念定义：类或关系类型的含义、别名、父类、属性、定义域/值域与规模统计（只读）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "concept": {"type": "string", "description": "概念/类/关系名称或标识"},
+                },
+                "required": ["concept"],
+            },
+        },
+        {
+            "name": "resolve_objects",
+            "description": "把名称/编号解析为项目内候选对象；返回稳定 ID、类型、匹配依据、歧义与分页游标（只读）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "class_label": {"type": "string"},
+                    "include_classes": {"type": "boolean", "default": False},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                    "cursor": {"type": "string"},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "query_objects",
+            "description": "按类型/名称/属性筛选并计数对象，游标分页、不截断 JSON；属性按需返回（只读）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "class_label": {"type": "string"},
+                    "label_contains": {"type": "string"},
+                    "properties": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}},
+                    "include_classes": {"type": "boolean", "default": False},
+                    "include_properties": {"type": "boolean", "default": False},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                    "cursor": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "query_relationships",
+            "description": "只读关系检索：共同资源/共享（shared）、两点路径（paths）、邻域（neighbors）、关联对象（related）；返回统一 topology.v1 片段、方向、规则与游标（只读）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "anchor": {"type": ["string", "integer"], "description": "锚点名称或稳定 ID（与 anchor_ids/anchors 三选一）"},
+                    "anchors": {"type": "array", "items": {"type": ["string", "integer"]}, "maxItems": 6},
+                    "anchor_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 6,
+                                   "description": "结构化锚点 ID（推荐；先用 resolve_objects 获取）"},
+                    "target": {"type": ["string", "integer"]},
+                    "target_ids": {"type": "array", "items": {"type": "integer"}},
+                    "mode": {"type": "string", "enum": ["shared", "paths", "neighbors", "related"], "default": "neighbors"},
+                    "resource_type": {"type": "string", "description": "共同资源类型（shared）"},
+                    "target_type": {"type": "string", "description": "目标对象类型（旧单值参数）"},
+                    "target_types": {"type": "array", "items": {"type": "string"},
+                                     "description": "目标对象类型集合（结构化输入）"},
+                    "direction": {"type": "string", "enum": ["in", "out", "both"], "default": "both"},
+                    "predicate": {"type": "string", "description": "关系谓词标签"},
+                    "predicate_id": {"type": ["string", "integer"],
+                                     "description": "本体对象属性 ID 或谓词标签（与 predicate 等价标准输入）"},
+                    "shared_condition": {"type": ["string", "object"],
+                                         "description": "共享条件，可传字符串或 {meeting_type: 共同资源类型}"},
+                    "hops": {"type": "integer", "minimum": 1, "maximum": 12},
+                    "max_hops": {"type": "integer", "minimum": 1, "maximum": 12},
+                    "budget_ms": {"type": "integer", "minimum": 1, "maximum": 120000,
+                                  "description": "遍历时间预算（毫秒）；超预算返回 partial 与原因"},
+                    "include_candidates": {"type": "boolean", "default": True},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                    "cursor": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "get_evidence",
+            "description": "按对象/关系/文档切片定位原文证据：返回来源文件、切片、字符位置、定位器与短摘录，分页游标（只读）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object_id": {"type": ["string", "integer"]},
+                    "uri": {"type": "string"},
+                    "label": {"type": "string"},
+                    "relation_id": {"type": "integer"},
+                    "source_document_id": {"type": "integer"},
+                    "chunk_index": {"type": "integer"},
+                    "char_start": {"type": "integer"},
+                    "char_end": {"type": "integer"},
+                    "max_chars": {"type": "integer", "minimum": 80, "maximum": 2000, "default": 800},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+                    "cursor": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "explain_result",
+            "description": "解释一次问答或规则：返回输出来源、快照、查询边界、工具轨迹与规则前提；不返回模型私有推理（只读）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "history_id": {"type": "integer"},
+                    "trace_id": {"type": "string"},
+                    "rule_id": {"type": "integer"},
+                },
+            },
+        },
+    ]
+    specs: list[dict] = [*(topology_specs if _topology_tools_enabled() else []),
         {
             "name": "search_entities",
             "description": "按关键词检索项目内实体（label/别名 子串匹配），返回实体 uri/类/属性/置信度",
@@ -1019,14 +1324,49 @@ for _name in _DOC_GRAPH_TOOL_NAMES:
     _TOOL_TABLE[_name] = _make_doc_graph_handler(_name)
 
 
+def _make_topology_handler(name: str):
+    def _handler(ctx: McpContext, db: Session, args: dict) -> dict:
+        from app.services.topology_query import CursorError, TopologyQueryError, call_tool, fit_page
+
+        try:
+            payload = call_tool(name, db, ctx.project.id, args or {},
+                                user_id=ctx.user.id, token_id=ctx.token.id)
+            payload = fit_page(payload, tool=name, args=args or {}, project_id=ctx.project.id,
+                               user_id=ctx.user.id, token_id=ctx.token.id, budget=MAX_RESPONSE_BYTES,
+                               rpc_envelope=_rpc_result(getattr(ctx, "rpc_id", None), _text_content("")))
+        except CursorError as exc:
+            raise _rpc_error(ERR_INVALID_PARAMS, str(exc), {
+                "code": exc.code or "cursor_invalid",
+                "requires_requery": True,
+            })
+        except TopologyQueryError as exc:
+            if exc.code == "forbidden":
+                _audit(ctx, db, "mcp.read", name, args or {}, blocked=True)
+                raise _rpc_error(ERR_FORBIDDEN, str(exc))
+            if exc.code == "invalid":
+                raise _rpc_error(ERR_INVALID_PARAMS, str(exc))
+            _audit(ctx, db, "mcp.read", name, args or {}, blocked=True)
+            return _text_content({"error": str(exc), "code": exc.code}, is_error=True)
+        _audit(ctx, db, "mcp.read", name, args or {})
+        return _text_content(payload)
+    return _handler
+
+
+for _name in ("describe_concept", "resolve_objects", "query_objects",
+              "query_relationships", "get_evidence", "explain_result"):
+    _TOOL_TABLE[_name] = _make_topology_handler(_name)
+
+
 def _dispatch_tool(ctx: McpContext, db: Session, tool: str, args: dict) -> dict:
+    if tool in _TOPOLOGY_TOOLS and not _topology_tools_enabled():
+        raise _rpc_error(ERR_METHOD_NOT_FOUND, f"M3 只读拓扑工具已关闭: {tool}")
     if tool not in _TOOL_TABLE:
         raise _rpc_error(ERR_METHOD_NOT_FOUND, f"未知工具: {tool}")
     if tool in WRITE_TOOLS:
         if not ctx.can_write:
             _audit(ctx, db, "mcp.read", tool, args, blocked=True)
             raise _rpc_error(ERR_FORBIDDEN, "该令牌为只读（viewer），无权调用写工具")
-        if ctx.project.status == "published":
+        if ctx.project.status == "published" or ctx.project.is_published:
             _audit(ctx, db, "mcp.read", tool, args, blocked=True)
             raise _rpc_error(ERR_FORBIDDEN, "项目已发布，MCP 写操作被只读拦截（PUBLISHED_READONLY）")
     _rate_limit(ctx, tool)
@@ -1071,10 +1411,8 @@ def _read_resource(ctx: McpContext, db: Session, uri: str) -> dict:
         }]}
     if uri == "ontology://schema/info":
         ttl = ctx.project.ttl_content or ""
-        schema_result = json.loads(_t_get_ontology_schema(ctx, db, {})["content"][0]["text"])
         if not ttl:
-            # 老项目（2026-11 之前构建）只写了 graph_data，没有落 ttl_content；
-            # 不能因此直接回“尚无同步 TTL”，按当前画布即时生成并回填一次。
+            # Legacy projects may lack TTL. Reading a resource must not advance graph_version.
             gd = ctx.project.graph_data if isinstance(ctx.project.graph_data, dict) else {}
             nodes = gd.get("nodes") or []
             edges = gd.get("edges") or []
@@ -1083,18 +1421,17 @@ def _read_resource(ctx: McpContext, db: Session, uri: str) -> dict:
                     from app.api.ontology import generate_ttl_from_graph_data
 
                     ttl = generate_ttl_from_graph_data(nodes, edges) or ""
-                    if ttl:
-                        ctx.project.ttl_content = ttl
-                        db.commit()
                 except Exception as e:  # noqa: BLE001 —— 生成失败保留概要兜底
                     logger.warning(f"[mcp] schema/info 即时生成 TTL 失败 project={ctx.project.id}: {e}")
         if not ttl:
+            class_count = sum((node.get("data") or {}).get("type") in ("owl:Class", "Class")
+                              for node in nodes)
             ttl = (f"# 项目 {ctx.project.id} 的 TTL 暂不可用（画布数据存在但生成失败）；"
-                   f"TBox 概要：{schema_result['class_count']} 类")
-        return {"contents": [{"uri": uri, "mimeType": "text/turtle", "text": ttl[:MAX_RESPONSE_BYTES]}]}
+                   f"TBox 概要：{class_count} 类")
+        return {"contents": [{"uri": uri, "mimeType": "text/turtle", "text": ttl}]}
     if uri == "ontology://skill/ontology-retrieval":
         from app.services.mcp_skill import MCP_SKILL_MD
 
         return {"contents": [{"uri": uri, "mimeType": "text/markdown",
-                              "text": MCP_SKILL_MD[:MAX_RESPONSE_BYTES]}]}
+                              "text": MCP_SKILL_MD}]}
     raise _rpc_error(ERR_INVALID_PARAMS, f"未知资源: {uri}")

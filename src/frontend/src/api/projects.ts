@@ -61,22 +61,50 @@ export interface InstanceExtractionRequest {
 }
 
 export interface ProjectGraphData {
+    instance_bundle?: boolean;
+    projection?: 'index' | 'instances' | 'light' | string;
+    schema_version?: string;
+    counts?: { nodes: number; edges: number; classes?: number; instances?: number; class_nodes?: number; class_edges?: number };
+    class_counts?: Record<string, number>;
+    class_labels?: string[];
+    returned?: number;
+    has_more?: boolean;
+    next_cursor?: string | null;
+    complete?: boolean;
+    snapshot_id?: string;
+    graph_version?: number;
+    total_groups?: number;
     identity_discovery?: {
         groups: number; merged: number; duplicate_edges: number; reused: number; limited?: boolean;
         policies: Record<string, {keys: string[]; scope: string[]; context: string[]; guards: string[]}>;
         paths: string[][][];
-        decisions: { members: string[]; canonical?: string; type: string; decision: string; reason: string; conflicts: string[] }[];
+        alias_candidates?: number;
+        candidate_stats?: { field_groups?: number; alias_span_candidates?: number; nodes_with_span?: number; signature_catalog?: number };
+        decisions: {
+            members: string[]; canonical?: string; type: string; decision: string; reason: string; conflicts: string[];
+            method?: string; counterfactual?: string;
+            evidence?: {
+                model_verdict?: string; final_verdict?: string; method?: string;
+                shared_fields?: string[]; conflicting_fields?: string[];
+                source_spans?: { document_id?: number | null; chunk_no?: number | null; original_label?: string; quote_excerpt?: string }[];
+            };
+        }[];
     };
     nodes?: any[];
     edges?: any[];
     schema?: any;
     identity_map?: { objects: unknown[]; conflicts: unknown[]; missing: unknown[] };
-    identity_candidates?: { groups: unknown[] };
+    identity_candidates?: { groups: unknown[]; total_groups?: number };
     fact_audit?: {total: number; anchored: number; incompatible: number; cardinality: number; missing_endpoints: number; undeclared: number};
 }
 
 export const projectsApi = {
     // 获取我的项目列表
+    /** 当前账号可访问的项目：自有 + 被授权成员（问答等页面按权限选择）。 */
+    getAccessibleProjects: async (): Promise<ProjectData[]> => {
+        const resp = await apiClient.get('/api/projects/accessible');
+        return resp.data ?? [];
+    },
     getMyProjects: async (scope?: 'mine' | 'all'): Promise<ProjectData[]> => {
         // scope=all 仅超级管理员（username=admin）可用，返回全部项目（含归属人 owner）
         return sharedGet<ProjectData[]>('/api/projects/my', {
@@ -107,8 +135,52 @@ export const projectsApi = {
 
     // 原始 graph_data（画布 Tab 专用）：后端把库里的 JSON 文本直接回传，
     // 不走 ORM/Pydantic 反序列化；大图谱（项目 409 约 34MB）因此能快数倍。
-    getGraphData: async (projectId: number): Promise<ProjectGraphData> => {
-        const r = await apiClient.get(`/api/projects/${projectId}/graph-data`);
+    getGraphData: async (
+        projectId: number,
+        opts?: { projection?: 'light' | 'index'; signal?: AbortSignal },
+    ): Promise<ProjectGraphData> => {
+        const r = await apiClient.get(`/api/projects/${projectId}/graph-data`, {
+            params: opts?.projection ? { projection: opts.projection } : {},
+            signal: opts?.signal,
+            timeout: 120_000,
+        });
+        return (r.data || {}) as ProjectGraphData;
+    },
+    /** 首屏索引：仅类节点/类边与每类实例计数。 */
+    getGraphIndex: async (projectId: number, signal?: AbortSignal): Promise<ProjectGraphData> => {
+        const r = await apiClient.get(`/api/projects/${projectId}/graph-data`, {
+            params: { projection: 'index' }, signal,
+        });
+        return (r.data || {}) as ProjectGraphData;
+    },
+    getInstanceBundle: async (projectId: number, signal: AbortSignal) => {
+        const { data } = await apiClient.get(`/api/projects/${projectId}/graph-data`, {
+            params: { projection: 'bundle' }, signal,
+        });
+        if (data?.schema_version !== 'graph.bundle.v1' || !Array.isArray(data.nodes) || !Array.isArray(data.edges)) {
+            throw new Error('invalid_bundle');
+        }
+        return {
+            snapshot_id: data.snapshot_id,
+            nodes: data.nodes.map(([id, type, position, label, nodeType, classLabel]: any[]) =>
+                ({id, type, position, data: {label, type: nodeType, class_label: classLabel}})),
+            edges: data.edges.map(([id, source, target, type, label, relation, edgeLabel, flags]: any[]) =>
+                ({id, source, target, type, label, data: {relation, label: edgeLabel, ...flags}})),
+        };
+    },
+    /** 实例按类分批加载（稳定 ID 游标）。 */
+    getGraphInstances: async (
+        projectId: number,
+        classes: string[],
+        cursor?: string | null,
+        limit = 1000,
+        signal?: AbortSignal,
+    ): Promise<ProjectGraphData> => {
+        const r = await apiClient.get(`/api/projects/${projectId}/graph-data`, {
+            params: { projection: 'instances', classes: classes.join(','), limit,
+                ...(cursor ? { cursor } : {}) },
+            signal,
+        });
         return (r.data || {}) as ProjectGraphData;
     },
 

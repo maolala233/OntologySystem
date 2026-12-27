@@ -38,12 +38,14 @@ from app.api import (
     users,
     versions,
 )
-from app.core.config import cleanup_dir_if_exceeded, ensure_dirs, settings, start_periodic_cleanup
+from app.core.config import cleanup_dir_if_exceeded, ensure_dirs, settings, start_periodic_cleanup, validate_security_settings
 from app.core.logging import logger
 from app.data_ontology import api as data_ontology_api
 from app.infrastructure.database import SessionLocal, UploadedDocument, User, init_db
 
 logger.info("[startup] 模块导入完成，开始执行启动步骤（后续每步打印耗时）")
+validate_security_settings()
+logger.info("[startup] 安全配置校验通过（环境=%s）", str(getattr(settings, "APP_ENV", "development")))
 
 # 导入期 Neo4j 客户端已按单例建立连接（见上方 [Neo4j] 日志），这里只确认最终状态
 try:

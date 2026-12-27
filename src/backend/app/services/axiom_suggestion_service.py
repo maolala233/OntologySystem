@@ -281,6 +281,8 @@ def run_axiom_suggestions(db: Session, project_id: int,
         _gd2["axiom_scan_cache"] = {"fingerprint": cache_key, "result": result,
                                     "cached_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
         db.execute(update(Project).where(Project.id == project_id).values(graph_data=_gd2))
+        from app.services.graph_revision import bump_graph_version
+        bump_graph_version(db, project_id)
         db.commit()
     except Exception:  # noqa: BLE001
         pass

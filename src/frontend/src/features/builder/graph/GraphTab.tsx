@@ -114,19 +114,25 @@ const GraphTab: React.FC<Props> = ({ projectId, active = true, refreshSignal = 0
         return () => window.removeEventListener('beforeunload', handleBeforeUnload);
     }, [hasUnsavedChanges]);
 
+    const loadAbortRef = useRef<AbortController | null>(null);
     const load = useCallback(async () => {
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
         try {
             // graph_data 走原始 JSON 端点（大图谱 34MB 时避免 ORM 序列化）；
             // 项目详情只要 is_published，用 lean 详情，不再重复拉整份图谱。
             const [p, gd] = await Promise.all([
                 projectsApi.getProject(projectId, { lean: true }),
-                projectsApi.getGraphData(projectId),
+                projectsApi.getGraphData(projectId, { signal: controller.signal }),
             ]);
+            if (controller.signal.aborted) return;
             setGraphNodes(gd.nodes || []);
             setFusion(gd.identity_discovery);
             setGraphEdges(gd.edges || []);
             setIsPublished(!!p.is_published);
-        } catch {
+        } catch (e: any) {
+            if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
             /* 项目加载失败不阻断 */
         }
     }, [projectId]);
@@ -134,6 +140,7 @@ const GraphTab: React.FC<Props> = ({ projectId, active = true, refreshSignal = 0
     useEffect(() => {
         if (!active) return;
         load();
+        return () => loadAbortRef.current?.abort();
     }, [load, refreshKey, refreshSignal, active]);
 
     const refresh = useCallback(() => {

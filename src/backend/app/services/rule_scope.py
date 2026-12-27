@@ -32,3 +32,35 @@ def rule_label(name):
     if m:
         return f"若{m.group(1).strip()}，则{m.group(2).strip()}"
     return name.replace("蕴含", "推导")
+
+
+def declared_signatures(schema):
+    """Resolve ID-based, named and multi-valued endpoint declarations once per build."""
+    from collections import defaultdict
+    labels = {c["label"] for c in schema.get("classes") or []
+              if isinstance(c, dict) and isinstance(c.get("label"), str)}
+    aliases = {str(c["id"]): c["label"] for c in schema.get("classes") or []
+               if isinstance(c, dict) and c.get("id") and isinstance(c.get("label"), str)}
+    declarations = defaultdict(list)
+
+    def endpoints(raw):
+        values = raw if isinstance(raw, list) else [raw]
+        return frozenset(aliases.get(str(x), str(x)) for x in values if isinstance(x, (str, int))) & labels
+
+    for op in schema.get("object_properties") or []:
+        if isinstance(op, dict) and isinstance(op.get("label"), str):
+            declarations[op["label"]].append((endpoints(op.get("domain")), endpoints(op.get("range"))))
+    return labels, declarations
+
+
+def valid_implication(signature, conclusion, classes, declarations):
+    left, predicate, right = signature
+    if not all(isinstance(v, str) and v.strip() and len(v) <= 128 for v in (*signature, conclusion)):
+        return False
+    if predicate == conclusion or not preserves_endpoints(left, conclusion, right, classes):
+        return False
+
+    def matches(name):
+        return any(left in domains and right in ranges for domains, ranges in declarations.get(name, ()))
+
+    return matches(predicate) and (conclusion not in declarations or matches(conclusion))

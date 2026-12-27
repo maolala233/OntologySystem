@@ -154,9 +154,13 @@ class QAResult(BaseModel):
     failed: bool = False
     # 检索审计日志（P0）：命中实体、通道、预算、证据 ID、降级原因、生成次数、阶段耗时
     retrieval_log: dict = Field(default_factory=dict)
+    # 统一输出契约 topology.v1（流式终态/非流式/历史/MCP 共用）
+    result: dict | None = None
 
 
 class RetrievalQuery(BaseModel):
+    retrieval_snapshot: str | None = Field(default=None, exclude=True)
+    trace_id: str | None = Field(default=None, exclude=True)
     previous_scope: dict | None = Field(default=None, exclude=True)
     # 追问继承的已核验实体集合（P0.3）：跨项目/图谱版本变化/话题切换时清空
     previous_entities: list[dict] | None = Field(default=None, exclude=True)
@@ -172,6 +176,11 @@ class RetrievalQuery(BaseModel):
     qa_mode: str | None = None  # grounded | agent
     max_expansion_hops: int = 128  # 有向搜索按需逐层扩展，普通邻域仍限两跳
     knowledge_domain: str | None = None  # 向量过滤表达式（权限隔离强制 project_id）
+    # 结构化查询输入（锚点 ID、谓词、方向、目标类型、共享条件、深度、预算）；
+    # 提供时契约/检索不依赖固定中文句式。Agent 与 MCP 共用同一字段。
+    structured_spec: dict | None = Field(default=None, exclude=True)
+    # Streaming cancellation event (threading.Event or callable is_set); set by SSE watcher.
+    cancel_event: Any = Field(default=None, exclude=True)
 
 
 def resolve_qa_mode(query: RetrievalQuery) -> str:
@@ -1585,7 +1594,12 @@ def _path_rules(query, db, paths):
     by_condition = {}
     rules = db.query(OntologyRule).filter_by(project_id=query.project_id,enabled=True).order_by(OntologyRule.id).all()
     from app.services.rule_scope import preserves_endpoints
+    from app.infrastructure.database import Entity
     classes = {n["ontology_class"] for a, _, b in witnessed.values() for n in (a, b)}
+    if rules:
+        classes.update(label for label, in db.query(Entity.class_label).filter(
+            Entity.project_id == query.project_id, Entity.is_class_node.is_(False),
+            Entity.status.notin_(("merged", "rejected"))).distinct())
     classes.update(name for rule in rules for name in (rule.if_subject_class, rule.if_object_class))
     for rule in rules:
         if not preserves_endpoints(rule.if_subject_class, rule.then_predicate, rule.if_object_class, classes):
@@ -2235,7 +2249,9 @@ def _shared_answer_violation(question: str, sources, answer: str) -> str:
                 return error
     if "直接" in question and "调用" in question:
         for clause in re.split(r"[。；;！？\n]", answer or ""):
-            if "调用" not in clause or re.search(r"无|没有|未|不存在|不能|无法|不支持|间接", clause):
+            if "调用" not in clause or re.search(
+                    r"无|没有|未|不存在|不能|无法|不支持|间接|不是|并非|不代表|不构成|"
+                    r"不属于|不等于|不证明|不表示|不算|未见|未发现|0\s*条", clause):
                 continue
             if not any(s.predicate == "关联路径" and any(
                     len(d.get("edges", [])) == 1 and "调用" in d["edges"][0]["predicate"]
@@ -2262,7 +2278,12 @@ def _shared_answer_violation(question: str, sources, answer: str) -> str:
                 peers.extend(g.get("peers") or [])
             peers = list(dict.fromkeys(peers))
             confirmed = [p for g in claims.get("groups", []) if g.get("confirmed") for p in g["peers"]]
-            if confirmed and re.search(r"(?:没有|未记录|不存在|未发现|没有找到)[^。，；\n]{0,45}(?:共用|共享|共同)", text):
+            if confirmed and any(
+                re.search(r"(?:没有|未记录|不存在|未发现|没有找到)[^。，；\n]{0,45}(?:共用|共享|共同)", clause)
+                and not (re.search(r"(?:其他|其它|更多|其余|此外|额外)", clause)
+                         and not any(peer in clause for peer in confirmed))
+                for clause in re.split(r"[。，；\n]", text)
+            ):
                 return "已有共同对象的事实，不能否定共同关系。请按原文端点类型列出：" + "、".join(confirmed[:10])
             if confirmed and len(confirmed) <= 8 and any(p not in text for p in confirmed):
                 return "请列出已核验的全部目标对象：" + "、".join(confirmed)
@@ -2290,6 +2311,8 @@ def _shared_answer_violation(question: str, sources, answer: str) -> str:
         return "共享结论须引用相应的共享路径证据。"
     for clause in re.split(r"[。；;！!？?\n]", text):
         if "直接" not in clause or not re.search(r"调用|连接|关联|关系|依赖|链路", clause):
+            continue
+        if re.search(r"规则|前提|推导|推出|若.{0,20}则", clause):
             continue
         if re.search(r"没有|无|未|不存在|0\s*条|零|不能|无法|不是|并非|而非|非原文|非直接|不算|不应|不属于|不代表|不表示|不构成|不说明|不意味|不证明|候选|仅(?:表示|为|是|有)", clause):
             continue
@@ -2597,13 +2620,13 @@ def query_with_reasoning(query: RetrievalQuery, db: Session | None = None,
     mode = resolve_qa_mode(query)
     if mode == "agent" and query.use_graph:
         from app.services.graph_agent import run_agent
-        try:
-            result = run_agent(query, db, llm, instructions=system_prompt)
-            if result is not None and (result.answer or result.sources) and not result.failed:
-                return result
-            logger.warning("[retrieval] graph_agent 无有效产出，回退接地检索")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[retrieval] graph_agent 失败，回退接地检索：{e}")
+        # Standalone callers can supply a retrieval adapter without a project DB.
+        if db is None:
+            return _grounded_fallback(query, db, llm, system_prompt=system_prompt,
+                                      temperature=temperature)
+        # Preserve the same terminal state as SSE, including failed attempts.
+        # Retrying via a different retrieval policy loses the request and rule scope.
+        return run_agent(query, db, llm, instructions=system_prompt)
     if mode == "grounded":
         from app.services.grounded_qa import answer as _grounded_answer
         return _grounded_answer(query, db, llm, system_prompt=system_prompt,
@@ -2774,15 +2797,8 @@ def iter_answer(query: RetrievalQuery, db: Session | None = None,
     mode = resolve_qa_mode(query)
     if mode == "agent" and query.use_graph:
         from app.services.graph_agent import iter_agent
-        produced = False
-        try:
-            for item in iter_agent(query, db, llm):
-                produced = True
-                yield item
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[retrieval] graph_agent 流式失败，回退接地检索：{e}")
-        if produced:
-            return
+        yield from iter_agent(query, db, llm)
+        return
     from app.services.grounded_qa import iter_answer as _iter_grounded
     yield from _iter_grounded(query, db, llm)
 

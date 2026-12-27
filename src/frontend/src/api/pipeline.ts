@@ -8,7 +8,20 @@ import { authAPI } from './auth';
 export type PipelineStageKey = 'parse' | 'schema' | 'instances' | 'resolution'
     | 'conflicts' | 'selfcheck' | 'axioms' | 'adjudicate';
 
+export interface BuildDecisions {
+    total: number;
+    models: number;
+    legacy: boolean;
+    items: {
+        id: number; kind: string; subject: string; outcome: string; reason: string;
+        actor: 'model' | 'rule'; model?: string; at?: string; stage?: string;
+        details?: [string, string][];
+    }[];
+}
+
 export interface PipelineStageState {
+    same_type_predicates?: number;
+    identity_summary?: {groups: number; merged_groups: number; different: number; pending: number; missing_evidence: number; model_decisions?: number};
     key: PipelineStageKey;
     label: string;
     status: 'pending' | 'running' | 'done' | 'skipped' | 'failed' | 'cancelled';
@@ -32,11 +45,21 @@ export interface PipelineSubStep {
     detail_available?: boolean;
 }
 
-export interface PipelineReviews {
+export interface PipelineReviewScope {
     pending_by_priority: Record<string, number>;
     pending_total: number;
     need_human: number;
     auto_handled: number;
+    baseline_id?: number | null;
+    task_id?: string | null;
+}
+
+export interface PipelineReviews extends PipelineReviewScope {
+    scope?: 'project';
+    project?: PipelineReviewScope;
+    current?: PipelineReviewScope | null;
+    review_baseline_id?: number | null;
+    task_id?: string | null;
 }
 
 export type BuildDepth = 'fast' | 'standard' | 'deep';
@@ -271,6 +294,7 @@ export interface StepDetailItem {
 }
 
 export interface StepDetails {
+    notice?: string | null;
     title: string;
     total: number;
     items: StepDetailItem[];
@@ -363,6 +387,11 @@ export const pipelineApi = {
     },
 
     /** 取消：普通构建返回 stopping=true（进入「停止中」，等 worker 退出后才落 cancelled）；定时构建返回 kind=scheduled */
+    decisions: async (projectId: number, taskId: string, stage: string, page: number): Promise<BuildDecisions> =>
+        (await apiClient.get(`/api/projects/${projectId}/pipeline/decisions`, {
+            params: { task_id: taskId, stage, page },
+        })).data,
+
     cancel: async (projectId: number): Promise<{ cancelled: boolean; kind?: string; task_id?: string; stopping?: boolean }> => {
         const response = await apiClient.post(`/api/projects/${projectId}/pipeline/cancel`);
         return response.data;

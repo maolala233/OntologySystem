@@ -75,6 +75,8 @@ interface QaTurn {
     structuredProgress?: { steps: QaStep[]; elapsedMs: number };
     /** 这一轮提问发起的时刻（停止时算耗时用） */
     startedAt?: number;
+    /** 历史回放时保存快照与当前快照不同：明确标注历史版本 */
+    historicalSnapshot?: { saved?: string | null; current?: string | null } | null;
 }
 
 /** 答案卡「涉及实体」：从图谱引用里确定性地收业务实体（不让模型编），
@@ -192,6 +194,7 @@ export default function QaPage() {
     const structModeTouchedRef = useRef(false);
     // 引用角标按「第几轮 + 第几条」定位：溯源卡 id 跨轮次不能重复
     const [highlightSource, setHighlightSource] = useState<{ turn: number; n: number } | null>(null);
+    const [nodeFocus, setNodeFocus] = useState<{ turn: number; name: string } | null>(null);
     const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const abortRef = useRef<AbortController | null>(null);
     // 本次「一问」的序号（2026-12-11）：停止生成后旧的流/轮询还在跑，回调会打到
@@ -273,7 +276,7 @@ export default function QaPage() {
                 // 问答读取项目内的图谱/对话数据，后端按项目成员权限校验（require_project_role viewer），
                 // 公共资产只读、非成员访问会 403「无该项目访问权限」——因此这里只列自己的项目，
                 // 不再把已发布公共体混进选项（选了也进不去）。2026-11-11
-                const list = await projectsApi.getMyProjects();
+                const list = await projectsApi.getAccessibleProjects();
                 setProjects(list);
                 // ?projectId= 直达（项目详情页「去问答」带参）> localStorage 记忆 > 第一个
                 const fromUrl = Number(new URLSearchParams(location.search).get('projectId'));
@@ -488,12 +491,17 @@ export default function QaPage() {
                     latency_ms: m.latency_ms ?? 0,
                     history_id: m.id,
                     quality: m.quality,
+                    result: m.result ?? null,
                 },
                 streaming: false,
                 // R45：被用户停止的轮次在回放时也标出来，不然只有半句话看不出发生过什么
                 stopped: m.status === 'stopped',
                 // R46：结构化问答回看时把整包结果带上，答案卡（过程 → SQL → 结果表）原样还原
                 structured: m.structured ?? legacyStructured(m),
+                historicalSnapshot: m.is_historical ? {
+                    saved: m.snapshot_id ?? m.result?.snapshot_id ?? null,
+                    current: m.current_snapshot_id ?? null,
+                } : null,
             })));
         } catch (e) {
             notifyError(e, '加载对话失败');
@@ -725,7 +733,7 @@ export default function QaPage() {
                             flushTimerRef.current = null;
                         }
                         patch(cur => ({
-                            ...cur, done, streaming: false,
+                            ...cur, done, trace: done.retrieval_trace?.length ? done.retrieval_trace : cur.trace, streaming: false,
                             answer: done.answer || (cur.answer + pending),
                         }));
                         loadConversations(projectId);
@@ -1365,11 +1373,50 @@ export default function QaPage() {
                                                     <div className={turn.answer
                                                         ? `${(turn.trace?.length || meta?.retrieval_trace?.length) ? 'mt-3 ' : ''}pb-3 leading-7 text-slate-900`
                                                         : ''}>
+                                                        {turn.historicalSnapshot && (
+                                                            <div className="mb-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                                                                {turn.historicalSnapshot.saved?.startsWith('snap-')
+                                                                    ? '此回答生成后图谱已更新。'
+                                                                    : '旧版回答未保存可比对的图谱版本。'}
+                                                                如需当前结论，请重新提问。
+                                                            </div>
+                                                        )}
                                                         {meta?.quality === 'fallback' && <div className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
                                                             证据摘要 · 请结合原始引用查看。
                                                         </div>}
+                                                        {meta?.result && meta.result.status !== 'ok' && (
+                                                            <div className={`mb-2 rounded-md px-3 py-2 text-xs ${meta.result.status === 'partial' ? 'bg-amber-50 text-amber-900' : 'bg-slate-50 text-slate-700'}`}>
+                                                                {meta.result.status === 'partial'
+                                                                    ? `部分结果：已见 ${meta.result.targets?.length ?? 0} / 共 ${meta.result.total ?? '未知'} 项${meta.result.truncated_reason ? `（${meta.result.truncated_reason}）` : ''}，检索在预算内未覆盖全部范围。`
+                                                                    : meta.result.status === 'ambiguous'
+                                                                        ? '对象存在多个候选，当前回答仅基于可确认范围；请补充作用域或选择具体对象后重试。'
+                                                                        : meta.result.status === 'object_not_found'
+                                                                            ? '未在当前授权图谱中定位到所问对象，未猜测或引用其他项目内容。'
+                                                                            : meta.result.status === 'no_match_in_scope'
+                                                                                ? '已在当前范围内完成检索，未找到符合条件的匹配。'
+                                                                                : meta.result.status === 'unavailable'
+                                                                                    ? '模型服务暂不可用，以下仅展示已核验的检索证据。'
+                                                                                    : meta.result.status === 'forbidden'
+                                                                                        ? '无该范围访问权限。'
+                                                                                        : `结果状态：${meta.result.status}`}
+                                                            </div>
+                                                        )}
+                                                        {!!meta?.result?.inferences?.length && (
+                                                            <div className="mb-2 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900">
+                                                                <div className="mb-1 font-medium">规则推导（非原始事实）</div>
+                                                                {meta.result.inferences.map((inf, ii) => (
+                                                                    <div key={ii} className="leading-5">
+                                                                        {inf.rule || `规则 #${inf.rule_id ?? ''}`}
+                                                                        {inf.conclusion?.predicate ? ` → ${inf.conclusion.predicate}` : ''}
+                                                                        {inf.conclusion?.src || inf.conclusion?.dst
+                                                                            ? `：${inf.conclusion.src || ''} → ${inf.conclusion.dst || ''}` : ''}
+                                                                        {inf.premise_ids?.length ? `（前提 ${inf.premise_ids.length} 条）` : ''}
+                                                                    </div>
+                                                                ))}
+                                                            </div>
+                                                        )}
                                                         {turn.structured ? (
-                                                            <StructuredAnswerCard data={turn.structured} />
+                                                            <StructuredAnswerCard data={turn.structured} contract={turn.done?.result} />
                                                         ) : turn.structuredProgress ? (
                                                             /* 结构化链路还在跑：把已完成的步骤和耗时摆出来，
                                                                否则一次 30 秒只有一个转圈，看着像卡死 */
@@ -1482,7 +1529,11 @@ export default function QaPage() {
                                                 {turn.sourcesOpen && (
                                                 <div className="mt-3 space-y-3 rounded-xl bg-slate-50 p-2">
                                         {hasTopology && (
-                                            <ConnectionMaps sources={turn.sources} cited={scopeDocument ? cited : undefined} onQuery={value => {
+                                            <ConnectionMaps sources={turn.sources} cited={scopeDocument ? cited : undefined}
+                                                focusRef={highlightSource?.turn === i ? highlightSource.n : undefined}
+                                                focusNode={nodeFocus?.turn === i ? nodeFocus.name : undefined}
+                                                onLocateSource={(ref) => handleCite(i, ref)}
+                                                onQuery={value => {
                                                 setQuestion(value);
                                                 requestAnimationFrame(() => inputRef.current?.focus());
                                             }} />
@@ -1494,6 +1545,7 @@ export default function QaPage() {
                                                                 source={s}
                                                                 projectId={projectId ?? undefined}
                                                                 highlighted={highlightSource?.turn === i && highlightSource.n === k + 1}
+                                                                onLocateNode={(name) => setNodeFocus({ turn: i, name })}
                                                             />
                                                         </div>
                                                     ))}

@@ -664,6 +664,11 @@ def process_files(file_list: Union[List, str], vl_enabled: bool = False) -> str:
                 file_content = "\n".join(ppt_text)
                 logger.info(f"[文件解析] [{idx+1}/{len(files)}] PPTX 文本提取完成，耗时={time.time()-pptx_start_time:.2f}s, 内容长度={len(file_content)} 字符")
 
+            elif fname_lower.endswith(".csv"):
+                from app.adapters.parsing import _parse_csv
+
+                with open(fname, "rb") as source:
+                    file_content = _parse_csv(source.read())
             elif "excel" in mime_type or "spreadsheet" in mime_type or fname_lower.endswith((".xlsx", ".xls")):
                 logger.info(f"[文件解析] [{idx+1}/{len(files)}] 识别为 Excel 文件，开始提取文本...")
                 excel_start_time = time.time()
@@ -674,7 +679,7 @@ def process_files(file_list: Union[List, str], vl_enabled: bool = False) -> str:
                     logger.warning(f"Excel 解析出错 ({base_name}): {str(e)}")
                     file_content = ""
             
-            elif "text" in mime_type or fname_lower.endswith((".txt", ".md", ".csv")):
+            elif "text" in mime_type or fname_lower.endswith((".txt", ".md")):
                 with open(fname, "r", encoding="utf-8", errors="ignore") as fo:
                     file_content = fo.read()
             

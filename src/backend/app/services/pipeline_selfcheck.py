@@ -125,7 +125,7 @@ def _apply_action(schema: dict, act: dict) -> Optional[str]:
 
         def _map(p) -> str:
             p = str(p or "")
-            return redirect if (p == label and redirect) else p
+            return (redirect or "") if p == label else p
 
         for x in schema["classes"]:
             x_label = str(x.get("label") or "")
@@ -140,7 +140,7 @@ def _apply_action(schema: dict, act: dict) -> Optional[str]:
                     x.pop(field, None)
             for field in ("parent", "sub_class_of"):
                 if str(x.get(field) or "") == label:
-                    if redirect:
+                    if redirect and redirect != x_label:
                         x[field] = redirect
                     else:
                         x.pop(field, None)
@@ -153,10 +153,13 @@ def _apply_action(schema: dict, act: dict) -> Optional[str]:
                         op[side] = redirect
                     else:
                         op.pop(side, None)
-            for restr in (op.get("cardinality_restrictions") or []):
-                if isinstance(restr, dict) and str(restr.get("class") or "") == label \
-                        and redirect:
-                    restr["class"] = redirect
+            restrictions = op.get("cardinality_restrictions") or []
+            for restr in list(restrictions):
+                if isinstance(restr, dict) and str(restr.get("class") or "") == label:
+                    if redirect:
+                        restr["class"] = redirect
+                    else:
+                        restrictions.remove(restr)
         return True
 
     if action == "remove_class":

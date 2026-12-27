@@ -49,10 +49,13 @@ def entity_scope(sources):
     return out or None
 
 
-def previous_scope(question, sources):
+def previous_scope(question, sources, prev_question=""):
     if not DETAIL.search(question) or NEW_TASK.search(question):
         return None
-    for source in sources or []:
+    ordered = list(sources or [])
+    if re.search(r"共用|共享|共同|共有|交集|重合|横向|跨系统", prev_question or ""):
+        ordered.sort(key=lambda s: 0 if isinstance(s, dict) and s.get("predicate") == "共享资源候选" else 1)
+    for source in ordered:
         data = source.get("topology") if isinstance(source, dict) else None
         if not isinstance(data, dict) or data.get("mode") not in ("peers", "pair", "neighborhood"):
             continue
@@ -124,7 +127,9 @@ def recheck(state):
     data = obs.sources[0].topology
     current = {tuple(r["nodes"]) for r in data["routes"]}
     previous = {tuple(ids) for ids in scope["paths"] if ids and ids[-1] in targets}
-    if scope["partial"] or previous != current:
+    # Additional routes discovered by the broader follow-up query do not make
+    # the previous verified route set incomplete; only missing routes do.
+    if scope["partial"] or not previous.issubset(current):
         data["partial"] = True
     return obs
 
@@ -149,6 +154,12 @@ def path_digest(data, ref, *, limit=12):
     for r in data["routes"]:
         groups.setdefault(r["target"], []).append(r)
     limited = data.get("partial") or data.get("truncated") or len(groups) > limit
+    if not limited and len(data["routes"]) <= 8 and not data["candidate_only"]:
+        # Record all short alternatives. Sampling one route makes the generator
+        # incorrectly infer that the other paths have no evidence.
+        rows = [f"- {route_text(data, route, names)} [{ref}]" for route in data["routes"]]
+        if sum(map(len, rows)) < 3000 and all(None not in r["edges"] for r in data["routes"]):
+            return "\n".join(rows)
     scope = "仅展示本次核实的部分路径" if limited else "按对端各展示一条代表路径"
     lines = [
         f"「{names[data['anchor']]}」本次核实了 {len(groups)} 个对端、{len(data['routes'])} 条路径，{scope} [{ref}]。"

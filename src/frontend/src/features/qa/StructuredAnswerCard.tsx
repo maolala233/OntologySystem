@@ -10,6 +10,7 @@ import {
     TableOutlined,
 } from '@ant-design/icons';
 import type { QaAnswer, QaStep } from '../../api/dataOntology';
+import type { TopologyContract } from '../../api/qa';
 
 /**
  * 结构化数据本体问答的答案卡（对齐 auto-ontology 的输出形态）：
@@ -30,7 +31,7 @@ const fmtMs = (ms: number) => {
     return s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`;
 };
 
-const StructuredAnswerCard: React.FC<{ data: QaAnswer }> = ({ data }) => {
+const StructuredAnswerCard: React.FC<{ data: QaAnswer; contract?: TopologyContract | null }> = ({ data, contract }) => {
     // 默认展开：出结果后「过程 + SQL」都要直接看得见（2026-12-11 用户反馈：
     // SQL 收在一行 `> SQL` 里、步骤又不带耗时，看着像"过程和 SQL 都没了"）
     const [sqlOpen, setSqlOpen] = useState(true);
@@ -205,6 +206,8 @@ const StructuredAnswerCard: React.FC<{ data: QaAnswer }> = ({ data }) => {
                 <Tag color="geekblue">结构化数据</Tag>
                 {data.dialect ? <Tag>{data.dialect}</Tag> : null}
                 {data.language ? <Tag>{data.language === 'zh' ? '中文作答' : 'English'}</Tag> : null}
+                {contract?.status && contract.status !== 'ok' ? <Tag color="orange">{contract.status}</Tag> : null}
+                {contract?.snapshot_id ? <span className="text-[11px] text-[#8A94AB]">快照 {contract.snapshot_id}</span> : null}
             </div>
         </div>
     );

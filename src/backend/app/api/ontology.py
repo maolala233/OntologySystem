@@ -166,6 +166,30 @@ def get_my_projects(scope: str = "mine", current_user: User = Depends(get_curren
     return _build_project_list_items(db, rows)
 
 
+@router.get("/accessible", response_model=list[ProjectBrief])
+def get_accessible_projects(current_user: User = Depends(get_current_user),
+                            db: Session = Depends(get_db)):
+    """当前用户可访问的项目（自己拥有的 + 被授权成员的项目），供问答等页面按当前权限选择。
+
+    与 /my 不同：/my 仅返回 owner 项目；普通成员此前无法在问答页选择被授权的项目。
+    已发布项目的公共只读访问不混入个人列表，避免把全站公共资产塞进下拉。
+    """
+    from sqlalchemy.orm import load_only
+
+    owned_ids = {int(x[0]) for x in db.query(Project.id).filter(
+        Project.owner_id == current_user.id).all()}
+    member_ids = {int(x[0]) for x in db.query(ProjectMember.project_id).filter(
+        ProjectMember.user_id == current_user.id).all()}
+    ids = sorted(owned_ids | member_ids)
+    if not ids:
+        return []
+    rows = (db.query(Project).options(load_only(
+                Project.id, Project.name, Project.description, Project.owner_id,
+                Project.domain_id, Project.is_published, Project.created_at, Project.updated_at))
+            .filter(Project.id.in_(ids)).order_by(Project.id).all())
+    return _build_project_list_items(db, rows)
+
+
 # 获取我的项目列表（分页）
 # 排序字段白名单：只允许数据库真实列，避免把前端参数拼进 SQL
 _PROJECT_SORT_COLUMNS = {
@@ -394,6 +418,13 @@ def get_project(project_id: int, lean: bool = Query(False),
                 current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from sqlalchemy.orm import defer, joinedload
 
+    # 先做存在性与权限校验（仅取窄列），避免未授权请求把超大 graph_data
+    # 整行读进 Python（项目 411 的 34MB JSON 曾被未授权请求加载耗时 39s）。
+    exists = db.query(Project.id).filter(Project.id == project_id).first()
+    if not exists:
+        raise HTTPException(status_code=404, detail="Project not found")
+    from app.core.deps import require_project_role
+    require_project_role(project_id, "viewer", current_user, db)  # R11：超管直通/成员/owner/已发布公开
     # 使用 joinedload 预加载 domain 和 owner 信息
     q = db.query(Project).options(
         joinedload(Project.domain),
@@ -404,11 +435,8 @@ def get_project(project_id: int, lean: bool = Query(False),
         # （单项目可达数十 MB，2026-12-14 项目 409 实测 lean 也要 1.9s）。
         q = q.options(defer(Project.graph_data), defer(Project.ttl_content))
     project = q.filter(Project.id == project_id).first()
-
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    from app.core.deps import require_project_role
-    require_project_role(project_id, "viewer", current_user, db)  # R11：超管直通/成员/owner/已发布公开
     # 状态机与列表同口径（DB 的 status 列是旧字段常驻 draft——详情页头部
     # 状态标签必须按发布/管线/骨架实况计算，2026-11-05）
     from app.schemas.ontology import ProjectListItem
@@ -475,8 +503,518 @@ def get_project(project_id: int, lean: bool = Query(False),
     return item
 
 
+def _light_graph_payload(gd: dict) -> dict:
+    """Versioned lightweight projection: IDs/labels/types/edges only.
+
+    Node properties, evidence quotes, locators and axiom details stay on the
+    full endpoint / detail APIs and are loaded on demand.
+    """
+    nodes = []
+    for n in gd.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        d = n.get("data") if isinstance(n.get("data"), dict) else {}
+        nodes.append({
+            "id": n.get("id"),
+            "type": n.get("type") or "default",
+            "position": n.get("position") or {"x": 0, "y": 0},
+            "data": {
+                "label": str(d.get("label") or ""),
+                "type": d.get("type") or ("Class" if d.get("class_label") is None else "owl:NamedIndividual"),
+                "class_label": d.get("class_label"),
+            },
+        })
+    edges = []
+    for e in gd.get("edges") or []:
+        if not isinstance(e, dict):
+            continue
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        rel = d.get("relation") or d.get("label") or e.get("label") or ""
+        edges.append({
+            "id": e.get("id"),
+            "source": e.get("source"),
+            "target": e.get("target"),
+            "type": e.get("type") or "smoothstep",
+            "label": e.get("label") or rel,
+            "data": {"relation": rel, "label": d.get("label") or rel,
+                     **{k: d[k] for k in ("inferred", "confidence", "archived") if d.get(k) is not None}},
+        })
+    out = {
+        "projection": "light",
+        "schema_version": "graph.v2",
+        "nodes": nodes,
+        "edges": edges,
+        "schema": {"classes_total": len((gd.get("schema") or {}).get("classes") or [])},
+        "counts": {"nodes": len(nodes), "edges": len(edges)},
+    }
+    for key in ("fact_audit", "identity_discovery", "build_report", "identity_map"):
+        if key in gd:
+            out[key] = gd.get(key)
+    if isinstance(gd.get("identity_candidates"), dict):
+        groups = gd["identity_candidates"].get("groups") or []
+        out["identity_candidates"] = {"groups": groups[:50], "total_groups": len(groups)}
+    return out
+
+
+def _light_graph_from_sql(db: Session, project_id: int) -> dict | None:
+    """MySQL JSON_TABLE projection: extract only ID/label/type/edge columns in DB."""
+    from sqlalchemy import text as sa_text
+
+    try:
+        nodes_rows = db.execute(sa_text("""
+            SELECT jt.id, jt.type, jt.position, jt.data_type, jt.label, jt.class_label
+            FROM projects p,
+            JSON_TABLE(p.graph_data, '$.nodes[*]' COLUMNS (
+                id VARCHAR(1024) PATH '$.id',
+                type VARCHAR(128) PATH '$.type',
+                position JSON PATH '$.position',
+                data_type VARCHAR(128) PATH '$.data.type',
+                label VARCHAR(1024) PATH '$.data.label',
+                class_label VARCHAR(512) PATH '$.data.class_label'
+            )) AS jt
+            WHERE p.id = :pid
+        """), {"pid": project_id}).all()
+        edge_rows = db.execute(sa_text("""
+            SELECT jt.id, jt.source, jt.target, jt.type, jt.label, jt.relation, jt.data_label, jt.inferred, jt.confidence, jt.archived
+            FROM projects p,
+            JSON_TABLE(p.graph_data, '$.edges[*]' COLUMNS (
+                id VARCHAR(1024) PATH '$.id',
+                source VARCHAR(2048) PATH '$.source',
+                target VARCHAR(2048) PATH '$.target',
+                type VARCHAR(128) PATH '$.type',
+                label VARCHAR(1024) PATH '$.label',
+                relation VARCHAR(1024) PATH '$.data.relation',
+                data_label VARCHAR(1024) PATH '$.data.label',
+                inferred INT PATH '$.data.inferred',
+                confidence DOUBLE PATH '$.data.confidence',
+                archived INT PATH '$.data.archived'
+            )) AS jt
+            WHERE p.id = :pid
+        """), {"pid": project_id}).all()
+        meta = db.execute(sa_text("""
+            SELECT
+                JSON_EXTRACT(graph_data, '$.fact_audit'),
+                JSON_EXTRACT(graph_data, '$.identity_discovery'),
+                JSON_EXTRACT(graph_data, '$.build_report'),
+                JSON_EXTRACT(graph_data, '$.identity_map'),
+                JSON_LENGTH(graph_data, '$.schema.classes'),
+                JSON_LENGTH(graph_data, '$.identity_candidates.groups')
+            FROM projects WHERE id = :pid
+        """), {"pid": project_id}).first()
+    except Exception:  # noqa: BLE001 —— 方言不支持 JSON_TABLE 时回退 Python 投影
+        return None
+
+    def _loads(v):
+        if isinstance(v, (bytes, bytearray)):
+            v = v.decode()
+        if isinstance(v, str) and v:
+            try:
+                return json.loads(v)
+            except Exception:  # noqa: BLE001
+                return None
+        return v
+
+    nodes = []
+    for nid, ntype, pos, dtype, label, cls in nodes_rows:
+        pobj = _loads(pos)
+        if not isinstance(pobj, dict):
+            pobj = {"x": 0, "y": 0}
+        nodes.append({
+            "id": nid, "type": ntype or "default", "position": pobj,
+            "data": {
+                "label": str(label or ""),
+                "type": dtype or ("Class" if cls is None else "owl:NamedIndividual"),
+                "class_label": cls,
+            },
+        })
+    edges = []
+    for eid, source, target, etype, label, relation, dlabel, inferred, confidence, archived in edge_rows:
+        rel = relation or dlabel or label or ""
+        edges.append({
+            "id": eid, "source": source, "target": target,
+            "type": etype or "smoothstep",
+            "label": label or rel,
+            "data": {"relation": rel, "label": dlabel or rel,
+                     **({"inferred": bool(inferred)} if inferred is not None else {}),
+                     **({"archived": bool(archived)} if archived is not None else {}),
+                     **({"confidence": confidence} if confidence is not None else {})},
+        })
+    out = {
+        "projection": "light", "schema_version": "graph.v2",
+        "nodes": nodes, "edges": edges,
+        "schema": {"classes_total": int(meta[4] or 0) if meta else 0},
+        "counts": {"nodes": len(nodes), "edges": len(edges)},
+    }
+    if meta:
+        for key, val in (("fact_audit", meta[0]), ("identity_discovery", meta[1]),
+                         ("build_report", meta[2]), ("identity_map", meta[3])):
+            parsed = _loads(val)
+            if parsed is not None:
+                out[key] = parsed
+        groups_count = int(meta[5] or 0) if meta[5] is not None else 0
+        out["identity_candidates"] = {"groups": [], "total_groups": groups_count}
+    return out
+
+
+def _graph_meta_payload(db: Session, project_id: int) -> dict | None:
+    from sqlalchemy import text as sa_text
+
+    row = db.execute(sa_text("""
+        SELECT graph_version, JSON_LENGTH(graph_data, '$.nodes'),
+               JSON_LENGTH(graph_data, '$.edges'),
+               JSON_LENGTH(graph_data, '$.schema.classes'),
+               JSON_EXTRACT(graph_data, '$.schema.classes'),
+               JSON_EXTRACT(graph_data, '$.fact_audit'),
+               JSON_EXTRACT(graph_data, '$.identity_discovery'),
+               JSON_EXTRACT(graph_data, '$.build_report'),
+               JSON_EXTRACT(graph_data, '$.identity_map'),
+               JSON_LENGTH(graph_data, '$.identity_candidates.groups')
+        FROM projects WHERE id = :pid
+    """), {"pid": project_id}).first()
+    if row is None:
+        return None
+
+    def loads(v):
+        if isinstance(v, (bytes, bytearray)):
+            v = v.decode()
+        if isinstance(v, str) and v:
+            try:
+                return json.loads(v)
+            except Exception:  # noqa: BLE001
+                return None
+        return v
+
+    classes = loads(row[4]) or []
+    if not isinstance(classes, list):
+        classes = []
+    out = {
+        "graph_version": int(row[0] or 1),
+        "counts": {"nodes": int(row[1] or 0), "edges": int(row[2] or 0),
+                   "classes": int(row[3] or 0)},
+        "schema": {"classes_total": len(classes),
+                   "classes": [c for c in classes if isinstance(c, dict)][:500]},
+    }
+    for key, val in (("fact_audit", row[5]), ("identity_discovery", row[6]),
+                     ("build_report", row[7]), ("identity_map", row[8])):
+        parsed = loads(val)
+        if parsed is not None:
+            out[key] = parsed
+    out["identity_candidates"] = {"groups": [], "total_groups": int(row[9] or 0)}
+    out["snapshot_id"] = f"graph-{project_id}-v{out['graph_version']}"
+    return out
+
+
+_GRAPH_PROJECTION_CACHE: dict = {}
+_GRAPH_PROJECTION_LOCK = None
+_GRAPH_PROJECTION_MAX = 2
+
+
+def _graph_projection_lock():
+    global _GRAPH_PROJECTION_LOCK
+    if _GRAPH_PROJECTION_LOCK is None:
+        import threading
+        _GRAPH_PROJECTION_LOCK = threading.Lock()
+    return _GRAPH_PROJECTION_LOCK
+
+
+def _compact_graph_node(n: dict) -> dict | None:
+    if not isinstance(n, dict) or n.get("id") is None:
+        return None
+    d = n.get("data") if isinstance(n.get("data"), dict) else {}
+    ntype = d.get("type") or ("Class" if d.get("class_label") is None and not d.get("label") is None and n.get("type") == "custom" else None)
+    dtype = d.get("type") or ("owl:NamedIndividual" if d.get("class_label") is not None else "Class")
+    pos = n.get("position") if isinstance(n.get("position"), dict) else {"x": 0, "y": 0}
+    return {
+        "id": n.get("id"), "type": n.get("type") or "default", "position": pos,
+        "data": {"label": str(d.get("label") or ""), "type": dtype, "class_label": d.get("class_label")},
+    }
+
+
+def _compact_graph_edge(e: dict) -> dict | None:
+    if not isinstance(e, dict) or e.get("source") is None or e.get("target") is None:
+        return None
+    d = e.get("data") if isinstance(e.get("data"), dict) else {}
+    rel = d.get("relation") or d.get("label") or e.get("label") or ""
+    return {
+        "id": e.get("id") if e.get("id") is not None else f"edge:{e.get('source')}:{rel}:{e.get('target')}",
+        "source": e.get("source"), "target": e.get("target"),
+        "type": e.get("type") or "smoothstep", "label": e.get("label") or rel,
+        "data": {"relation": rel, "label": d.get("label") or rel,
+                 **({k: d[k] for k in ("inferred", "confidence", "archived") if d.get(k) is not None})},
+    }
+
+
+def _graph_projection(db: Session, project_id: int) -> dict | None:
+    """Bounded per-version lightweight projection (authoritative graph_data, all IDs/flags kept)."""
+    from sqlalchemy import text as sa_text
+    version_row = db.execute(sa_text(
+        "SELECT graph_version, status, is_published FROM projects WHERE id = :pid"
+    ), {"pid": project_id}).first()
+    if version_row is None:
+        return None
+    version = int(version_row[0] or 1)
+    from app.services.graph_revision import can_share_graph_cache
+    shared = can_share_graph_cache(db)
+    key = (int(project_id), version, db.get_bind().engine)
+    with _graph_projection_lock():
+        hit = _GRAPH_PROJECTION_CACHE.get(key) if shared else None
+    if hit is not None:
+        return hit
+    raw = db.execute(sa_text("SELECT graph_data FROM projects WHERE id = :pid"),
+                     {"pid": project_id}).scalar()
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode()
+    if isinstance(raw, str) and raw:
+        try:
+            gd = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            gd = {}
+    elif isinstance(raw, dict):
+        gd = raw
+    else:
+        gd = {}
+    if not isinstance(gd, dict):
+        gd = {}
+    class_types = {"owl:Class", "Class"}
+    nodes, edges = [], []
+    class_nodes, class_edges, instances = [], [], []
+    class_counts: dict[str, int] = {}
+    class_ids = set()
+    for n in gd.get("nodes") or []:
+        c = _compact_graph_node(n)
+        if c is None:
+            continue
+        nodes.append(c)
+        if (c["data"].get("type") in class_types):
+            class_ids.add(str(c["id"]))
+            class_nodes.append(c)
+        else:
+            instances.append(c)
+            label = str(c["data"].get("class_label") or "")
+            if label:
+                class_counts[label] = class_counts.get(label, 0) + 1
+    adjacency: dict[str, list[dict]] = {}
+    for e in gd.get("edges") or []:
+        c = _compact_graph_edge(e)
+        if c is None:
+            continue
+        edges.append(c)
+        if str(c["source"]) in class_ids and str(c["target"]) in class_ids:
+            class_edges.append(c)
+        adjacency.setdefault(str(c["source"]), []).append(c)
+        if str(c["target"]) != str(c["source"]):
+            adjacency.setdefault(str(c["target"]), []).append(c)
+    instances.sort(key=lambda x: str(x["id"]))
+    class_positions: dict[str, list[int]] = {}
+    for pos, node in enumerate(instances):
+        class_positions.setdefault(str(node["data"].get("class_label") or ""), []).append(pos)
+    schema = gd.get("schema") or {}
+    classes = schema.get("classes") or [] if isinstance(schema, dict) else []
+    meta = {
+        "schema": {"classes_total": len(classes),
+                   "classes": [c for c in classes if isinstance(c, dict)][:500]},
+    }
+    for key_name in ("fact_audit", "identity_discovery", "build_report", "identity_map"):
+        if key_name in gd:
+            meta[key_name] = gd.get(key_name)
+    if isinstance(gd.get("identity_candidates"), dict):
+        groups = gd["identity_candidates"].get("groups") or []
+        meta["identity_candidates"] = {"groups": groups[:20], "total_groups": len(groups)}
+    proj = {
+        "project_id": int(project_id), "graph_version": version,
+        "snapshot_id": f"graph-{project_id}-v{version}",
+        "class_nodes": class_nodes, "class_edges": class_edges,
+        "class_counts": class_counts, "instances": instances, "class_positions": class_positions,
+        "edges": edges, "adjacency": adjacency, "counts": {
+            "nodes": len(nodes), "edges": len(edges), "classes": len(classes),
+            "instances": len(instances), "class_nodes": len(class_nodes),
+            "class_edges": len(class_edges),
+        },
+        "meta": meta,
+    }
+    if not shared:
+        return proj
+    with _graph_projection_lock():
+        if len(_GRAPH_PROJECTION_CACHE) >= _GRAPH_PROJECTION_MAX:
+            stale = [k for k in _GRAPH_PROJECTION_CACHE if k[0] == int(project_id)]
+            for k in stale:
+                _GRAPH_PROJECTION_CACHE.pop(k, None)
+            while len(_GRAPH_PROJECTION_CACHE) >= _GRAPH_PROJECTION_MAX:
+                _GRAPH_PROJECTION_CACHE.pop(next(iter(_GRAPH_PROJECTION_CACHE)), None)
+        _GRAPH_PROJECTION_CACHE[key] = proj
+    return proj
+
+
+def _supports_bundle(proj: dict) -> bool:
+    counts = proj["counts"]
+    return (0 < counts["instances"] <= 25000 and counts["edges"] <= 75000
+            and sum(proj["class_counts"].values()) == counts["instances"])
+
+
+def _instance_bundle(proj: dict) -> bytes:
+    """One wire row per object/edge. Cache only inside the bounded versioned projection."""
+    if not _supports_bundle(proj):
+        raise HTTPException(status_code=413, detail="请按类分页加载实例")
+    if "bundle" in proj:
+        return proj["bundle"]
+    rows = {
+        "schema_version": "graph.bundle.v1", "snapshot_id": proj["snapshot_id"],
+        "nodes": [[n["id"], n["type"], n["position"], n["data"]["label"],
+                   n["data"]["type"], n["data"]["class_label"]] for n in proj["instances"]],
+        "edges": [[e["id"], e["source"], e["target"], e["type"], e["label"],
+                   e["data"]["relation"], e["data"]["label"],
+                   {k: v for k, v in e["data"].items() if k not in ("relation", "label")}]
+                  for e in proj["edges"]],
+    }
+    try:
+        import orjson
+        payload = orjson.dumps(rows)
+    except (ImportError, TypeError):
+        payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(payload) > 16 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="实例数据较大，请按类分页加载")
+    return proj.setdefault("bundle", payload)
+
+
+def _graph_index_from_sql(db: Session, project_id: int) -> dict | None:
+    proj = _graph_projection(db, project_id)
+    if proj is None:
+        return None
+    out = {
+        "projection": "index", "schema_version": "graph.index.v1",
+        "instance_bundle": _supports_bundle(proj),
+        "nodes": proj["class_nodes"], "edges": proj["class_edges"],
+        "class_counts": proj["class_counts"],
+        "counts": {**proj["counts"]},
+        "snapshot_id": proj["snapshot_id"], "graph_version": proj["graph_version"],
+    }
+    out.update(proj["meta"])
+    return out
+
+
+def _graph_index_payload(gd: dict, project_id: int = 0) -> dict:
+    """Compatibility Python projection for callers that already loaded graph_data."""
+    class_types = {"owl:Class", "Class"}
+    nodes, edges, class_nodes, class_edges, counts = [], [], [], [], {}
+    class_ids = set()
+    for n in gd.get("nodes") or []:
+        c = _compact_graph_node(n)
+        if c is None:
+            continue
+        nodes.append(c)
+        if c["data"].get("type") in class_types:
+            class_ids.add(str(c["id"]))
+            class_nodes.append(c)
+        else:
+            label = str(c["data"].get("class_label") or "")
+            if label:
+                counts[label] = counts.get(label, 0) + 1
+    for e in gd.get("edges") or []:
+        c = _compact_graph_edge(e)
+        if c is None:
+            continue
+        edges.append(c)
+        if str(c["source"]) in class_ids and str(c["target"]) in class_ids:
+            class_edges.append(c)
+    schema = gd.get("schema") or {}
+    classes = schema.get("classes") or []
+    out = {"projection": "index", "schema_version": "graph.index.v1",
+           "nodes": class_nodes, "edges": class_edges, "class_counts": counts,
+           "counts": {"nodes": len(nodes), "edges": len(edges), "classes": len(classes),
+                      "instances": max(0, len(nodes) - len(class_nodes)),
+                      "class_nodes": len(class_nodes), "class_edges": len(class_edges)},
+           "schema": {"classes_total": len(classes),
+                      "classes": [c for c in classes if isinstance(c, dict)][:500]}}
+    for key in ("fact_audit", "identity_discovery", "build_report", "identity_map"):
+        if key in gd:
+            out[key] = gd[key]
+    if isinstance(gd.get("identity_candidates"), dict):
+        groups = gd["identity_candidates"].get("groups") or []
+        out["identity_candidates"] = {"groups": groups[:20], "total_groups": len(groups)}
+    out["snapshot_id"] = f"graph-{project_id}-py"
+    return out
+
+
+def _graph_instances_from_sql(db: Session, project_id: int, class_labels: list[str],
+                              cursor: str | None, limit: int) -> dict | None:
+    import bisect
+    proj = _graph_projection(db, project_id)
+    if proj is None:
+        return None
+    wanted = set(class_labels)
+    inst = proj["instances"]
+    from heapq import merge
+    from itertools import islice
+
+    # Each class shares the global ID order. Seek directly to the next page.
+    positions = [proj["class_positions"].get(label, []) for label in wanted]
+    total = sum(map(len, positions))
+    def after_cursor(indices):
+        start = bisect.bisect_right(indices, cursor, key=lambda i: str(inst[i]["id"])) if cursor else 0
+        return indices[start:start + limit + 1]
+
+    page = [inst[i] for i in islice(merge(*(after_cursor(idx) for idx in positions)), limit + 1)]
+    has_more = len(page) > limit
+    page = page[:limit]
+    edges, seen = [], set()
+    for n in page:
+        for e in proj["adjacency"].get(str(n["id"]), ()):
+            eid = str(e["id"])
+            if eid in seen:
+                continue
+            seen.add(eid)
+            # Include incident edges; the canvas filters to visible endpoints and
+            # later instance pages reuse the same edge ids without duplicates.
+            edges.append(e)
+    return {
+        "projection": "instances", "schema_version": "graph.instances.v1",
+        "class_labels": class_labels, "nodes": page, "edges": edges,
+        "returned": len(page), "total": total, "has_more": has_more,
+        "next_cursor": str(page[-1]["id"]) if has_more and page else None,
+        "complete": not has_more,
+        "snapshot_id": proj["snapshot_id"],
+    }
+
+
+def _graph_instances_payload(gd: dict, project_id: int, class_labels: list[str],
+                             cursor: str | None, limit: int) -> dict:
+    proj = _graph_index_payload(gd, project_id)
+    # Lightweight in-memory compat for callers/tests not going through cache.
+    class_types = {"owl:Class", "Class"}
+    wanted = set(class_labels)
+    inst = [c for c in (_compact_graph_node(n) for n in gd.get("nodes") or [])
+            if c is not None and c["data"].get("type") not in class_types
+            and str(c["data"].get("class_label") or "") in wanted]
+    inst.sort(key=lambda x: str(x["id"]))
+    if cursor:
+        inst = [n for n in inst if str(n["id"]) > str(cursor)]
+    total = len(inst)
+    page = inst[:limit + 1]
+    has_more = len(page) > limit
+    page = page[:limit]
+    class_ids = {str(n.get("id")) for n in gd.get("nodes") or []
+                 if (n.get("data") or {}).get("type") in class_types}
+    allowed = {str(n["id"]) for n in page}
+    edges = []
+    for e in gd.get("edges") or []:
+        c = _compact_graph_edge(e)
+        if c is None:
+            continue
+        if str(c["source"]) in allowed or str(c["target"]) in allowed:
+            edges.append(c)
+    return {"projection": "instances", "schema_version": "graph.instances.v1",
+            "class_labels": class_labels, "nodes": page, "edges": edges,
+            "returned": len(page), "total": total, "has_more": has_more,
+            "next_cursor": str(page[-1]["id"]) if has_more and page else None,
+            "complete": not has_more, "snapshot_id": f"graph-{project_id}-py"}
+
+
 @router.get("/{project_id}/graph-data")
 def get_project_graph_data(project_id: int,
+                           projection: str | None = Query(None, description="index=首屏类与索引；instances=实例分批；light=轻量投影（ID/标签/类型/边）"),
+                           classes: str | None = Query(None, description="instances 投影的类名，逗号分隔"),
+                           cursor: str | None = Query(None, description="instances 投影稳定 ID 游标"),
+                           limit: int = Query(1000, ge=1, le=2000),
                            current_user: User = Depends(get_current_user),
                            db: Session = Depends(get_db)):
     """原始 graph_data（画布 Tab 专用）：库里取字符串直接回传，不反序列化。
@@ -484,12 +1022,75 @@ def get_project_graph_data(project_id: int,
     2026-12-14 性能优化：项目 409（14.7k 实例/41k 边）的 graph_data 约 34MB，
     走 ORM + Pydantic 序列化要 3s+；这里用 text 查询拿 JSON 文本原样回传，
     服务端只做 IO，浏览器拿到的仍是同一份 JSON（gzip 后约 3MB）。
+    `projection=light` 返回版本化轻量投影，仅保留 ID/标签/类型和边；原接口保持回退兼容。
     """
     from app.core.deps import require_project_role
 
     require_project_role(project_id, "viewer", current_user, db)
     from sqlalchemy import text as sa_text
 
+    proj_mode = str(projection or "").strip().lower()
+    if proj_mode == "bundle":
+        proj = _graph_projection(db, project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="未找到图谱")
+        return Response(content=_instance_bundle(proj), media_type="application/json",
+                        headers={"X-Graph-Projection": "bundle"})
+    if proj_mode == "index":
+        index_payload = _graph_index_from_sql(db, project_id)
+        if index_payload is None:
+            raw = db.execute(sa_text("SELECT graph_data FROM projects WHERE id = :pid"),
+                             {"pid": project_id}).scalar()
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode()
+            try:
+                gd = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:  # noqa: BLE001
+                gd = {}
+            index_payload = _graph_index_payload(gd if isinstance(gd, dict) else {}, project_id)
+        return Response(content=json.dumps(index_payload, ensure_ascii=False),
+                        media_type="application/json",
+                        headers={"X-Graph-Projection": "index"})
+    if proj_mode == "instances":
+        wanted = [x.strip() for x in (classes or "").split(",") if x.strip()]
+        if not wanted:
+            from fastapi import HTTPException as _HTTPException
+            raise _HTTPException(status_code=400, detail="instances 投影需要 classes 参数")
+        paged = _graph_instances_from_sql(db, project_id, wanted, cursor, limit)
+        if paged is None:
+            raw = db.execute(sa_text("SELECT graph_data FROM projects WHERE id = :pid"),
+                             {"pid": project_id}).scalar()
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode()
+            try:
+                gd = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:  # noqa: BLE001
+                gd = {}
+            paged = _graph_instances_payload(gd if isinstance(gd, dict) else {}, project_id, wanted, cursor, limit)
+        try:
+            import orjson
+            payload = orjson.dumps(paged)
+        except (ImportError, TypeError):
+            payload = json.dumps(paged, ensure_ascii=False, separators=(",", ":"))
+        return Response(content=payload,
+                        media_type="application/json",
+                        headers={"X-Graph-Projection": "instances"})
+    if proj_mode in ("light", "v2"):
+        light = _light_graph_from_sql(db, project_id)
+        if light is None:
+            raw = db.execute(
+                sa_text("SELECT graph_data FROM projects WHERE id = :pid"),
+                {"pid": project_id}).scalar()
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode()
+            try:
+                gd = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:  # noqa: BLE001
+                gd = {}
+            light = _light_graph_payload(gd if isinstance(gd, dict) else {})
+        return Response(content=json.dumps(light, ensure_ascii=False),
+                        media_type="application/json",
+                        headers={"X-Graph-Projection": "light"})
     raw = db.execute(
         sa_text("SELECT graph_data FROM projects WHERE id = :pid"),
         {"pid": project_id}).scalar()
@@ -2142,6 +2743,19 @@ def _build_export_response(db_project: Project, fmt) -> Response:
 
 
 def _check_export_permission(db_project: Project, current_user: User) -> None:
+    """Exports follow current project readability (never owner-only stale checks).
+
+    A removed member loses access immediately; published projects remain readable
+    under the same public-read rule as graph-data/QA. Never trust a cached role.
+    """
+    from sqlalchemy.orm import object_session
+
+    from app.core.deps import require_project_role
+
+    db = object_session(db_project)
+    if db is not None:
+        require_project_role(db_project.id, "viewer", current_user, db)
+        return
     if db_project.is_published or db_project.owner_id == current_user.id or is_super_admin(current_user):
         return
     raise HTTPException(status_code=403, detail="No permission to export this project")

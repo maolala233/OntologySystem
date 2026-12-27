@@ -185,6 +185,143 @@ def cmd_resource(client: MCPClient, ns: argparse.Namespace) -> int:
     return 0
 
 
+def _page_all(client: MCPClient, tool: str, args: dict, key: str = "items") -> dict:
+    """Follow signed next_cursor until complete; never drops a page silently."""
+    base = dict(args)
+    cursor = base.pop("cursor", None)
+    seen = set()
+    snapshot = None
+    partial_record = False
+    items: list = []
+    last: dict = {}
+    total = None
+    for _ in range(500):
+        call_args = {**base}
+        if cursor:
+            call_args["cursor"] = cursor
+        last = client.call(tool, call_args)
+        if not isinstance(last, dict):
+            raise RuntimeError(f"{tool} 返回格式异常")
+        if last.get("error"):
+            return last
+        if not seen:
+            snapshot = last.get("snapshot_id")
+        if last.get("snapshot_id") != snapshot:
+            raise RuntimeError(f"{tool} 快照已变化，请重新查询")
+        rows = last.get(key) or []
+        if not isinstance(rows, list) or last.get("returned", len(rows)) != len(rows):
+            raise RuntimeError(f"{tool} 分页条数不一致")
+        partial_record |= any(isinstance(r, dict) and r.get("truncated") for r in rows)
+        items.extend(rows)
+        if total is None and last.get("total") is not None:
+            total = last.get("total")
+        nxt = last.get("next_cursor")
+        if last.get("has_more", bool(nxt)) != bool(nxt) or (nxt and (not rows or nxt in seen)):
+            raise RuntimeError(f"{tool} 分页未前进或缺少游标")
+        if not nxt:
+            break
+        seen.add(nxt)
+        cursor = nxt
+    else:
+        raise RuntimeError(f"{tool} 分页超过安全上限")
+    out = dict(last)
+    out[key] = items
+    if key == "routes":
+        out["items"] = items
+    if partial_record:
+        out["records_truncated"] = True
+    out["returned"] = len(items)
+    if total is not None:
+        out["total"] = total
+    expected = last.get("routes_total") if key == "routes" else total
+    if last.get("complete") and expected is not None and len(items) != expected and not args.get("cursor"):
+        raise RuntimeError(f"{tool} 分页总数与实际记录数不一致")
+    out["complete"] = bool(last.get("complete")) and not last.get("next_cursor") and not partial_record
+    return out
+
+
+def cmd_describe(client: MCPClient, ns: argparse.Namespace) -> int:
+    emit(client.call("describe_concept", {"concept": ns.concept}))
+    return 0
+
+
+def cmd_resolve(client: MCPClient, ns: argparse.Namespace) -> int:
+    args: dict[str, Any] = {"query": ns.query, "limit": ns.limit}
+    if ns.kind:
+        args["kind"] = ns.kind
+    pay = _page_all(client, "resolve_objects", args)
+    emit(pay)
+    return 0 if not pay.get("error") else 2
+
+
+def cmd_objects(client: MCPClient, ns: argparse.Namespace) -> int:
+    args: dict[str, Any] = {"limit": ns.limit, "include_properties": bool(ns.properties)}
+    for key, val in (("kind", ns.kind), ("label_contains", ns.contains)):
+        if val:
+            args[key] = val
+    if ns.properties:
+        try:
+            args["properties"] = json.loads(ns.properties)
+        except json.JSONDecodeError as exc:
+            print(f"properties 需为 JSON 对象: {exc}", file=sys.stderr)
+            return 2
+    pay = _page_all(client, "query_objects", args) if ns.all else client.call("query_objects", args)
+    emit(pay)
+    if isinstance(pay, dict) and not ns.all:
+        print(json.dumps({"complete": bool(pay.get("complete")),
+                          "next_cursor": pay.get("next_cursor")}, ensure_ascii=False), file=sys.stderr)
+    return 0
+
+
+def cmd_relationships(client: MCPClient, ns: argparse.Namespace) -> int:
+    args: dict[str, Any] = {"mode": ns.mode, "direction": ns.direction, "limit": ns.limit}
+    if ns.anchors:
+        args["anchors"] = ns.anchors
+    elif ns.anchor:
+        args["anchor"] = ns.anchor
+    else:
+        print("需要 --anchor 或 --anchors", file=sys.stderr)
+        return 2
+    for key, val in (("target", ns.target), ("resource_type", ns.resource_type),
+                     ("target_type", ns.target_type), ("predicate", ns.predicate)):
+        if val:
+            args[key] = val
+    if ns.max_hops:
+        args["max_hops"] = ns.max_hops
+    pay = _page_all(client, "query_relationships", args, key="routes") if ns.all else client.call("query_relationships", args)
+    emit(pay)
+    return 0 if not (isinstance(pay, dict) and pay.get("error")) else 2
+
+
+def cmd_evidence(client: MCPClient, ns: argparse.Namespace) -> int:
+    args: dict[str, Any] = {"limit": ns.limit, "max_chars": ns.max_chars}
+    for key, val in (("object_id", ns.object_id), ("uri", ns.uri), ("label", ns.label),
+                     ("relation_id", ns.relation_id), ("source_document_id", ns.document_id),
+                     ("chunk_index", ns.chunk_index)):
+        if val is not None:
+            args[key] = val
+    if not any(k in args for k in ("object_id", "uri", "label", "relation_id", "source_document_id")):
+        print("需要对象/关系/文档定位参数", file=sys.stderr)
+        return 2
+    pay = _page_all(client, "get_evidence", args) if ns.all else client.call("get_evidence", args)
+    emit(pay)
+    return 0 if not (isinstance(pay, dict) and pay.get("error")) else 2
+
+
+def cmd_explain(client: MCPClient, ns: argparse.Namespace) -> int:
+    args: dict[str, Any] = {}
+    for key, val in (("history_id", ns.history_id), ("trace_id", ns.trace_id),
+                     ("rule_id", ns.rule_id)):
+        if val is not None:
+            args[key] = val
+    if not args:
+        print("需要 --history-id / --trace-id / --rule-id 之一", file=sys.stderr)
+        return 2
+    pay = client.call("explain_result", args)
+    emit(pay)
+    return 0 if not (isinstance(pay, dict) and pay.get("error")) else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--endpoint", default=None,
@@ -256,6 +393,57 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("resource", parents=[common])
     s.add_argument("--uri", default="ontology://skill/ontology-retrieval")
     s.set_defaults(fn=cmd_resource)
+
+    s = sub.add_parser("describe", parents=[common])
+    s.add_argument("--concept", required=True)
+    s.set_defaults(fn=cmd_describe)
+
+    s = sub.add_parser("resolve", parents=[common])
+    s.add_argument("--query", required=True)
+    s.add_argument("--kind", default=None)
+    s.add_argument("--limit", type=int, default=20)
+    s.set_defaults(fn=cmd_resolve)
+
+    s = sub.add_parser("objects", parents=[common])
+    s.add_argument("--kind", default=None)
+    s.add_argument("--contains", default=None)
+    s.add_argument("--properties", default=None, help='JSON 对象，如 {"name":"X"}')
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_objects)
+
+    s = sub.add_parser("relationships", parents=[common])
+    s.add_argument("--anchor", default=None)
+    s.add_argument("--anchors", action="append", default=None)
+    s.add_argument("--target", default=None)
+    s.add_argument("--mode", choices=["shared", "paths", "neighbors", "related"],
+                   default="neighbors")
+    s.add_argument("--resource-type", default=None)
+    s.add_argument("--target-type", default=None)
+    s.add_argument("--direction", choices=["in", "out", "both"], default="both")
+    s.add_argument("--predicate", default=None)
+    s.add_argument("--max-hops", type=int, default=6)
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_relationships)
+
+    s = sub.add_parser("evidence", parents=[common])
+    s.add_argument("--object-id", default=None)
+    s.add_argument("--uri", default=None)
+    s.add_argument("--label", default=None)
+    s.add_argument("--relation-id", default=None, type=int)
+    s.add_argument("--document-id", default=None, type=int)
+    s.add_argument("--chunk-index", default=None, type=int)
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--max-chars", type=int, default=800)
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_evidence)
+
+    s = sub.add_parser("explain", parents=[common])
+    s.add_argument("--history-id", default=None, type=int)
+    s.add_argument("--trace-id", default=None)
+    s.add_argument("--rule-id", default=None, type=int)
+    s.set_defaults(fn=cmd_explain)
     return p
 
 

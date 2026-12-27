@@ -10,6 +10,32 @@ from app.adapters.structure_expand import mapping_hit
 from app.services.parser import _parse_excel, _sheet_md
 
 
+@pytest.mark.parametrize("encoding,sep", [("utf-8-sig", ","), ("gb18030", ";"), ("utf-16", "\t")])
+def test_csv_upload_parse_and_chunk(db, project, user, monkeypatch, encoding, sep):
+    import asyncio
+    from io import BytesIO
+    from pathlib import Path
+    from fastapi import UploadFile
+    from app.api import documents
+    from app.adapters.parsing import parse_document
+
+    stored = {}
+    def put(bucket, key, path, **kwargs):
+        stored[key] = Path(path).read_bytes()
+    storage = SimpleNamespace(build_key=lambda pid, name: name, put_file=put)
+    monkeypatch.setattr(documents, "get_minio_client", lambda: storage)
+    monkeypatch.setattr(documents, "_reject_if_building", lambda *a, **kw: None)
+    name = "客户.CSV"
+    content = f'编号{sep}说明\r\n001{sep}"北京{sep}上海\n甲|乙"'.encode(encoding)
+    result = asyncio.run(documents.upload_documents(
+        project.id, [UploadFile(BytesIO(content), filename=name)], False, "auto", user, db))
+    assert result["saved"][0]["filename"] == name
+    md = parse_document(stored[name], name).full_text_md
+    assert f"| 001 | 北京{sep}上海；甲|乙 |" in md
+    assert "编号" in md and len(md.splitlines()) == 3
+    assert "001" in chunk_text(md, ChunkParams(chunk_size=500))[0].text
+
+
 def _check_spans(md, chunks, size):
     end = 0
     for i, chunk in enumerate(chunks):
@@ -89,8 +115,9 @@ def test_failed_chunk_commit_rolls_back_before_recording_error(monkeypatch):
     from app.services import document_pipeline as pipeline
 
     db = Mock()
-    doc = SimpleNamespace(id=3, project_id=1, storage_key="file", filename="f.txt", sha256="abc")
-    db.query.return_value.filter.return_value.first.return_value = doc
+    doc = SimpleNamespace(id=3, project_id=1, storage_key="file", filename="f.txt", sha256=pipeline.hashlib.sha256(b"hello").hexdigest())
+    db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = doc
+    db.query.return_value.populate_existing.return_value.filter.return_value.with_for_update.return_value.first.return_value = doc
     db.commit.side_effect = [None, RuntimeError("save failed"), None]
     monkeypatch.setattr(pipeline, "SessionLocal", lambda: db)
     monkeypatch.setattr(pipeline, "build_vector_fingerprint", lambda: "test")

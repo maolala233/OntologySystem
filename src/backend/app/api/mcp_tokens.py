@@ -40,13 +40,15 @@ class CreateSelfTokenRequest(BaseModel):
     expires_days: int | None = Field(default=None, ge=1, le=365)
 
 
-def _require_mcp_module(db: Session, user_id: int) -> None:
+def _require_mcp_module(db: Session, user_id: int) -> User:
     """持有人须开通 mcp 模块（admin 直通）。"""
     user = db.query(User).filter(User.id == user_id).first()
     if user is None:
         raise APIError("目标用户不存在", code="USER_NOT_FOUND", http_status=404)
+    if not user.is_active:
+        raise APIError("目标用户已停用", code="USER_DISABLED", http_status=403)
     if user.role == "admin":
-        return
+        return user
     module = db.query(Module).filter(Module.code == "mcp").first()
     grant = None
     if module is not None:
@@ -59,6 +61,21 @@ def _require_mcp_module(db: Session, user_id: int) -> None:
                grant.allowed if grant is not None else False)
     if not allowed:
         raise APIError("目标用户未开通 MCP 模块，无法持有令牌", code="MODULE_NOT_GRANTED", http_status=400)
+    return user
+
+
+def _require_token_scope(db: Session, user_id: int, project_id: int, write: bool) -> User:
+    """A token cannot outlive the project role or module grant of its holder."""
+    from app.core.deps import is_super_admin
+    user = _require_mcp_module(db, user_id)
+    if is_super_admin(user):
+        return user
+    owner = db.query(Project.owner_id).filter(Project.id == project_id).scalar()
+    if owner != user_id:
+        role = db.query(ProjectMember.role).filter_by(project_id=project_id, user_id=user_id).scalar()
+        if role not in ("owner", "editor") and (write or role != "viewer"):
+            raise APIError("令牌超出当前项目权限", code="PROJECT_FORBIDDEN", http_status=403)
+    return user
 
 
 @router.get("")
@@ -87,8 +104,8 @@ def _token_out(r: McpToken) -> dict:
 
 def _issue_token(db: Session, operator: User, user_id: int, body: CreateTokenRequest) -> tuple[McpToken, str]:
     """共用签发逻辑：模块校验 + 项目校验 + 落库 + 审计。明文由调用方返回。"""
-    _require_mcp_module(db, user_id)
-    project = db.query(Project).filter(Project.id == body.project_id).first()
+    _require_token_scope(db, user_id, body.project_id, body.can_write)
+    project = db.query(Project.id).filter(Project.id == body.project_id).first()
     if project is None:
         raise APIError("绑定项目不存在", code="PROJECT_NOT_FOUND", http_status=404)
 

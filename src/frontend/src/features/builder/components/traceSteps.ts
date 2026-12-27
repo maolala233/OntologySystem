@@ -110,11 +110,11 @@ export function conciseStageDetail(stageKey: string, detail?: string | null): st
             return t.split(/[，,；;]/)[0];
         }
         case 'adjudicate': {
-            const m = t.match(/能力问题答对答全\s*(\d+)\s*\/\s*(\d+)/);
+            const m = t.match(/能力问题(?:答对答全|可回答)\s*(\d+)\s*\/\s*(\d+)/);
             if (m) {
                 return m[1] === m[2]
-                    ? `${m[2]} 个能力问题全部能答对答全`
-                    : `${m[2]} 个能力问题中 ${m[1]} 个能答对答全`;
+                    ? `${m[2]} 个能力问题全部可回答`
+                    : `${m[2]} 个能力问题中 ${m[1]} 个可回答`;
             }
             const n = t.match(/重检影响较大的结果\s*(\d+)\s*项/);
             if (n) return `复核了 ${n[1]} 项影响较大的结果`;

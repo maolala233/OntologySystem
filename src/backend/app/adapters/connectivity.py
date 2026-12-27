@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from collections import defaultdict, deque
 
 _DRAW = re.compile(r"拓扑|连通|联通|关系图|连接图|链路图|路径图|画出|画图|怎么连|如何连")
@@ -92,12 +93,32 @@ class Topology:
             if right[0] == self.anchor:
                 continue
             same = left[-1] == right[-1]
-            ids = left + (right[-2::-1] if same else right[::-1])
-            edges = le + (() if same else (None,)) + re_[::-1]
+            via = left[-1]
+            if same:
+                # Two branches can share a tail before the named meeting
+                # (e.g. two DBs -> same host -> same switch). Collapse the
+                # shared tail to its last common node so the route stays simple.
+                k = 0
+                while k < min(len(left), len(right)) and left[-1 - k] == right[-1 - k]:
+                    k += 1
+                cut_left = len(left) - k
+                cut_right = len(right) - k
+                if 0 < k and cut_right > 0:
+                    via = left[-k]
+                    ids = left[:cut_left + 1] + right[:cut_right][::-1]
+                    edges = le[:cut_left] + re_[:cut_right][::-1]
+                elif 0 < k:
+                    continue
+                else:
+                    ids = left + right[::-1]
+                    edges = le + (None,) + re_[::-1]
+            else:
+                ids = left + right[::-1]
+                edges = le + (None,) + re_[::-1]
             kind = (
                 ("upstream" if direction == "down" else "shared") if same else ("identity" if declared else "candidate")
             )
-            self.add(ids, edges, kind, left[-1], basis if not same else "同一实例")
+            self.add(ids, edges, kind, via, basis if not same else "同一实例")
 
     def payload(self):
         if not self.by_target:
@@ -132,6 +153,8 @@ class Topology:
                                 chunk=edge.chunk,
                                 parts=list(edge.extra_chunks)[:12],
                                 quote=edge.quote[:180],
+                                fact_id=getattr(edge, "fact_id", None),
+                                status=getattr(edge, "status", None),
                             )
                         )
                     refs.append(lookup[edge])
@@ -149,11 +172,17 @@ class Topology:
         )
 
 
-def _walk(topology, targets, hops, *, mixed=False):
+def _walk(topology, targets, hops, *, mixed=False, budget_s=None):
     """Store one predecessor per visited vertex; materialize only requested routes."""
     graph, start = topology.graph, topology.anchor
     count = 0
     materialized = 0
+    deadline = None
+    if budget_s is not None:
+        try:
+            deadline = time.monotonic() + max(0.001, float(budget_s))
+        except (TypeError, ValueError):
+            deadline = None
     for direction in ("both",) if mixed else ("out", "in"):
         parents = {start: None}
         queue = deque([(start, 0)])
@@ -166,7 +195,7 @@ def _walk(topology, targets, hops, *, mixed=False):
             for group in (forward, reverse):
                 for edge in group:
                     count += 1
-                    if count > _MAX_EDGES:
+                    if count > _MAX_EDGES or (deadline is not None and count % 128 == 0 and time.monotonic() >= deadline):
                         topology.partial = True
                         return
                     nxt = edge.dst if cur == edge.src else edge.src
@@ -230,7 +259,7 @@ def _notice(graph, anchor, text):
     )
 
 
-def overview(graph, question, parsed, hops, mode, include_candidates, *, targets=None):
+def overview(graph, question, parsed, hops, mode, include_candidates, *, targets=None, budget_s=None):
     from app.adapters.shared_paths import shared_sources
 
     anchor = next(iter(parsed[0][0]))
@@ -239,7 +268,7 @@ def overview(graph, question, parsed, hops, mode, include_candidates, *, targets
 
     if targets is None:
         targets = _targets(graph, question, parsed, anchor, mode)
-    direct = list(_walk(topology, targets, hops))
+    direct = list(_walk(topology, targets, hops, budget_s=budget_s))
     shared = []
     if mode == "peers" and targets:
         stats = {}
@@ -255,6 +284,7 @@ def overview(graph, question, parsed, hops, mode, include_candidates, *, targets
             plan=SharedPlan(None, None),
             candidates_enabled=include_candidates,
             topology=topology,
+            budget_s=budget_s,
         )
         topology.partial |= bool(stats.get("partial"))
     data = topology.payload()
@@ -318,7 +348,8 @@ def complete_pair(topology, refs, target, question, hops, explain_gap, kinds, ro
         refs[0].topology = topology.payload()
     elif explain_gap:
         a, b = (graph.nodes[i].label for i in (topology.anchor, target))
-        note = "搜索预算已用完，尚未完成核对。" if topology.partial else "在本次范围内未找到连接路径。"
+        note = ("搜索预算已用完，尚未完成核对。" if topology.partial
+                else f"在最多 {hops} 跳的检索范围内未找到连接路径（检索正常结束）。")
         return [_notice(graph, topology.anchor, f"已核对 {a} 和 {b}。{note}")]
     return refs
 

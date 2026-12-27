@@ -28,7 +28,7 @@ _STEP_FIELDS = ("key", "label", "state", "percent", "detail_available")
 _TERMINAL = ("completed", "failed", "cancelled")
 # 每阶段只留时间线需要的字段（前端按 key/label/status 渲染、按耗时汇总）
 _STAGE_FIELDS = ("key", "label", "status", "detail", "started_at", "finished_at",
-                 "duration_seconds")
+                 "duration_seconds", "identity_summary", "same_type_predicates")
 
 
 def _clip(value: Any, limit: int = MAX_MESSAGE) -> str:
@@ -102,6 +102,10 @@ def build_snapshot_payload(*, task_id: str, status: str, message: str = "",
         "stage_subs": _compact_stage_subs(stage_subs),
         "depth": stats.get("depth"),
         "need_human": stats.get("need_human"),
+        "project_need_human": stats.get("project_need_human"),
+        "review_baseline_id": stats.get("review_baseline_id"),
+        "decision_scope": "task",
+        "result_status": stats.get("result_status"),
         "saved_at": int(time.time()),
     }
 

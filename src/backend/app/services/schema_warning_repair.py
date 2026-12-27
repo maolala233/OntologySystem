@@ -457,6 +457,8 @@ def run_warning_repair(project_id: int, db: Session, *,
             for a in applied if a.get("applied")])
         db.execute(update(Project).where(Project.id == project_id)
                    .values(graph_data=gd))
+        from app.services.graph_revision import bump_graph_version
+        bump_graph_version(db, project_id)
         db.commit()
         result.update(applied=0, rolled_back=True,
                       actions=[{**a, "applied": False} for a in applied][:MAX_ACTIONS])
@@ -468,6 +470,8 @@ def run_warning_repair(project_id: int, db: Session, *,
     gd["schema"] = schema
     db.execute(update(Project).where(Project.id == project_id)
                .values(graph_data=gd))
+    from app.services.graph_revision import bump_graph_version
+    bump_graph_version(db, project_id)
     db.commit()
     result.update(
         applied=len(ok),

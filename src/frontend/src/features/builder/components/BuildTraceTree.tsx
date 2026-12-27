@@ -5,14 +5,14 @@
  * 完成一步记一步；有明细的结果可以点开浮窗看。切到别的阶段时整块内容跟着换，
  * 不再把所有阶段一次性铺开。
  */
-import React, { useState } from 'react';
-import { Popover, Spin } from 'antd';
+import React, { useEffect, useState } from 'react';
+import { Pagination, Popover, Spin } from 'antd';
 import {
     CheckCircleFilled, CloseCircleFilled, LoadingOutlined, MinusCircleOutlined,
     RightOutlined,
 } from '@ant-design/icons';
 import type {
-    AiActionItem, AiActionsPayload, PipelineStageState, PipelineSubStep, StepDetails,
+    AiActionItem, AiActionsPayload, BuildDecisions, PipelineStageState, PipelineSubStep, StepDetails,
 } from '../../../api/pipeline';
 import { pipelineApi } from '../../../api/pipeline';
 import { resolveStageSteps } from './traceSteps';
@@ -78,9 +78,80 @@ function StepDot({ status }: { status: string }) {
     return <span className="inline-block h-[7px] w-[7px] rounded-full border border-[#C2C7CF]" />;
 }
 
-export default function BuildTraceTree({ projectId, stages, stepsByStage, stageKey, currentSteps,
+function StepJudgments({ projectId, taskId, stage, live, visible, fallback }: {
+    projectId: number; taskId: string; stage: string; live: boolean; visible: boolean;
+    fallback: React.ReactNode;
+}) {
+    const [page, setPage] = useState(1);
+    const [expanded, setExpanded] = useState(false);
+    const [data, setData] = useState<BuildDecisions>();
+    const [error, setError] = useState(false);
+    const [retry, setRetry] = useState(0);
+    useEffect(() => {
+        if (!visible) return;
+        let disposed = false;
+        let timer: number;
+        async function refresh() {
+            try {
+                const result = await pipelineApi.decisions(projectId, taskId, stage, page);
+                if (disposed) return;
+                setData(result);
+                setError(false);
+            } catch {
+                if (!disposed) setError(true);
+            } finally {
+                if (!disposed && live && page === 1) timer = window.setTimeout(refresh, 5000);
+            }
+        }
+        void refresh();
+        return () => { disposed = true; window.clearTimeout(timer); };
+    }, [projectId, taskId, stage, live, visible, page, retry]);
+
+    if (error) return <span>判断记录加载失败
+        <button className={LINK_CLS} type="button" onClick={() => setRetry(n => n + 1)}>重试</button>
+    </span>;
+    if (!data) return <Spin size="small" />;
+    if (!data.total) return <>{fallback}</>;
+    const summary = [data.models && `大模型判断 ${data.models} 项`,
+        data.total > data.models && `系统自动处理 ${data.total - data.models} 项`].filter(Boolean);
+    const expandable = data.total > 1 || !!data.items[0]?.details?.length;
+    return <>
+        <span className="text-slate-600">{summary.join('，')}</span>
+        {expandable && <button type="button" className={LINK_CLS} aria-expanded={expanded}
+            onClick={() => {
+                setExpanded(!expanded);
+                if (expanded && page !== 1) { setPage(1); setData(undefined); }
+            }}>{expanded ? '收起' : '详情'}</button>}
+        <div className="min-w-0 basis-full [overflow-wrap:anywhere]">
+            {data.items.slice(0, expanded ? 5 : 1).map(row => (
+                <div key={row.id} className="border-l-2 border-blue-100 py-1 pl-3 text-xs leading-5 text-slate-600">
+                    <span className={row.actor === 'model' ? 'text-blue-700' : 'text-teal-700'}>
+                        {row.actor === 'model' ? '大模型判断' : '系统自动处理'}
+                    </span>
+                    <span className="mx-2 font-medium text-slate-900">{row.outcome}</span>
+                    <span>{row.subject}</span>
+                    <div className={expanded || !expandable ? '' : 'line-clamp-2'}>{row.reason}</div>
+                    {expanded && row.details?.map(([label, value]) => (
+                        <div key={label}><strong>{label}：</strong>{value}</div>
+                    ))}
+                    {(expanded || !expandable) && <div className="text-slate-500">
+                        {row.model && <span className="mr-3">模型：{row.model}</span>}
+                        {row.at && <time dateTime={row.at}>{new Date(row.at).toLocaleString('zh-CN')}</time>}
+                    </div>}
+                </div>
+            ))}
+            {expanded && data.total > 5 && <Pagination simple size="small" className="mt-2"
+                pageSize={5} current={page} total={data.total} showSizeChanger={false}
+                onChange={next => { setPage(next); setData(undefined); }} />}
+        </div>
+    </>;
+}
+
+export default function BuildTraceTree({ projectId, taskId, visible, stages, stepsByStage, stageKey, currentSteps,
     serverSteps, aiActions, running }: {
     projectId: number;
+    taskId?: string | null;
+    visible: boolean;
     stages: PipelineStageState[];
     stepsByStage: Record<string, PipelineSubStep[]>;
     /** 服务端回放的最新小步（含 result），终态阶段优先于本地缓存 */
@@ -131,10 +202,10 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
         else unmatchedActions.push(a);
     }
     return (
-        <div className="mt-3 border-t border-[rgba(91,141,239,0.12)] pt-3">
+        <div className="mt-3 min-w-0 border-t border-blue-100 pt-3">
             <div className="mb-2 flex flex-wrap items-center gap-1.5">
                 <span className="tk-mark" aria-hidden />
-                <span className="text-[14px] font-semibold text-[#2A3550]">构建过程</span>
+                <span className="text-[14px] font-semibold text-[#2A3550]">构建过程与产物</span>
                 <span className="ml-auto text-[10.5px] text-[#A3ADC2]">
                     {running ? '每完成一步会记在这里' : '本阶段的过程记录'}
                 </span>
@@ -145,12 +216,17 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     const stepActions = actionsByStep[sp.key] || [];
                     // 旧构建存的步骤文案仍是「跨资料」：缝合实际发生在同一份资料的不同段落之间，
                     // 展示层统一纠偏，避免单文档项目看起来像串了别的资料。
-                    const stepLabel = sp.key === 'stitch' ? '补全跨段落关系'
+                    const judgment = (stage.key === 'conflicts' && sp.key === 'materialize')
+                        || (stage.key === 'adjudicate' && sp.key === 'adjudicate');
+                    const stepLabel = judgment ? (stage.key === 'conflicts' ? '处理不一致的说法' : '复核构建结果')
+                        : sp.key === 'stitch' ? '补全跨段落关系'
                         : sp.key === 'structure' ? '识别数据表'
                             : sp.label;
-                    const stepResult = sp.key === 'stitch' && sp.result
+                    const stitch = sp.key === 'stitch';
+                    const noStitch = stitch && /不需要补全|未新增|补全了\s*0\s*条/.test(sp.result || '');
+                    const stepResult = noStitch ? '未新增跨段落关系' : stitch && sp.result
                         ? sp.result.replace('跨资料关联', '跨段落关系')
-                        : sp.result;
+                        : sp.result?.replace('保留待定', '暂不合并').replace('能答对答全', '可回答');
                     // 旧构建里这几类步骤的详情入口被统计阈值挡掉，但明细接口其实有内容
                     // （复核通过 / 复核结果 / 跨段落关系），这里补回入口。
                     // 只有已完成的小步才挂入口（2026-12-07 用户反馈）：未开始的小步
@@ -158,10 +234,11 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     // 甚至看到上一轮构建留下的明细
                     const isDone = sp.state === 'done';
                     const hasDetail = stageSettled && isDone
-                        && (!!sp.detail_available || ['stitch', 'verify'].includes(sp.key) || stage.key === 'resolution');
+                        && (stitch ? !noStitch && /[1-9]\d*\s*条/.test(sp.result || '')
+                            : !!sp.detail_available || sp.key === 'verify' || stage.key === 'resolution');
                     // AI 处理记录是按项目拉的、构建结束后才刷新；构建进行中拿到的都是
                     // 上一轮的记录，挂到本轮小步上会串数据，运行期间一律不挂
-                    const showActions = stageSettled && isDone && !running
+                    const showActions = !stitch && stageSettled && isDone && !running
                         && stepActions.length > 0;
                     // 行间连接线逐行画（2026-12-07）：原来是一条贯穿整个列表的线 + 每枚图标
                     // 一块 13×13 冷白遮罩，遮罩压在浅蓝渐变底上会露出一枚「灰白方块」。
@@ -169,13 +246,10 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                     const hasTail = i < steps.length - 1 || (!running && unmatchedActions.length > 0);
                     // 整行不再是按钮（2026-12-07 用户反馈）：扫页面时容易误触、弹出浮窗挡住
                     // 进度，文字也选不中；行文本保持静态，只有「详情 / 查看 N 条」本身可点
-                    const row = (
+                    const result = (
                         <>
-                            <span className={sp.state === 'running' ? 'font-medium text-[#2A57C6]' : 'text-[#52607A]'}>
-                                {stepLabel}
-                            </span>
                             {stepResult && (
-                                <span className="text-[#8A94AB]">· {stepResult}</span>
+                                <span className="text-slate-600">{stepResult}</span>
                             )}
                             {hasDetail && (
                                 <Popover
@@ -191,11 +265,12 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                         }
                                         const data = d.data;
                                         return (
-                                            <div className="w-[520px] max-h-[420px] overflow-y-auto px-3.5 py-3">
+                                            <div className="w-[580px] max-w-[85vw] max-h-[min(480px,65vh)] overflow-y-auto px-4 py-3 [overflow-wrap:anywhere]">
                                                 <div className="mb-1.5 text-[12.5px] font-semibold text-[#2A3550]">
                                                     {data?.title || '明细'}
                                                     {data?.total ? ` · 共 ${data.total} 条` : ''}
                                                 </div>
+                                                {data?.notice && <p className="mb-2 text-xs text-slate-600">{data.notice}</p>}
                                                 {(data?.items || []).map((it, idx) => (
                                                     <div key={idx} className="border-t border-[rgba(91,141,239,0.10)] py-2 first:border-0 first:pt-0">
                                                         <div className="flex flex-wrap items-center gap-1.5">
@@ -204,18 +279,23 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                                                     {it.badge}
                                                                 </span>
                                                             )}
-                                                            <span className="text-[12px] font-medium text-[#2A3550]">{it.title}</span>
+                                                            <span className="text-[13px] font-semibold text-[#2A3550]">{it.title}</span>
                                                         </div>
                                                         {it.detail && (
-                                                            <div className="mt-0.5 text-[11.5px] leading-[1.65] text-[#52607A]">{it.detail}</div>
+                                                            <div className="mt-1 whitespace-pre-line text-[13px] leading-5 text-[#52607A]">{it.detail}</div>
                                                         )}
                                                         {it.section && (
-                                                            <div className="mt-1 text-[10.5px] text-[#A3ADC2]">{it.section}</div>
+                                                            <div className="mt-1 text-xs text-slate-500">{it.section}</div>
                                                         )}
-                                                        {it.table && <DetailTable table={it.table} />}
+                                                        {it.table && (stage.key === 'resolution' && it.table.columns[0] === '判断依据'
+                                                            ? <details className="mt-1 text-xs">
+                                                                <summary className="cursor-pointer text-blue-700">判断依据与来源</summary>
+                                                                <DetailTable table={it.table} />
+                                                            </details>
+                                                            : <DetailTable table={it.table} />)}
                                                     </div>
                                                 ))}
-                                                {!data?.items?.length && (
+                                                {!data?.items?.length && !data?.notice && (
                                                     <div className="py-2 text-[11.5px] text-[#A3ADC2]">{stage.key === 'resolution' ? '本次构建没有可展示的身份判断记录' : '本步骤暂无明细'}</div>
                                                 )}
                                                 {data?.truncated && (
@@ -258,7 +338,7 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                                     )}
                                 >
                                     <button type="button" className={LINK_CLS}>
-                                        查看 {stepActions.length} 条
+                                        详情
                                     </button>
                                 </Popover>
                             )}
@@ -280,7 +360,15 @@ export default function BuildTraceTree({ projectId, stages, stepsByStage, stageK
                             <span className="absolute -left-[18px] top-[4px] flex h-[13px] w-[13px] items-center justify-center">
                                 <StepDot status={sp.state} />
                             </span>
-                            <div className="flex items-center gap-1.5 py-[2px] text-[11.5px]">{row}</div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pb-3 text-[13px] leading-5 [overflow-wrap:anywhere]">
+                                <span className={sp.state === 'running' ? 'font-medium text-[#2A57C6]' : 'text-[#52607A]'}>
+                                    {stepLabel}
+                                </span>
+                                {judgment && taskId && sp.state !== 'pending'
+                                    ? <StepJudgments key={stage.key} projectId={projectId} taskId={taskId}
+                                        stage={stage.key} visible={visible} live={!stageSettled} fallback={result} />
+                                    : result}
+                            </div>
                         </div>
                     );
                 })}

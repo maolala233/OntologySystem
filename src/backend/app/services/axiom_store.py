@@ -25,6 +25,47 @@ def _class_node_ids(gd: dict) -> dict[str, str]:
     return out
 
 
+def retire_conflicting_estimates(gd: dict) -> list[str]:
+    """身份合并可能使原统计唯一性失效。只撤回有来源标记的统计或派生约束。"""
+    records = (gd.get("data") or {}).get("axiom_records") or {}
+    estimates = {}
+    for op in (gd.get("schema") or {}).get("object_properties") or []:
+        label = op.get("label")
+        for flag in ("functional", "inverse_functional"):
+            key = f"{flag}:{label}"
+            if op.get(flag) and (records.get(key) or {}).get("origin") in ("statistical", "derived"):
+                estimates.setdefault((label, flag), []).append(op)
+    if not estimates:
+        return []
+    seen, invalid = {}, set()
+    instances = {n["id"] for n in gd.get("nodes") or [] if (n.get("data") or {}).get("class_label")}
+    for edge in gd.get("edges") or []:
+        data = edge.get("data") or {}
+        a, b = edge.get("source"), edge.get("target")
+        if data.get("inferred") or data.get("archived") or a not in instances or b not in instances:
+            continue
+        label = data.get("relation") or edge.get("label")
+        for flag, src, dst in (("functional", a, b), ("inverse_functional", b, a)):
+            if (label, flag) in estimates and seen.setdefault((label, flag, src), dst) != dst:
+                invalid.add((label, flag))
+    if not invalid:
+        return []
+    retired = []
+    for label, flag in sorted(invalid):
+        for op in estimates[label, flag]:
+            op.pop(flag, None)
+        key = f"{flag}:{label}"
+        records.pop(key, None)
+        retired.append(key)
+    for edge in gd.get("edges") or []:
+        data = edge.get("data") or {}
+        label = data.get("relation") or edge.get("label")
+        for flag in ("functional", "inverse_functional"):
+            if (label, flag) in invalid:
+                (data.get("axioms") or {}).pop(flag, None)
+    return retired
+
+
 def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
     """按 payload.kind 把公理写入画布 graph_data（schema 权威键 + data.axioms）。
 
@@ -196,6 +237,8 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
         op_ = ops_by_label.get(label)
         if op_ is None:
             return {"skipped": f"谓词不在 TBox: {label}"}
+        if op_.get("domain") and op_.get("range") and op_["domain"] != op_["range"]:
+            return {"skipped": f"谓词定义域和值域不同，不能直接应用该公理: {label}"}
         if op_.get("transitive"):
             return {"skipped": f"「{label}」已声明传递性"}
         op_["transitive"] = True
@@ -209,6 +252,8 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
         op_ = ops_by_label.get(label)
         if op_ is None:
             return {"skipped": f"谓词不在 TBox: {label}"}
+        if op_.get("domain") and op_.get("range") and op_["domain"] != op_["range"]:
+            return {"skipped": f"谓词定义域和值域不同，不能直接应用该公理: {label}"}
         if op_.get("symmetric"):
             return {"skipped": f"「{label}」已声明对称性"}
         op_["symmetric"] = True
@@ -245,6 +290,8 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
     # ── 派生公理：从已有公理逻辑蕴含的新公理（sound 推导，自动落库留痕）──
     # 单层推导不递归：派生公理的再派生在下次申报时补全
     derived_n = _derive_implied_axioms(gd)
+    if derived_n or kind in ("functional", "inverse_functional"):
+        retire_conflicting_estimates(gd)
 
     proj.graph_data = gd
     flag_modified(proj, "graph_data")
@@ -307,26 +354,27 @@ def _materialize_transitive_closure(gd: dict, predicate: str) -> int:
                 return 0  # 超护栏：只声明不物化（保持声明，浏览侧不展开）
             adj.setdefault(str(e.get("source")), set()).add(str(e.get("target")))
 
-    existing_pairs = {(str(e.get("source")), str(e.get("target")))
-                      for e in gd.get("edges") or []}
-    closure: set[tuple[str, str]] = set()
+    # 按层遍历，环路不会生成自环或重复展开，同一端点的其他谓词不影响闭包。
+    from collections import deque
+    closure: list[tuple[str, str]] = []
+    for start in sorted(adj):
+        seen = {start}
+        queue = deque([(start, 0)])
+        while queue:
+            cur, depth = queue.popleft()
+            if depth >= 16:
+                continue
+            for nxt in sorted(adj.get(cur, ())):
+                if nxt in seen:
+                    continue
+                seen.add(nxt)
+                queue.append((nxt, depth + 1))
+                if depth:
+                    if len(closure) >= TRANSITIVE_MAX_INFERRED:
+                        return 0  # 不发布不完整闭包
+                    closure.append((start, nxt))
 
-    def _walk(start: str, cur: str, depth: int) -> None:
-        if depth > 16:  # 深度护栏
-            return
-        for nxt in adj.get(cur, ()):
-            if (start, nxt) not in existing_pairs and (start, nxt) not in closure:
-                closure.add((start, nxt))
-                if len(closure) > TRANSITIVE_MAX_INFERRED:
-                    return
-            _walk(start, nxt, depth + 1)
-
-    for start in list(adj):
-        _walk(start, start, 0)
-        if len(closure) > TRANSITIVE_MAX_INFERRED:
-            break
-
-    for (s, t) in closure:
+    for s, t in closure:
         gd.setdefault("edges", []).append({
             "id": f"e_inf_{abs(hash(f'{s}|{predicate}|{t}')) % 10 ** 12}",
             "source": s, "target": t, "type": "smoothstep",
@@ -548,8 +596,11 @@ def _derive_implied_axioms(gd: dict) -> int:
         inv = str(op_.get("inverse_of") or "")
         if not inv or inv not in ops_by_label or inv == lbl:
             continue
+        target = ops_by_label[inv]
+        if any(op_.get(a) and target.get(b) and op_[a] != target[b]
+               for a, b in (("domain", "range"), ("range", "domain"))):
+            continue
         if op_.get("functional"):
-            target = ops_by_label[inv]
             if not target.get("inverse_functional"):
                 target["inverse_functional"] = True
                 _declare(f"inverse_functional:{inv}",
@@ -851,7 +902,7 @@ _OP_AXIOM_FIELDS = ("functional", "transitive", "symmetric", "inverse_functional
 _CLASS_AXIOM_FIELDS = ("disjoint_with", "equivalent_to", "parent_classes")
 
 
-def carry_over_axioms(old_schema: dict | None, new_schema: dict) -> dict:
+def carry_over_axioms(old_schema: dict | None, new_schema: dict, *, records: dict | None = None) -> dict:
     """全量重建骨架时保留已申报公理（用户/审核资产，不能随重建丢失）。
 
     按类名 / 关系名匹配；新骨架里不存在的目标跳过（例如删档或改名）。
@@ -874,6 +925,14 @@ def carry_over_axioms(old_schema: dict | None, new_schema: dict) -> dict:
         if dst is None:
             continue
         for key in _OP_AXIOM_FIELDS:
+            # 旧数据上的统计和派生约束不能作为新版人工声明继承。
+            record_key = f"{key}:{label}"
+            if key == "inverse_of":
+                record_key = "inverse_of:" + "|".join(sorted((label, str(src.get(key)))))
+            if ((records or {}).get(record_key) or {}).get("origin") in ("statistical", "derived"):
+                continue
+            if any(src.get(k) and dst.get(k) and src[k] != dst[k] for k in ("domain", "range")):
+                continue
             if src.get(key) and not dst.get(key):
                 dst[key] = copy.deepcopy(src[key])
                 op_n += 1

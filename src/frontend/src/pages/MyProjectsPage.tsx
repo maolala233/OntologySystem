@@ -1378,7 +1378,7 @@ const MyProjectsPage: React.FC = () => {
                         }
                     </Form.Item>
 
-                    <Form.Item noStyle shouldUpdate={(a, b) => a.build_target !== b.build_target}>
+                    <Form.Item noStyle shouldUpdate={(a, b) => a.build_target !== b.build_target || a.build_mode !== b.build_mode}>
                         {({ getFieldValue, validateFields }) =>
                             getFieldValue('build_target') === 'structured' ? (
                                 <Form.Item>
@@ -1411,7 +1411,10 @@ const MyProjectsPage: React.FC = () => {
                                         <Button onClick={closeCreateModal}>取消</Button>
                                         <Button type="primary" htmlType="submit" loading={creating}
                                                 icon={<ThunderboltOutlined />}>
-                                            {pendingFiles.length > 0 ? '创建项目并开始构建' : '创建项目'}
+                                            {!pendingFiles.length ? '创建项目'
+                                                : getFieldValue('build_mode') === 'manual' ? '创建项目并上传文档'
+                                                : getFieldValue('build_mode') === 'scheduled' ? '创建项目并预约构建'
+                                                : '创建项目并开始构建'}
                                         </Button>
                                     </Space>
                                 </Form.Item>

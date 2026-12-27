@@ -23,7 +23,7 @@ MAX_SUGGESTIONS = 5
 REVIEW_KINDS = ("new_class", "new_predicate", "cq_suggestion", "axiom_suggestion")
 
 _DIAGNOSIS_SYSTEM = (
-    "你是企业本体构建平台的首轮诊断器。抽取刚完成，请基于给定画像给出最值得人工跟进的改进建议，"
+    "你是企业本体构建平台的首轮诊断器。抽取刚完成，请基于给定画像给出最重要的改进建议，"
     "最多 5 条，按重要性排序。每条输出："
     '{"title":"一句话标题（人话、面向非本体专业用户）",'
     '"reason":"为什么要处理（引用具体数字/名称）",'
@@ -116,15 +116,32 @@ def run_first_diagnosis(project_id: int, trigger: str = "schema_extract") -> int
         if not context["schema_stats"] and not context["scorecard"]:
             return 0
         from app.services.copilot_proposals import _extract_json
-        resp = llm.call_llm(
+        prompts = dict(
             system_prompt=_DIAGNOSIS_SYSTEM,
             user_prompt=("【项目画像】\n" + json.dumps(context, ensure_ascii=False)[:6000]
                          + f"\n【触发时机】{trigger}"),
-            stream=False, json_schema={
-                "name": "diagnosis",
-                "schema": {"type": "object", "properties": {
-                    "suggestions": {"type": "array"}}}})
-        data = _extract_json(resp) or {}
+            max_retries=1)
+        schema = {
+                "type": "object", "required": ["suggestions"],
+                "properties": {"suggestions": {
+                    "type": "array", "maxItems": MAX_SUGGESTIONS,
+                    "items": {"type": "object", "required": ["title", "reason"],
+                              "properties": {
+                                  "title": {"type": "string"}, "reason": {"type": "string"},
+                                  "evidence": {"type": "array", "items": {"type": "string"}},
+                                  "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+                                  "review_kind": {"type": "string"}, "label": {"type": "string"},
+                                  "suggested_cq": {"type": "string"},
+                              }},
+                }}}
+        try:
+            data = _extract_json(llm.call_llm(**prompts, stream=False, json_schema=schema))
+        except Exception as exc:
+            if "did not return valid JSON" not in str(exc):
+                raise
+            data = None
+        if data is None:
+            data = _extract_json(llm.call_llm_text(**prompts)) or {}
         items = data.get("suggestions") if isinstance(data.get("suggestions"), list) else []
 
         pending_titles = {str(r.targets.get("title") or "")

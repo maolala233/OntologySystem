@@ -200,6 +200,8 @@ def _apply_graph_data_memberships(db: Session, project_id: int,
     gd["nodes"] = nodes
     gd["edges"] = edges
     db.execute(update(Project).where(Project.id == project_id).values(graph_data=gd))
+    from app.services.graph_revision import bump_graph_version
+    bump_graph_version(db, project_id)
 
 
 def _add_graph_data_membership(db: Session, project_id: int,

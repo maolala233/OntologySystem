@@ -376,6 +376,23 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
                     v = str(d.get(side) or "")
                     if v in _renames:
                         d[side] = _renames[v]
+    # 清理指向已收敛/不存在父类的悬空 parent 引用，避免结构检查误判与脏层级。
+    _valid_labels = {str(c.get("label")) for c in full_classes if c.get("label")}
+    for c in full_classes:
+        ps = c.get("parent_classes") or ([c.get("parent")] if c.get("parent") else [])
+        cleaned = []
+        for p in ps:
+            p = str(p or "")
+            if p in collapsed_parents:
+                p = collapsed_into.get(p, p)
+            if p and p in _valid_labels and p != str(c.get("label")) and p not in cleaned:
+                cleaned.append(p)
+        if cleaned:
+            c["parent_classes"] = cleaned
+            c["parent"] = cleaned[0]
+        else:
+            c.pop("parent_classes", None)
+            c.pop("parent", None)
     schema["quality"] = {
         **stats,
         "active_classes": len(keep),
@@ -387,6 +404,8 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
         _class_ids = {str((n.get("data") or {}).get("label")): str(n.get("id"))
                       for n in gd.get("nodes") or []
                       if str((n.get("data") or {}).get("type")) in ("owl:Class", "Class")}
+        _surviving_ids = {str(n.get("id")) for n in gd.get("nodes") or []
+                          if str((n.get("data") or {}).get("label")) not in collapsed_parents}
         gd["nodes"] = [n for n in gd.get("nodes") or []
                        if str((n.get("data") or {}).get("label")) not in collapsed_parents]
         _kept_edges = []
@@ -397,8 +416,20 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
                 continue  # 父类自身的层级边随节点移除
             if dom in collapsed_parents:
                 d["domain"] = collapsed_into[dom]
+                dom = collapsed_into[dom]
             if rng in collapsed_parents:
                 d["range"] = collapsed_into[rng]
+                rng = collapsed_into[rng]
+            # 同步重映射画布边端点节点 ID：只改 domain/range 标签会留下
+            # source/target 指向已删除父类节点的悬空边（2026-12-26 实测 442）。
+            if dom and dom in _class_ids:
+                e["source"] = _class_ids[dom]
+            if rng and rng in _class_ids:
+                e["target"] = _class_ids[rng]
+            if str(e.get("source")) not in _surviving_ids or str(e.get("target")) not in _surviving_ids:
+                continue
+            if str(e.get("source")) == str(e.get("target")) and str(d.get("relation")) in ("subclass_of", "SUBCLASS_OF"):
+                continue
             _kept_edges.append(e)
         _by_label = {str(c.get("label")): c for c in schema.get("classes") or []
                      if isinstance(c, dict) and c.get("label")}
@@ -425,6 +456,8 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
     # 重建行表（删除关系再按 blob 重建），会把刚补的多类 instance_of 边冲掉。
     # 治理只改 schema 清单，行表/关系状态由下面显式更新，不需要整图重投影。
     db.execute(update(Project).where(Project.id == project_id).values(graph_data=gd))
+    from app.services.graph_revision import bump_graph_version
+    bump_graph_version(db, project_id)
 
     cls_ids = []
     for label in [c.get("label") for c in archived]:

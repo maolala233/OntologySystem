@@ -208,6 +208,66 @@ def test_repeated_numbered_objects_skip_pairwise_phonetic_comparisons(monkeypatc
     assert not resolution.detect_duplicates(rows)
 
 
+def test_step_details_exclude_ordinary_edges_and_explain_identity(db, project, user):
+    from app.api.ai_actions import build_step_details
+    from app.tasks.pipeline_tasks import _sub_step_result
+
+    edge = {"domain": "应用", "range": "主机", "label": "部署于",
+            "_source_chunk_index": 0, "evidence": '{"from":"订单系统","to":"主机1"}'}
+    project.graph_data = {"schema": {"object_properties": [edge], "classes": [{"label": "应用"}, {"label": "主机"}]}}
+    db.flush()
+    assert not build_step_details(project.id, "schema", "stitch", 20, user, db)["items"]
+    assert _sub_step_result("schema", "stitch", {"stitched_relations": 0}) == "未新增跨段落关系"
+    project.graph_data = {"schema": {"object_properties": [edge, dict(edge, _stitched=True)]},
+                          "identity_discovery": {"limited": True, "decisions": [{
+                              "type": "主机", "labels": ["主机1", "主机1"], "canonical": "one",
+                              "decision": "SAME", "evidence": {"model_verdict": "SAME",
+                              "shared_fields": ["interface_name", "ip"]}}]}}
+    db.flush()
+    result = build_step_details(project.id, "schema", "stitch", 20, user, db)
+    assert result["total"] == 1 and "终点：主机1" in result["items"][0]["detail"]
+    result = build_step_details(project.id, "resolution", "detect", 20, user, db)
+    assert result["notice"] and result["total"] == 1
+    assert "接口名称、IP 地址一致" in result["items"][0]["detail"]
+
+
+def test_skipped_validation_is_not_a_violation():
+    from app.api.pipeline import _decision_row
+    from app.infrastructure.database import ReviewItem
+    row = _decision_row(ReviewItem(item_type="conflict_axiom", status="approved",
+        payload={"conflict_type": "logical", "conflicting_values": [
+            "数据图 120000 三元组超过护栏 100000，本轮跳过 SHACL 验证"]},
+        result_ref={"auto_rule": "conflict_axiom:fast"}))
+    assert row["outcome"] == "已跳过检查"
+    assert "120,000" in row["details"][0][1]
+
+
+def test_build_decisions_separate_model_rule_and_tasks(db, project, user, monkeypatch):
+    from app.api import pipeline
+    from app.infrastructure.database import ReviewItem
+
+    monkeypatch.setattr(pipeline, "pipeline_running_task_id", lambda _: "current")
+    for task, rule in [("old", "llm_review:entity_merge"), ("current", "llm_review:entity_merge"),
+                       ("current", "stale_merge")]:
+        db.add(ReviewItem(project_id=project.id, item_type="entity_merge", payload={},
+                          status="rejected", result_ref={"build_task_id": task, "auto_rule": rule,
+                          "build_stage": "conflicts" if rule == "stale_merge" else "adjudicate"}))
+    db.flush()
+    result = pipeline.pipeline_decisions(project.id, "current", "model", 1, user, db)
+    assert (result["total"], result["models"]) == (2, 1)
+    assert [r["outcome"] for r in result["items"]] == ["保持独立"]
+    rules = pipeline.pipeline_decisions(project.id, "current", "rule", 1, user, db)
+    assert [r["outcome"] for r in rules["items"]] == ["已跳过"]
+    final = pipeline.pipeline_decisions(project.id, "current", "all", 1, user, db, stage="adjudicate")
+    assert final["total"] == final["models"] == 1
+    conflict = pipeline.pipeline_decisions(project.id, "current", "all", 1, user, db, stage="conflicts")
+    assert conflict["total"] == 1 and conflict["models"] == 0
+    row = pipeline._decision_row(ReviewItem(item_type="conflict_axiom", status="approved",
+        reason="logical 冲突: shacl", result_ref={"auto_rule": "conflict_axiom:fast"}))
+    assert row["subject"] == "数据一致性检查" and not row["details"]
+    assert "未单独调用大模型复核" in row["reason"]
+
+
 def test_auto_review_filter_precedes_pagination(db, project, user):
     from app.api.reviews import list_project_reviews
     from app.infrastructure.database import ReviewItem

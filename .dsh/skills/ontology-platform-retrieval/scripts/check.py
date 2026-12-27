@@ -18,6 +18,8 @@ from retrieve import fetch_entities
 
 
 REQUIRED = {
+    "describe_concept", "resolve_objects", "query_objects", "query_relationships",
+    "get_evidence", "explain_result",
     "graph_schema_get", "entity_type_list", "relation_type_list",
     "entity_find", "query_facts", "neighbors_get", "relations_between",
     "subgraph_expand", "paths_find", "shortest_path", "semantic_search",
@@ -50,6 +52,10 @@ def main(argv: list[str] | None = None) -> int:
         report["relations"] = len((schema or {}).get("objectProperties") or [])
         report["skill_resource"] = bool(client.resource(
             "ontology://skill/ontology-retrieval"))
+        # topology-read contract smoke (read-only)
+        probe = client.call("query_objects", {"limit": 1})
+        report["topology_read"] = bool(isinstance(probe, dict) and "total" in probe)
+        report["topology_snapshot"] = (probe or {}).get("snapshot_id") if isinstance(probe, dict) else None
         if ns.class_label:
             total, items = fetch_entities(
                 client, {"class_label": ns.class_label, "include_classes": False})
