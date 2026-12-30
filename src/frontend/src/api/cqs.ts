@@ -11,13 +11,23 @@ export interface CqRow {
     project_id: number;
     question: string;
     answer_criteria: string | null;
-    source: 'manual' | 'evolution';
+    source: 'manual' | 'evolution' | 'auto';
+    standard?: string;
     sort_order: number;
     enabled: boolean;
     created_at: string | null;
 }
 
 export interface CqResultRow {
+    standard?: string;
+    assessment?: 'passed' | 'source_missing' | 'partial' | 'pending' | 'insufficient';
+    reference_note?: string;
+    scope_quote?: string;
+    source_gap?: string;
+    derivation?: { premise: string; rule: string; reasoning: string };
+    retrieved?: boolean;
+    retrieval_coverage?: number;
+    sparql_hit?: boolean;
     cq_id: number;
     question: string;
     answerable: boolean;
@@ -28,6 +38,7 @@ export interface CqResultRow {
     missing?: string;
     criteria?: string;
     judged?: boolean;
+    attribute_sample?: boolean;
     mode?: string;
     /** 指南 P1-1 缺口分流：验收失败位置与建议动作 */
     spec_kind?: 'path' | 'shared' | string;
@@ -88,7 +99,7 @@ export const cqApi = {
 
     /** 手动触发评测（检索式跑通率/证据覆盖率） */
     evaluate: async (projectId: number): Promise<CqEvaluationRow> => {
-        const response = await apiClient.post(`/api/projects/${projectId}/cqs/evaluate`, {});
+        const response = await apiClient.post(`/api/projects/${projectId}/cqs/evaluate`, {}, { timeout: 0 });
         return response.data;
     },
 

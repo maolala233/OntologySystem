@@ -22,7 +22,7 @@ def entity_scope(sources):
         if not isinstance(source, dict):
             continue
         topo = source.get("topology")
-        if not isinstance(topo, dict):
+        if not isinstance(topo, dict) or topo.get("evidence_only"):
             continue
         nodes = {n.get("id"): n for n in topo.get("nodes") or [] if isinstance(n, dict)}
         anchor = topo.get("anchor")
@@ -57,7 +57,7 @@ def previous_scope(question, sources, prev_question=""):
         ordered.sort(key=lambda s: 0 if isinstance(s, dict) and s.get("predicate") == "共享资源候选" else 1)
     for source in ordered:
         data = source.get("topology") if isinstance(source, dict) else None
-        if not isinstance(data, dict) or data.get("mode") not in ("peers", "pair", "neighborhood"):
+        if not isinstance(data, dict) or data.get("evidence_only") or data.get("mode") not in ("peers", "pair", "neighborhood"):
             continue
         try:
             labels = {n["id"]: n["name"] for n in data["nodes"]}

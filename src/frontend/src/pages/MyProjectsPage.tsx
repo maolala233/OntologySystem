@@ -40,7 +40,7 @@ import TechHero, { TECH_COLORS } from '../components/TechHero';
 import { documentsApi } from '../api/documents';
 import { pipelineApi } from '../api/pipeline';
 import { projectsApi } from '../api/projects';
-import dataOntologyApi from '../api/dataOntology';
+
 import StructuredBuildModal from '../features/data-ontology/StructuredBuildModal';
 import { ProjectData } from '../types/ontology';
 import confirmImpact from '../utils/impactConfirm';
@@ -141,6 +141,8 @@ const MyProjectsPage: React.FC = () => {
     // 删除等场景：查询条件没变，用它触发列表重载
     const [reloadTick, setReloadTick] = useState(0);
     // 请求代际：连点翻页/边打字边搜索时，只有最新一次响应可写状态（防旧响应覆盖）
+    const [countsSupported, setCountsSupported] = useState(false);
+    const [structuredEnabled, setStructuredEnabled] = useState(false);
     const fetchGenRef = useRef(0);
 
     // R11：超级管理员（username=admin）可查看/编辑全部用户的项目；普通管理员与普通用户只看自己相关的
@@ -166,6 +168,9 @@ const MyProjectsPage: React.FC = () => {
         })
             .then((r) => {
                 if (gen !== fetchGenRef.current) return;   // 过期响应（如连点翻页）丢弃
+                setCountsSupported(r.structured_counts !== undefined);
+                setStructuredEnabled(!!r.structured_enabled);
+                setStructuredCounts(r.structured_counts ?? {});
                 setProjects(r.items);
                 setTotal(r.total);
                 setLoadError(null);
@@ -185,57 +190,21 @@ const MyProjectsPage: React.FC = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [apiScope, page, keyword, statusFilter, sortField, sortOrder, reloadTick]);
 
-    // 状态统计：一次轻量 /my 取回全部项目（ProjectBrief，不含图谱），前端按 status 汇总。
-    // 原来是对每个状态各发一次 page_size=1 的 count（连总数共 6 个请求），进页面光统计就 6 发。
+    const countGeneration = useRef(0);
     const loadCounts = useCallback(async () => {
+        if (!countsSupported) return;
+        const gen = ++countGeneration.current;
         try {
-            const list = await projectsApi.getMyProjects(apiScope);
-            const next = { ...EMPTY_COUNTS, total: list.length };
-            for (const p of list) {
-                const key = statusOf(p) as StatusKey;
-                if (key in next) next[key] += 1;
-            }
-            setCounts(next);
+            const next = await projectsApi.getMyProjectCounts(apiScope);
+            if (gen === countGeneration.current) setCounts(next);
         } catch {
             // 统计失败不阻塞列表，保留上一次数值
         } finally {
-            setCountsReady(true);
+            if (gen === countGeneration.current) setCountsReady(true);
         }
-    }, [apiScope]);
+    }, [apiScope, countsSupported]);
 
     useEffect(() => { void loadCounts(); }, [loadCounts]);
-
-    // 哪些项目已经有数据本体 + 它的规模（类 = 业务术语数，没术语的表也算）：
-    // 「类/实例」列对结构化项目原来一直是 0，因为它读的是文档本体的 classes_total。
-    // 失败静默——后端没开 DATA_ONTOLOGY_ENABLED 时这里全 404，列表保持原样
-    useEffect(() => {
-        const ids = projects.map((p) => p.id);
-        if (ids.length === 0) return;
-        let cancelled = false;
-        (async () => {
-            const entries = await Promise.all(
-                ids.map(async (id) => {
-                    try {
-                        const status = await dataOntologyApi.getStatus(id);
-                        const compiled = status.sources.find((s) => s.compiled) ?? status.sources[0];
-                        return [
-                            id,
-                            {
-                                ready: !!status.ready,
-                                classes: compiled?.terms || compiled?.tables || 0,
-                            },
-                        ] as const;
-                    } catch {
-                        return [id, { ready: false, classes: 0 }] as const;
-                    }
-                }),
-            );
-            if (!cancelled) setStructuredMap(Object.fromEntries(entries));
-        })();
-        return () => {
-            cancelled = true;
-        };
-    }, [projects]);
 
     // 删除/新建后：列表和统计一起刷新
     const refreshAll = () => {
@@ -256,7 +225,7 @@ const MyProjectsPage: React.FC = () => {
     const [structuredOpen, setStructuredOpen] = useState(false);
     const [structuredSeed, setStructuredSeed] = useState<{ name?: string; description?: string }>({});
     /** project_id → 是否已有编译好的数据本体 + 类数（结构化项目的「类/实例」列靠它） */
-    const [structuredMap, setStructuredMap] = useState<Record<number, { ready: boolean; classes: number }>>({});
+    const [structuredCounts, setStructuredCounts] = useState<Record<number, number>>({});
 
     const openCreateModal = async () => {
         setIsModalOpen(true);
@@ -537,14 +506,14 @@ const MyProjectsPage: React.FC = () => {
         {
             title: '类 / 实例', key: 'stats', width: '10.5%', align: 'center',
             render: (_, project) => {
-                const st = structuredMap[project.id];
+                const termCount = structuredCounts[project.id];
                 // 结构化数据本体：类 = 业务术语（没有术语的表也算一类）；
                 // 实例不落地——行数据还在业务库里，问答时实时查，所以这列标「源库」而不是 0
-                if (st?.ready) {
+                if (termCount && canUseStructuredData) {
                     return (
                         <Tooltip title="数据本体只建类与关系，实例（行数据）仍在业务库里，问答时实时查询">
                             <span className="tk-mono text-xs text-gray-500 whitespace-nowrap">
-                                <span style={{ color: TC.blue }}>{st.classes}</span> 类
+                                <span style={{ color: TC.blue }}>{termCount}</span> 类
                                 {' · '}
                                 <span style={{ color: TC.purple }}>源库</span>
                             </span>
@@ -886,7 +855,7 @@ const MyProjectsPage: React.FC = () => {
                 <div className="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4">
                     <div className="mp-stat px-4 py-3"
                          style={{ '--stat-accent': '#5B8DEF', '--stat-tint': withAlpha('#5B8DEF', 0.09) } as React.CSSProperties}>
-                        <Statistic title="项目总数" value={counts.total}
+                        <Statistic title="项目总数" value={countsReady ? counts.total : '—'}
                                    valueStyle={{ color: '#5B8DEF' }} />
                         <span className="mp-stat-icon"><FolderOpenOutlined /></span>
                     </div>
@@ -902,7 +871,7 @@ const MyProjectsPage: React.FC = () => {
                                         <Statistic
                                             title={<span className="cursor-help">{meta.text}
                                                 <InfoCircleOutlined className="ml-1 text-gray-300 text-xs" /></span>}
-                                            value={counts[countKey]}
+                                            value={countsReady ? counts[countKey] : '—'}
                                             valueStyle={{ color: accent }} />
                                     </div>
                                 </Tooltip>
@@ -917,7 +886,7 @@ const MyProjectsPage: React.FC = () => {
                     否则页面进入时会先空一段、再"补出"这一行（统计数据未回来时 counts 全 0）。
                     2026-11-12：控件统一 32px 高；右侧两个控件固定成组，窄屏换行时不会散开 */}
                 <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
-                    {(!countsReady || counts.total > 0) && (
+                    {(!countsReady || counts.total > 0 || total > 0) && (
                         <div className="tk-query-bar flex flex-wrap items-center gap-1 p-1">
                             <Input
                                 prefix={<SearchOutlined className="text-[#5B8DEF]" />}
@@ -976,7 +945,7 @@ const MyProjectsPage: React.FC = () => {
                         </div>
                     )}
                     <div className="ml-auto flex items-center gap-2">
-                        {(!countsReady || counts.total > 0) && (
+                        {(!countsReady || counts.total > 0 || total > 0) && (
                             <Segmented
                                 className="scope-seg"
                                 value={viewMode}
@@ -991,7 +960,7 @@ const MyProjectsPage: React.FC = () => {
                             骨架管理
                         </Button>
                         <Button
-                            type={!countsReady || counts.total > 0 ? 'primary' : 'default'}
+                            type={!countsReady || counts.total > 0 || total > 0 ? 'primary' : 'default'}
                             icon={<PlusOutlined />}
                             onClick={() => void openCreateModal()}
                             className="mp-new-btn"
@@ -1001,8 +970,7 @@ const MyProjectsPage: React.FC = () => {
                     </div>
                 </div>
 
-                {/* countsReady 之前不判「还没有项目」：列表可能先于统计返回，否则会闪一下空状态 */}
-                {(loading && projects.length === 0) || !countsReady ? (
+                {projects.length === 0 && loading ? (
                     <div className="flex justify-center pt-16 pb-24">
                         <Spin size="large" />
                     </div>
@@ -1017,7 +985,7 @@ const MyProjectsPage: React.FC = () => {
                             </Button>
                         </Empty>
                     </div>
-                ) : counts.total === 0 ? (
+                ) : total === 0 && !keyword && !statusFilter.length ? (
                     <div className="flex flex-col items-center justify-center h-96 px-4">
                         <Empty
                             description="还没有项目，创建第一个项目开始吧！"
@@ -1226,7 +1194,9 @@ const MyProjectsPage: React.FC = () => {
                         <Radio.Group optionType="button" buttonStyle="solid">
                             <Radio.Button value="document">从文档构建</Radio.Button>
                             {canUseStructuredData && (
-                                <Radio.Button value="structured">使用结构化数据构建</Radio.Button>
+                                <Radio.Button value="structured" disabled={!structuredEnabled}>
+                                    使用结构化数据构建{!structuredEnabled && '（服务未启用）'}
+                                </Radio.Button>
                             )}
                         </Radio.Group>
                     </Form.Item>

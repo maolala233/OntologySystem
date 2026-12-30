@@ -81,6 +81,13 @@ def test_mine_business_rules(db, project, monkeypatch):
     from app.infrastructure.database import OntologyRule
     from app.tasks.pipeline_tasks import _mine_business_rules
 
+    from app.infrastructure.database import DocumentChunk, UploadedDocument
+    quote = "若保证金账户关联质押合同，则担保。"
+    doc = UploadedDocument(project_id=project.id, filename="规则.txt", file_path="/tmp/r2.txt",
+                           parse_status="parsed")
+    db.add(doc); db.flush()
+    db.add(DocumentChunk(document_id=doc.id, chunk_index=0, text=quote, char_start=0,
+                         char_end=len(quote)))
     monkeypatch.setattr(
         "app.services.reasoning_service.llm_rule_suggestions",
         lambda db_, proj, doc_rules=None: ([
@@ -92,7 +99,8 @@ def test_mine_business_rules(db, project, monkeypatch):
     )
     project.graph_data = {"schema": {
         "classes": [{"label": "保证金账户"}, {"label": "质押合同"}],
-        "object_properties": [{"label": "关联", "domain": "保证金账户", "range": "质押合同"}]}}
+        "object_properties": [{"label": "关联", "domain": "保证金账户", "range": "质押合同"}],
+        "business_rules": [{"statement": quote, "kind": "约束", "evidence": quote}]}}
     db.commit()
     res = _mine_business_rules(db, project.id)
     assert res["rules_added"] == 1

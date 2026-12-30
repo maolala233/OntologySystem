@@ -23,6 +23,7 @@ import { setUnsavedGuard } from '../../../utils/unsavedGuard';
 import Tip from '../../../shared/Tip';
 import { useImeSafeSearch } from '../../../shared/useImeSafeSearch';
 import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../../../shared/treeKey';
+import { useTreeViewport } from '../../../shared/useTreeViewport';
 import { extractionApi } from '../../../api/extraction';
 import { versionsApi } from '../../../api/governance';
 import { graphApi, graphEditApi, GraphEditResult } from '../../../api/graphview';
@@ -81,6 +82,7 @@ const GraphTab: React.FC<Props> = ({ projectId, active = true, refreshSignal = 0
         query: treeSearchQuery,
         inputProps: treeSearchInputProps,
     } = useImeSafeSearch(200);
+    const treeViewport = useTreeViewport();
     const [manualExpandedKeys, setManualExpandedKeys] = useState<Set<string>>(new Set());
     // 发布 / RAG 同步
     const [isPublished, setIsPublished] = useState(false);
@@ -913,7 +915,7 @@ const GraphTab: React.FC<Props> = ({ projectId, active = true, refreshSignal = 0
                                     prefix={<SearchOutlined className="text-gray-500" />}
                                 />
                             </div>
-                            <div className="flex-1 overflow-auto p-2">
+                            <div ref={treeViewport.ref} className="graph-tree-viewport min-h-0 flex-1 overflow-auto p-2">
                                 <style>{`
                                     .inst-tree, .inst-tree .ant-tree-list, .inst-tree .ant-tree-list-holder,
                                     .inst-tree .ant-tree-list-holder-inner { background: transparent !important; }
@@ -933,7 +935,7 @@ const GraphTab: React.FC<Props> = ({ projectId, active = true, refreshSignal = 0
                                         onAction={() => setTreeSearchValue('')}
                                     />
                                 ) : (
-                                    <Tree height={540} virtual
+                                    <Tree height={treeViewport.height} virtual
                                         showIcon
                                         expandedKeys={Array.from(manualExpandedKeys)}
                                         onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}

@@ -1,5 +1,6 @@
 // 数据本体 API（独立于文档本体接口，前缀 /api/data-ontology）
-import apiClient from './client';
+import { useAuthStore } from '../shared/auth/authStore';
+import apiClient, { sharedGet } from './client';
 
 export interface DataSourceBrief {
     id: number;
@@ -223,6 +224,18 @@ export interface StructuredStatus {
     sources: StructuredSourceStatus[];
 }
 
+async function structuredEnabled() {
+    const allowed = () => {
+        const { user, modules } = useAuthStore.getState();
+        return user && (user.role === 'admin' || modules.includes('data_ontology')) ? user.id : null;
+    };
+    const uid = allowed();
+    if (uid == null) return false;
+    // 只合并进行中的请求，切换账号或更新授权后重新判断。
+    const { enabled } = await sharedGet<{ enabled: boolean }>('/api/projects/structured-enabled');
+    return enabled && uid === allowed();
+}
+
 const base = (projectId: number) => `/api/data-ontology/projects/${projectId}`;
 
 export const dataOntologyApi = {
@@ -257,10 +270,12 @@ export const dataOntologyApi = {
             .post(`${base(projectId)}/sources/db`, payload, { timeout: 120_000 })
             .then((r) => r.data as { id: number; name: string; dialect: string; tables: number }),
 
-    getStatus: (projectId: number) =>
-        apiClient
-            .get<StructuredStatus>(`${base(projectId)}/status`)
-            .then((r) => r.data),
+    getStatus: async (projectId: number): Promise<StructuredStatus> => {
+        if (!await structuredEnabled()) {
+            return { project_id: projectId, has_sources: false, ready: false, default_source_id: null, sources: [] };
+        }
+        return sharedGet<StructuredStatus>(`${base(projectId)}/status`);
+    },
 
     ask: (projectId: number, payload: { question: string; source_id?: number; max_rows?: number }) =>
         apiClient

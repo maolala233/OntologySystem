@@ -67,13 +67,15 @@ def test_axioms_without_explicit_steps_synthesizes_two_steps(pipeline_module):
     # 而不是退化成静态清单里两步全 pending（2026-11-16 实测）
     steps = pipeline_module.build_sub_steps("axioms", _sub(35))
 
-    assert len(steps) == 2
+    assert len(steps) == 3
     assert steps[0]["key"] == "scan"
     assert steps[0]["state"] == "running"
     assert steps[0]["percent"] == 35
-    assert steps[1]["key"] == "business_rules"
+    assert steps[1]["key"] == "data_rules"
     assert steps[1]["state"] == "pending"
-    assert steps[1]["percent"] == 0
+    assert steps[2]["key"] == "business_rules"
+    assert steps[2]["state"] == "pending"
+    assert steps[2]["percent"] == 0
 
 
 def test_axioms_scan_completed_keeps_business_rules_pending(pipeline_module):
@@ -101,8 +103,27 @@ def test_adjudicate_without_explicit_steps_keeps_cq_pending(pipeline_module):
     assert steps[1]["state"] == "pending"
 
 
-def test_resolution_has_three_steps(pipeline_module):
-    steps = _by_key(pipeline_module.build_sub_steps("resolution", _sub(20)))
+def test_cq_terminal_state_preserved(pipeline_module):
+    for state in ("skipped", "failed", "done"):
+        steps = pipeline_module._phase_steps("adjudicate", "cq_eval", state, 100)
+        steps[-1]["result"] = "本轮评测记录"
+        result = _by_key(pipeline_module.build_sub_steps("adjudicate", _sub(100, "completed", steps)))
+        assert result["cq_eval"]["state"] == state
+        assert result["cq_eval"]["result"] == "本轮评测记录"
+
+
+def test_axiom_candidates_not_counted_as_approved(pipeline_module):
+    result = pipeline_module._sub_step_result("axioms", "scan", {"candidates": 8, "axiom_approved": 0})
+    assert "8 条候选" in result and "批准声明 0 条" in result
+
+
+def test_resolution_has_five_steps(pipeline_module):
+    initial = _by_key(pipeline_module.build_sub_steps("resolution", _sub(20)))
+    assert initial["identity"]["state"] == "running"
+    assert initial["load"]["state"] == "pending"
+    steps = _by_key(pipeline_module.build_sub_steps("resolution", _sub(70)))
+    assert steps["identity"]["state"] == "done"
+    assert steps["fusion"]["state"] == "done"
 
     assert steps["load"]["state"] == "done"
     assert steps["detect"]["state"] == "running"
@@ -127,9 +148,10 @@ def test_selfcheck_has_three_steps(pipeline_module):
 
 
 def test_silent_overall_maps_segment_weight(pipeline_module):
-    # 公理扫描占阶段 35%，段内 50% → 阶段整体 17%；业务规则段内 50% → 67%
-    assert pipeline_module._silent_overall("axioms", "scan", 50) == 17
-    assert pipeline_module._silent_overall("axioms", "business_rules", 50) == 67
+    # 公理扫描占阶段 25%，段内 50% → 阶段整体 12%；业务规则段内 50% → 70%
+    assert pipeline_module._silent_overall("axioms", "scan", 50) == 12
+    assert pipeline_module._silent_overall("axioms", "business_rules", 50) == 70
+    assert pipeline_module._silent_overall("axioms", "data_rules", 50) == 32
     # 审查占 40%，段内 50% → 20%；CQ 段内 50% → 70%
     assert pipeline_module._silent_overall("adjudicate", "adjudicate", 50) == 20
     assert pipeline_module._silent_overall("adjudicate", "cq_eval", 50) == 70
@@ -137,7 +159,7 @@ def test_silent_overall_maps_segment_weight(pipeline_module):
 
 def test_display_percent_maps_axiom_scan_phase(pipeline_module):
     # 公理扫描子任务只写段内 percent、不带显式 steps → 展示值折算成阶段整体
-    assert pipeline_module.display_sub_percent("axioms", _sub(50)) == 17
+    assert pipeline_module.display_sub_percent("axioms", _sub(50)) == 12
     # 业务规则段由管线写显式 steps + 已折算的整体 percent → 原样返回
     explicit = [{"key": "scan", "label": "公理扫描", "state": "done", "percent": 100},
                 {"key": "business_rules", "label": "业务规则挖掘",

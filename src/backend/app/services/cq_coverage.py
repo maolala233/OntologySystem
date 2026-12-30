@@ -70,6 +70,52 @@ def _score(terms: list[str], label: str, aliases: list[str]) -> float:
     return score
 
 
+def _instance_support(db, project_id, cqs, schema):
+    """Resolve explicit instance names to unambiguous active classes in one projection."""
+    import re
+    from collections import defaultdict
+    from app.infrastructure.database import Entity
+    classes = {label for kind,label,_ in _elements(schema) if kind == "class"}
+    if not cqs or not classes:
+        return {}
+    labels = defaultdict(set)
+    for cq in cqs:
+        for word in re.findall(r"[\w.-]{2,255}",cq.question):
+            labels[word].add(cq.id)
+            for part in re.split(r"包含|包括|有哪些|的|是什么", word):
+                if len(part) >= 2:
+                    labels[part].add(cq.id)
+                    for prefix in (*classes, "节点", "实例", "系统", "项目", "对象", "记录"):
+                        if prefix and part.startswith(prefix) and len(part) >= len(prefix) + 2:
+                            labels[part[len(prefix):]].add(cq.id)
+            if word.startswith(("与","和","及","、")) and len(word)>2:
+                labels[word[1:]].add(cq.id)
+    if not labels:
+        return {}
+    rows = db.query(Entity.label,Entity.class_label).filter(
+        Entity.project_id==project_id, Entity.is_class_node.is_(False),
+        Entity.status.in_(("auto","approved")),Entity.label.in_(list(labels))).distinct()
+    hits = defaultdict(set)
+    for name,cls in rows:
+        hits[name].add(cls)
+    result = defaultdict(dict)
+    for name, types in hits.items():
+        if len(types)==1 and types <= classes:
+            for cid in labels[name]:
+                result[cid][next(iter(types))] = name
+    from app.services.record_inventory import inventory, projection
+    cache = {}
+    for cq in cqs:
+        spec = projection(cq.question)
+        if spec and spec[0] == "level":
+            evidence = inventory(db, project_id, cq.question, classes, cache=cache)
+            if evidence and evidence.get("subject_verified"):
+                for name, cls, _ in evidence["rows"]:
+                    if cls in classes:
+                        result[cq.id].setdefault(cls, name)
+    return result
+
+
 def attach_cq_links(db: Session, project_id: int, cqs: Iterable[CompetencyQuestion],
                     schema: dict) -> dict:
     """重建 CQ → 元素链接（幂等：先删后插）。返回 {links, covered_cq, total_cq}。"""
@@ -78,9 +124,11 @@ def attach_cq_links(db: Session, project_id: int, cqs: Iterable[CompetencyQuesti
     cq_list = list(cqs or [])
     total_links = 0
     covered = 0
+    missing = []
     for cq in cq_list:
         terms = _question_terms(cq.question)
         if not terms or not elements:
+            missing.append(cq)
             continue
         scored = []
         for etype, label, aliases in elements:
@@ -91,6 +139,8 @@ def attach_cq_links(db: Session, project_id: int, cqs: Iterable[CompetencyQuesti
         picked = scored[:_MAX_PER_CQ]
         if picked:
             covered += 1
+        else:
+            missing.append(cq)
         for s, etype, label in picked:
             db.add(CqElementLink(
                 project_id=project_id,
@@ -101,6 +151,13 @@ def attach_cq_links(db: Session, project_id: int, cqs: Iterable[CompetencyQuesti
                 score=min(round(s / 6.0, 3), 1.0),
                 evidence={"terms": terms[:20]},
             ))
+            total_links += 1
+    for cid, support in _instance_support(db, project_id, missing, schema).items():
+        covered += 1
+        for label,name in support.items():
+            db.add(CqElementLink(project_id=project_id, cq_id=cid, element_type="class",
+                     element_label=label, match_method="lexical", score=1.0,
+                     evidence={"instance": name, "class": label}))
             total_links += 1
     logger.info("[cq_coverage] project=%s links=%s (deleted=%s) covered=%s/%s",
                 project_id, total_links, deleted, covered, len(cq_list))
@@ -125,6 +182,11 @@ def coverage_report(db: Session, project_id: int, schema: dict) -> dict:
         bucket = by_cq.setdefault(lk.cq_id, {"class": [], "relation": []})
         bucket[lk.element_type].append(lk.element_label)
         (linked_classes if lk.element_type == "class" else linked_relations).add(lk.element_label)
+    # Older builds can be inspected without mutating historical links.
+    support_by_id = _instance_support(db, project_id, [c for c in cqs if c.id not in by_cq], schema)
+    for cid, support in support_by_id.items():
+        by_cq[cid] = {"class": sorted(support), "relation": []}
+        linked_classes.update(support)
     per_cq = []
     uncovered = []
     for cq in cqs:

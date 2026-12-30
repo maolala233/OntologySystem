@@ -5,6 +5,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 from sqlalchemy import create_engine
 import datetime
+import json
 import time
 import bcrypt
 from app.core.config import settings
@@ -414,6 +415,14 @@ class OntologyVersion(Base):
     )
 
 
+class ProjectBuildArtifact(Base):
+    __tablename__ = "project_build_artifacts"
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    graph_version = Column(BigInteger)
+    report = Column(JSON)
+    cq_cache = Column(JSON)
+
+
 class GraphSnapshot(Base):
     """图快照（02 §3.7）：发布/回滚/备份的不可变副本，MinIO 存储。"""
     __tablename__ = "graph_snapshots"
@@ -613,6 +622,9 @@ DB_URL = settings.DATABASE_URL
 if DB_URL.startswith("mysql"):
     engine = create_engine(
         DB_URL,
+        # PyMySQL transmits escaped SQL. Avoid expanding every CJK character
+        # into six ASCII characters before the driver escapes backslashes.
+        json_serializer=lambda obj: json.dumps(obj, ensure_ascii=False, separators=(",", ":")),
         pool_pre_ping=True,
         pool_recycle=3600,
         pool_size=20,
@@ -630,9 +642,36 @@ if DB_URL.startswith("mysql"):
         try:
             cur = dbapi_conn.cursor()
             cur.execute("SET SESSION net_read_timeout=600, net_write_timeout=600")
+            cur.execute("SELECT @@SESSION.max_allowed_packet")
+            _connection_record.info["packet_bytes"] = int(cur.fetchone()[0])
             cur.close()
         except Exception:  # noqa: BLE001 —— 老库/代理无权限时静默跳过
             pass
+    @_sa_event.listens_for(engine, "before_cursor_execute")
+    def _check_graph_packet(conn, cursor, statement, parameters, context, executemany):
+        # A rejected large packet closes the socket, hiding the cause behind
+        # error 2006. Check large bound graph writes before sending any bytes.
+        if executemany or not isinstance(parameters, dict) or "graph_data" not in parameters:
+            return
+        payload = parameters["graph_data"]
+        limit = conn.info.get("packet_bytes")
+        if not limit or not isinstance(payload, str) or len(payload) * 4 + 4096 < limit:
+            return
+        size = len(statement.encode("utf-8")) + 3
+        for param in parameters.values():
+            if isinstance(param, str):
+                # Bound peak memory by escaping a slice at a time with the
+                # active driver's quoting rules (including NO_BACKSLASH_ESCAPES).
+                for offset in range(0, len(param), 1024 * 1024):
+                    chunk = param[offset:offset + 1024 * 1024]
+                    size += len(cursor.mogrify("%s", (chunk,)).encode("utf-8")) - 2
+            else:
+                size += len(str(param).encode("utf-8"))
+        if size >= limit:
+            raise ValueError(
+                f"图谱写入超过数据库单包限制，预计 {size / 1048576:.1f} MiB，"
+                f"当前连接上限 {limit / 1048576:.1f} MiB。请调高 MySQL max_allowed_packet "
+                "并重启后端和构建进程以刷新连接。")
 else:
     engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -972,15 +1011,21 @@ def _register_graph_rows_listener() -> None:
         from app.services.graph_rows import sync_project_rows
 
         for proj in dirty:
-            rows = SessionLocal()
+            # Mandatory extraction projections and the outbox must commit with the
+            # locked project. The child Session joins the parent's open transaction.
+            atomic = bool(session.info.get("require_graph_rows") and session.get_bind().dialect.name == "mysql")
+            rows = (SessionLocal(bind=session.connection(), join_transaction_mode="rollback_only")
+                    if atomic else SessionLocal())
             try:
                 # 主事务已持有项目行锁并会提交 graph_version；行表重建会话不再
                 # 反向 UPDATE projects（否则与未提交主事务互相等待直至 50s 超时）。
                 rows.info["defer_graph_version_bump"] = True
                 # 不同项目同时重建行表时避免 DELETE 的间隙锁互相阻塞后续 INSERT。
-                if rows.get_bind().dialect.name == "mysql":
+                if not atomic and rows.get_bind().dialect.name == "mysql":
                     rows.connection(execution_options={"isolation_level": "READ COMMITTED"})
-                sync_project_rows(rows, proj.id, proj.graph_data)
+                projection = sync_project_rows(rows, proj.id, proj.graph_data)
+                if atomic:
+                    session.info["projection_delta"] = projection.get("delta")
                 # M4（02 §5）：图变更 → outbox 事件，worker-graph 消费同步 Neo4j（同事务写）
                 rows.add(OutboxEvent(aggregate_type="project", aggregate_id=proj.id,
                                      event_type="project.graph_rebuilt",
@@ -1016,6 +1061,34 @@ class OntologyRule(Base):
     then_predicate = Column(String(128), nullable=False)
     enabled = Column(Boolean, nullable=False, server_default="1")
     created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
+
+
+class ReasoningRuleV2(Base):
+    """Versioned unified rule definitions (rule.v2). Legacy CRUD stays in ontology_rules.
+
+    A project keeps one row per semantic fingerprint; revisions change only when the
+    rule semantics change. Evidence and manual decisions are preserved independently.
+    """
+    __tablename__ = "reasoning_rules_v2"
+    __table_args__ = (
+        UniqueConstraint("project_id", "fingerprint", name="uk_reasoning_rule_v2_fp"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, nullable=False, index=True)
+    rule_key = Column(String(160), nullable=False, default="")
+    revision = Column(Integer, nullable=False, server_default="1")
+    fingerprint = Column(String(64), nullable=False, index=True)
+    kind = Column(String(32), nullable=False)
+    origin = Column(String(32), nullable=False, server_default="manual")
+    state = Column(String(24), nullable=False, server_default="candidate")
+    name = Column(String(255), nullable=False, server_default="")
+    spec = Column(JSON, nullable=False)
+    evidence = Column(JSON, nullable=True)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"))
+    updated_at = Column(DateTime, nullable=False, server_default=sa_text("CURRENT_TIMESTAMP"),
+                        onupdate=datetime.datetime.utcnow)
 
 
 class ReasoningResult(Base):

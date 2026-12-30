@@ -143,6 +143,16 @@ apiClient.interceptors.response.use(
         const status = error.response?.status;
         const original = error.config || {};
 
+        // Retry only safe reads. Never replay a build or a mutation after a lost connection.
+        if (status === 503 && error.response?.data?.code === 'DATABASE_UNAVAILABLE'
+            && original.method === 'get' && !original.signal?.aborted) {
+            const attempt = original._dbRetry ?? 0;
+            if (attempt < 4) {
+                original._dbRetry = attempt + 1;
+                await new Promise(resolve => setTimeout(resolve, 2000 * 2 ** attempt + Math.random() * 450));
+                if (!original.signal?.aborted) return apiClient(original);
+            }
+        }
         if (status === 401 && !original._retry) {
             original._retry = true;
             const outcome = await refreshSessionOnce();

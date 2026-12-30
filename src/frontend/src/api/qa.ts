@@ -31,9 +31,53 @@ export interface VerifiedClaimGroup {
     paths?: { from: string; to: string; length: number; edges: string[] }[];
 }
 
+export interface InferenceSummary {
+    incomplete_records?: number;
+    report_id?: string;
+    snapshot: string;
+    facts: number;
+    total: number;
+    rules: number;
+    rules_declared?: number;
+    rules_executable?: number;
+    implications_executable?: number | null;
+    governance?: { concepts: number; snapshots: number; paused: number; drift_checks?: number; drift_violations?: number } | null;
+    composed?: number;
+    recovered_records?: number;
+    fusion?: { groups?: number; reviewed?: number; pending?: number; stop_reason?: string };
+    rules_complete?: boolean;
+    rule_groups?: { rule_id: string; predicate: string; reason: string; composition: boolean; count: number; first: number }[];
+    quarantined_rules?: number;
+    rule_states?: Record<string, number>;
+    statistics_candidates?: number;
+    structural_patterns?: number;
+    skipped_rules: number;
+    derived?: number;
+    types?: number;
+    constraints?: number;
+    constraint_violations?: number;
+    templates: number;
+    counts: Record<string, number>;
+    labels: Record<string, string>;
+    complete: boolean;
+    limits: string[];
+    audit?: { rules_added?: number; rejected?: number; reasons?: string[];
+        patterns?: { mined?: number; validated?: number; rejected?: number } };
+}
+
+export interface Inventory {
+    title: string; columns: string[]; rows: string[][]; locations: string[];
+    total: number; empty: number; issues: number; missing: number;
+}
+
 export interface VerifiedClaims {
+    inventory?: Inventory;
+    report?: InferenceSummary;
     premises?: { file?: string; chunk?: number; predicate: string; from_label?: string; to_label?: string }[];
     operation?: string;
+    count?: number;
+    members?: { id: number; name: string; hops: number }[];
+    incomplete_scan?: boolean;
     heading?: string;
     entity_id?: number;
     anchor_chunk?: number;
@@ -66,6 +110,7 @@ export interface TopologyNode {
     chunk: number | null;
 }
 export interface TopologyRoute {
+    evidenceRef?: number;
     target: number;
     nodes: number[];
     // null marks a cross-record comparison. It must never become a directed graph edge.
@@ -75,6 +120,10 @@ export interface TopologyRoute {
     basis: string;
 }
 export interface QaTopology {
+    evidence_only?: boolean;
+    schema_only?: boolean;
+    restored?: boolean;
+    context_only?: boolean;
     historical?: boolean;
     mode: 'pair' | 'peers' | 'neighborhood';
     anchor: number;
@@ -175,9 +224,13 @@ export interface TopologyContract {
 }
 
 export interface QaTraceStep {
+    budget?: { total_s: number; call_s: number; reserve_s: number; target_s: number; automatic: boolean };
+
     origin?: 'model' | 'platform' | string;
     diagnostics?: {
         inference_enabled?: boolean; rules_loaded?: number | null; rules_usable?: number | null;
+        rules_declared?: number | null; rules_executable?: number | null;
+        rule_states?: Record<string, number> | null;
         request_id: string; reason?: string | null; graph_generation?: string | null;
         status: 'running' | 'stopped' | 'failed' | 'complete' | 'partial' | 'fallback';
         elapsed_ms: number; tool_ms: number; source_count: number;
@@ -384,7 +437,9 @@ export async function askQuestionJson(
         ...(options?.graph_agent !== undefined ? { graph_agent: options.graph_agent } : {}),
         ...(options?.qa_mode ? { qa_mode: options.qa_mode } : {}),
         ...(options?.knowledge_domain ? { knowledge_domain: options.knowledge_domain } : {}),
-    });
+        model_config_id: options?.model_config_id,
+        conversation_id: options?.conversation_id,
+    }, { timeout: 0, signal: options?.signal });
     return resp.data;
 }
 

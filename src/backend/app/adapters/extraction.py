@@ -279,7 +279,7 @@ def _cache_put(key: str, payload: dict) -> None:
 # ── 默认 LLM 调用（provider → LLMClient）──
 
 def _default_llm_call(model_override: Optional[dict],
-                      model_config_id: Optional[int] = None):
+                      model_config_id: Optional[int] = None, project_id: Optional[int] = None):
     """返回 (model_name, call)。call(system, user, json_schema) -> dict | None。"""
     from app.adapters.provider import ModelPurpose, resolve_provider
     from app.infrastructure.database import SessionLocal
@@ -288,7 +288,7 @@ def _default_llm_call(model_override: Optional[dict],
     override = model_override if (model_override or {}).get("base_url") else None
     db = SessionLocal()
     try:
-        resolved = resolve_provider(ModelPurpose.EXTRACT, db=db,
+        resolved = resolve_provider(ModelPurpose.EXTRACT, db=db, project_id=project_id,
                                     request_override=override, config_id=model_config_id)
     finally:
         db.close()
@@ -315,6 +315,8 @@ def _default_llm_call(model_override: Optional[dict],
             return _loads_loose(out["content"])
         return out if isinstance(out, dict) else None
 
+    from app.services.model_batches import capacity
+    call.parallelism = capacity(resolved.params)
     return resolved.model_name, call
 
 
@@ -796,7 +798,7 @@ def extract_schema(chunks: list, base_uri: str,
                    guidance: Optional[str] = None,
                    strict_config: Optional[list[dict]] = None,
                    structure_maps_seed: Optional[list[dict]] = None,
-                   parallelism: int | None = None) -> SchemaExtractionResult:
+                   parallelism: int | None = None, project_id: int | None = None) -> SchemaExtractionResult:
     """分块并行抽取 TBox → 归并去重（label_normalized）→ 跨切片关系缝合 → 悬空引用建占位类标记 pending。
 
     - 并行线程预算统一取 settings.LLM_MAX_CONCURRENCY（与全局模型并发闸同源）
@@ -832,9 +834,10 @@ def extract_schema(chunks: list, base_uri: str,
             phase_cb(phase, done, total, extra)
 
     if llm_call is None:
-        model_name, llm_call = _default_llm_call(model_override, model_config_id)
+        model_name, llm_call = _default_llm_call(model_override, model_config_id, project_id)
     else:
         model_name = str((model_override or {}).get("model_name") or "injected")
+    workers = min(workers, getattr(llm_call, "parallelism", workers))
     known: list[str] = list(known_classes or [])
 
     wl = parse_strict_config(strict_config)
@@ -1886,7 +1889,8 @@ INSTANCE_SYSTEM_PROMPT = (
     "一行记录的主体请用名称列（字段名/名称/系统名称/接口编码等）作 label，序号放进 props。"
     "列名、表名、栏目名本身也不是实例。整张清单的主体都是业务编码（产品码/校验码等）时，"
     "才可用该编码作 label。"
-    "同一实体的多种称呼都出现时各抽一次，后续消解会合并。\n"
+    "同一实体的多种称呼都出现时各抽一次，后续消解会合并。"
+    "仅当代词在原文中有唯一明确指向时，关系端点使用所指对象的原名，证据保留完整上下文。禁止猜测指代。\n"
     "3. 每个实例/关系必须给出 evidence：从切片中逐字摘录的原句；没有原文依据的不要抽。"
     "页眉、页脚、页码、水印与密级标识（如「内部资料」「禁止外传」「机密」及页边日期）"
     "属于版式文字，不是业务事实：不要据此抽实体/关系，也不要把它写进 evidence。\n"
@@ -2048,11 +2052,11 @@ def _instance_user_prompt(chunk_text: str, tbox_summary: dict, known_entities: l
 
 
 def _dedupe_entities(entities: list) -> list:
-    """同 chunk 内 (norm label, class) 去重，保留 confidence 最高者（跨 chunk 交给消解层）。"""
+    """同 chunk 内原名、类、属性均一致时去重，保留 confidence 最高者（跨 chunk 交给消解层）。"""
     best: dict[tuple, Any] = {}
     order: list[tuple] = []
     for e in entities:
-        key = (normalize_label(e.label), normalize_label(e.class_label))
+        key = (e.chunk_index, e.label, e.class_label, json.dumps(e.props, sort_keys=True, ensure_ascii=False, default=str))
         if key not in best:
             best[key] = e
             order.append(key)
@@ -2108,7 +2112,7 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
                       pattern_enabled: bool = False,
                       structure_maps: list[dict] | None = None,
                       questions: list[dict] | None = None,
-                      parallelism: int | None = None) -> ExtractionResult:
+                      parallelism: int | None = None, project_id: int | None = None) -> ExtractionResult:
     """ABox 抽取（04 §4）：分块并行 → 严格闸门（apply_gate）→ 统计。
 
     tbox_summary：{"classes": {类名: [别名]}, "object_properties": {谓词: {domain, range}}}
@@ -2130,7 +2134,7 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
         return result
 
     if llm_call is None:
-        model_name, llm_call = _default_llm_call(model_override, model_config_id)
+        model_name, llm_call = _default_llm_call(model_override, model_config_id, project_id)
     else:
         model_name = str((model_override or {}).get("model_name") or "injected")
     known = list(known_entities or [])
@@ -2214,6 +2218,7 @@ def extract_instances(chunks: list, tbox_summary: dict, base_uri: str,
     cache_hits = 0
     _t_parallel = time.perf_counter()
     workers = _llm_max_workers()
+    workers = min(workers, getattr(llm_call, "parallelism", workers))
     if parallelism is not None:
         workers = min(workers, max(1, int(parallelism)))
     with ThreadPoolExecutor(max_workers=workers) as pool:

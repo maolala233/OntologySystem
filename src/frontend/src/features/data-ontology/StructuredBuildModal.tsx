@@ -280,7 +280,7 @@ const StructuredBuildModal: React.FC<Props> = ({ open, onClose, seed, onFinished
             footer={footer}
             width={phase === 'config' ? 620 : 960}
             maskClosable={false}
-            destroyOnClose
+            destroyOnHidden
             className="mp-modal"
         >
             {phase === 'config' && (

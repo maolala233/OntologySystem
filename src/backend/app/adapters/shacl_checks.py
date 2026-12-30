@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from app.adapters.conflicts import ConflictRecord, ConflictType, ResolutionStrategy
 
-# 数据图规模护栏：超过后跳过验证（记 warning 违例），防超大项目拖死检测任务
+# 数据图规模护栏：超过后按完整关系索引执行平台生成的约束
 MAX_DATA_TRIPLES = 60000
 
 _SEVERITY = {
@@ -261,17 +261,107 @@ def build_shacl_shapes(schema: dict) -> Any:
     return shapes
 
 
+def _indexed_validation(ents, rels, schema, entity_index):
+    """Evaluate generated class, disjointness and cardinality shapes over full adjacency."""
+    from collections import defaultdict
+    from rdflib import RDF, Namespace
+    from urllib.parse import unquote
+
+    sh = Namespace("http://www.w3.org/ns/shacl#")
+    shapes = build_shacl_shapes(schema)
+    classes = [c for c in schema.get("classes") or [] if isinstance(c, dict)]
+    names = {c["label"]: c for c in classes if c.get("label")}
+    ids = {c["id"]: c for c in classes if c.get("id")}
+    closure, by_class, types, info = {}, defaultdict(set), {}, {}
+    by_pred = defaultdict(lambda: defaultdict(set))
+    objects = defaultdict(set)
+    def register(i, row):
+        label = row.get("class_label")
+        if i is None or not label or i in types:
+            return
+        if label not in closure:
+            closure[label] = {_cls_ref(c) for c in _class_ancestors(label, names, ids)}
+        types[i] = closure[label]
+        info[i] = row
+        for c in types[i]:
+            by_class[c].add(i)
+    for row in ents:
+        register(row.get("id"), row)
+    wanted = {str(o["label"]) for o in schema.get("object_properties") or []
+              if isinstance(o, dict) and o.get("label")}
+    for row in ents:
+        i = row.get("id")
+        attrs = row.get("props") or {}
+        if i not in types:
+            continue
+        for p in wanted.intersection(attrs):
+            if attrs[p] not in (None, ""):
+                literal = ("literal", str(attrs[p]))
+                by_pred[p][i].add(literal)
+                objects[p].add(literal)
+    for edge in rels:
+        p = str(edge.get("predicate") or "").strip()
+        if p not in wanted:
+            continue
+        a, b = edge.get("subject_id"), edge.get("object_id")
+        for i in (a, b):
+            if i not in types and i in entity_index:
+                register(i, entity_index[i])
+        if a in types and b in types:
+            by_pred[p][a].add(b)
+            objects[p].add(b)
+    def label(ref):
+        return unquote(str(ref).split("urn:o:prop:")[-1])
+    found = []
+    for ns in shapes.subjects(RDF.type, sh.NodeShape):
+        ps = shapes.value(ns, sh.property)
+        subject, obj = shapes.value(ns, sh.targetSubjectsOf), shapes.value(ns, sh.targetObjectsOf)
+        target = shapes.value(ns, sh.targetClass)
+        path = shapes.value(ps, sh.path) if ps is not None else None
+        p = label(path or subject or obj) if path or subject or obj else "shacl"
+        rows = by_pred[p]
+        focus = by_class[target] if target is not None else objects[p] if obj else rows
+        allowed = set(shapes.objects(ns, sh["class"]))
+        union = shapes.value(ns, sh["or"])
+        if union:
+            allowed.update(shapes.value(branch, sh["class"]) for branch in shapes.items(union))
+        neg = shapes.value(ns, sh["not"])
+        forbidden = shapes.value(neg, sh["class"]) if neg else None
+        lo = shapes.value(ps, sh.minCount) if ps else None
+        hi = shapes.value(ps, sh.maxCount) if ps else None
+        message = str(shapes.value(ps or ns, sh.message))
+        tag = message.split("]", 1)[0].lstrip("[")
+        examples = []
+        for i in focus:
+            node_types = types.get(i, set())
+            count = len(rows.get(i, ()))
+            if ((allowed and allowed.isdisjoint(node_types)) or forbidden in node_types
+                    or (lo is not None and count < int(lo)) or (hi is not None and count > int(hi))):
+                if len(examples) < 20:
+                    row = info.get(i, {})
+                    examples.append({"uri": row.get("uri") or "", "label": row.get("label") or "",
+                                     "class": row.get("class_label") or ""})
+        if examples:
+            found.append(ConflictRecord(conflict_type=ConflictType.LOGICAL,
+                severity=_SEVERITY.get(tag, "medium"), entity_uri=examples[0]["uri"] or "shacl:*",
+                property_name=p, conflicting_values=[message], sources=examples,
+                recommended_action=ResolutionStrategy.MANUAL_REVIEW, guide=_guide_for(tag, message)))
+    return found
+
+
 def detect_shacl_conflicts(ents: list, rels: list, schema: dict | None = None,
                            entity_index: dict | None = None) -> list[ConflictRecord]:
     """SHACL 验证（LOGICAL）：画布公理 → shapes，ABox → data graph，pyshacl 校验。
 
     ents/rels：_as_ent/_as_rel 形状（detect_conflicts 已归一）；
     schema：graph_data.schema；entity_index：{实体id: {uri,label,class_label}} 全量索引。
-    pyshacl 不可用或数据图超护栏时返回空（不阻断其它冲突类型）。
+    大图使用索引校验，避免物化全量 RDF。
     """
     schema = schema or {}
     if not (schema.get("classes") or schema.get("object_properties")):
         return []
+    if len(ents) + len(rels) + sum(len(e.get("props") or {}) for e in ents) > MAX_DATA_TRIPLES:
+        return _indexed_validation(ents, rels, schema, entity_index or {})
     try:
         from pyshacl import validate
         from rdflib import RDF, Namespace
@@ -282,13 +372,7 @@ def detect_shacl_conflicts(ents: list, rels: list, schema: dict | None = None,
     if len(data) == 0:
         return []
     if len(data) > MAX_DATA_TRIPLES:
-        return [ConflictRecord(
-            conflict_type=ConflictType.LOGICAL, severity="low",
-            entity_uri="*", property_name="shacl",
-            conflicting_values=[f"数据图 {len(data)} 三元组超过护栏 {MAX_DATA_TRIPLES}，"
-                                "本轮跳过 SHACL 验证"],
-            sources=[], recommended_action=ResolutionStrategy.MANUAL_REVIEW,
-            guide={"steps": [], "generated_by": "pyshacl"})]
+        return _indexed_validation(ents, rels, schema, entity_index or {})
 
     shapes = build_shacl_shapes(schema)
     try:

@@ -117,12 +117,14 @@ _SUB_STEP_RANGES: dict[str, list[tuple[str, str, int, int]]] = {
         ("read", "读资料", 0, 5),
         ("extract", "识别具体数据", 5, 80),
         ("enrich", "整理数据归属", 80, 85),
-        ("write", "保存数据", 85, 100),
+        ("write", "保存原始抽取结果", 85, 100),
     ],
     "resolution": [
-        ("load", "收集对象与属性", 0, 20),
-        ("detect", "判断是否同一对象", 20, 70),
-        ("merge", "合并重复对象", 70, 100),
+        ("identity", "核对实体身份", 0, 59),
+        ("fusion", "融合身份与关系", 59, 65),
+        ("load", "收集剩余对象", 65, 70),
+        ("detect", "判断同义称呼", 70, 88),
+        ("merge", "合并重复对象", 88, 100),
     ],
     "conflicts": [
         ("scan", "检查资料间矛盾", 0, 55),
@@ -139,10 +141,11 @@ _SUB_STEP_RANGES: dict[str, list[tuple[str, str, int, int]]] = {
 # 阶段整体进度必须按区间折算——否则第一段跑到 50% 时阶段总进度也显示 50%，
 # 而第二段还一点没开始（2026-11-17 用户反馈）。
 _SILENT_STEPS: dict[str, list[tuple[str, str, int, int]]] = {
-    "axioms": [("scan", "检查公理规则", 0, 35),
-               ("business_rules", "数据规则校验", 35, 100)],
+    "axioms": [("scan", "检查公理规则", 0, 25),
+               ("data_rules", "数据规则校验", 25, 40),
+               ("business_rules", "业务规则生成", 40, 100)],
     "adjudicate": [("adjudicate", "复核结果", 0, 40),
-                   ("cq_eval", "检查能否回答业务问题", 40, 100)],
+                   ("cq_eval", "能力问题评测（CQ）", 40, 100)],
 }
 
 
@@ -312,6 +315,14 @@ def _sub_step_result(stage_key: str, step_key: str,
         if step_key == "write":
             return "已保存业务数据"
     if stage_key == "resolution":
+        if step_key in ("identity", "fusion"):
+            data = stats.get("identity_fusion") or stats.get("identity_progress") or {}
+            if step_key == "fusion":
+                n = data.get("merged", stats.get("identity_merged"))
+                return f"合并 {n} 个重复对象" if n is not None else None
+            if data.get("groups") is not None:
+                return (f"已分析 {data.get('reviewed',0)}/{data['groups']} 组，"
+                        f"模型调用 {data.get('calls',0)} 次，调度峰值 {data.get('parallel_peak',0)} 路")
         groups = _n("fusion_groups") or 0
         if groups and step_key == "detect":
             return f"身份候选 {groups} 组，另有相似叫法 {_n('clusters_total') or 0} 组"
@@ -369,18 +380,47 @@ def _sub_step_result(stage_key: str, step_key: str,
             n = _n("candidates")
             if n is None:
                 return None
-            return f"检查并处理了 {n} 条公理规则" if n else "公理规则没有变化"
-        if step_key == "business_rules":
+            approved = _n("axiom_approved")
+            if approved is not None:
+                return f"本轮扫描 {n} 条候选，批准声明 {approved} 条"
+            return f"发现 {n} 条公理候选" if n else "公理规则没有变化"
+        if step_key == "data_rules":
             _dr = _n("data_rules_total")
-            _or = _n("business_rules_total")
-            if _dr is not None or _or is not None:
-                total = (_dr or 0) + (_or or 0)
-                return (f"校验了 {total} 条数据规则（列级 {_dr or 0} / 业务 {_or or 0}）"
-                        if total else "数据规则没有需要调整的地方")
-            n = _n("rules_added")
-            if n is None:
+            if _dr is None:
                 return None
-            return f"AI 校验并补充了 {n} 条数据规则" if n else "数据规则没有需要调整的地方"
+            return f"校验了 {_dr} 条列级数据规则" if _dr else "没有列级数据规则"
+        if step_key == "business_rules":
+            _or = _n("business_rules_total")
+            n = _n("business_rules_added")
+            if n is None:
+                n = _n("rules_added")
+            rejected = _n("business_rules_rejected") or 0
+            if n is None and _or is None:
+                return None
+            msg = f"生成业务规则 {_or if _or is not None else (n or 0)} 条"
+            if n:
+                msg += f"（本轮新增 {n} 条）"
+            if rejected:
+                msg += f"，过滤候选 {rejected} 条"
+            ch = stats.get("business_rules_channels") if isinstance(stats, dict) else None
+            if isinstance(ch, dict) and ch:
+                parts = []
+                for key, name in (("document_rules", "原文"), ("axioms", "公理通道通过"),
+                                  ("structural_paths", "结构启用"), ("statistical_patterns", "统计候选")):
+                    c = ch.get(key) or {}
+                    if not isinstance(c, dict):
+                        continue
+                    count = (c.get("candidates") if key == "statistical_patterns" else c.get("accepted")) or 0
+                    status = str(c.get("status") or "")
+                    if status == "not_run":
+                        parts.append(f"{name}未运行")
+                    elif status == "failed":
+                        parts.append(f"{name}失败")
+                    else:
+                        parts.append(f"{name} {count}")
+                if parts:
+                    msg += "；各通道独立统计：" + " / ".join(parts)
+            return msg
     if stage_key == "selfcheck":
         if step_key == "inspect":
             n = _n("selfcheck_initial")
@@ -423,7 +463,7 @@ _DETAIL_STEPS: dict[str, set[str]] = {
     "resolution": {"load", "detect", "merge"},
     "conflicts": {"scan", "materialize"},
     "selfcheck": {"inspect", "repair", "verify"},
-    "axioms": {"scan", "business_rules"},
+    "axioms": {"scan", "data_rules", "business_rules"},
     "adjudicate": {"adjudicate", "cq_eval"},
 }
 
@@ -437,6 +477,10 @@ def _attach_step_results(stage_key: str, steps: list[dict], stats: dict) -> list
             if text:
                 item["result"] = text
         _key = str(item.get("key") or "")
+        if stage_key == "resolution" and _key == "identity" and item.get("state") == "running":
+            live = stats.get("identity_progress") or {}
+            if live.get("groups"):
+                item["percent"] = min(99, int(100 * live["reviewed"] / live["groups"]))
         _detail = item.get("state") == "done" and _key in _DETAIL_STEPS.get(stage_key, set())
         # 有产物才挂详情：结构表/跨资料关联/展开数据为 0 时不挂
         if _detail and stage_key == "schema" and _key == "extract":
@@ -474,6 +518,8 @@ def _attach_step_results(stage_key: str, steps: list[dict], stats: dict) -> list
         if _detail and stage_key == "axioms":
             if _key == "scan":
                 _detail = int(stats.get("candidates") or 0) > 0
+            elif _key == "data_rules":
+                _detail = int(stats.get("data_rules_total") or 0) > 0
             elif _key == "business_rules":
                 _detail = bool(int(stats.get("data_rules_total") or 0)
                                + int(stats.get("business_rules_total") or 0)
@@ -745,7 +791,7 @@ def _record_merge_outcome(task_id: str, adj: dict,
                           stages: Optional[list[dict]] = None) -> None:
     """把 AI 对相似叫法的判断（合并/保持分开）补进「同义收敛」子进度与阶段结论。
 
-    消解阶段只能报告确定性自动合并数；AI 裁决在最后一阶段才发生。这里把
+    消解子任务报告确定性合并，管线额外执行模型复核。这里把
     裁决结果回填，保证「合并重复对象」小步的数字/明细与 AI 处理记录一致。
     """
     mo = (adj or {}).get("merge_outcome") or {}
@@ -849,6 +895,10 @@ def _friendly_error(e: BaseException | str) -> str:
     """
     msg = str(e)
     low = msg.lower()
+    if "图谱写入超过数据库单包限制" in msg:
+        return msg[msg.index("图谱写入超过数据库单包限制"):][:280]
+    if "max_allowed_packet" in low or "packet bigger than" in low or "(1153," in low:
+        return "图谱写入超过数据库单包限制，请调高 MySQL max_allowed_packet 并刷新后端和构建进程的连接。"
     # 数据库异常必须先于“连接异常”判定：MySQL 重启/OOM 时会抛 "Lost connection to
     # MySQL server" / "Can't connect to MySQL server"，旧逻辑会误报成模型服务连不上
     # （2026-11-13 项目 17 实测：MySQL 容器 OOM 重启，构建失败提示指向模型配置）。
@@ -971,11 +1021,18 @@ def _run_stage_task(task, stage_key: str, stages: list[dict], task_id: str,
             metrics = sub_prog["stats"]
             if stage_key == "schema" and "same_type_predicates" in metrics:
                 _stage(stages, stage_key)["same_type_predicates"] = metrics["same_type_predicates"]
-            if stage_key == "instances" and metrics.get("identity_fusion") is not None:
+            if stage_key == "resolution" and metrics.get("identity_fusion") is not None:
                 fusion = metrics["identity_fusion"]
                 _stage(stages, stage_key)["identity_summary"] = {
                     **{key: fusion.get(key, 0) for key in ("groups", "merged_groups", "different", "pending")},
                     "model_decisions": fusion.get("model_decisions"),
+                    "delta": fusion.get("delta"),
+                    "arrays_reused": fusion.get("arrays_reused", False),
+                    "fusion_seconds": fusion.get("fusion_seconds"),
+                    "write_seconds": fusion.get("write_seconds"),
+                    "reviewed": fusion.get("reviewed", 0),
+                    "unreviewed": max(0, fusion.get("groups", 0) - fusion.get("reviewed", 0)),
+                    "stop_reason": fusion.get("stop_reason"),
                     "missing_evidence": metrics.get("missing_evidence_count", 0),
                 }
             profile_metric(f"{stage_key}_stats", metrics)
@@ -984,98 +1041,543 @@ def _run_stage_task(task, stage_key: str, stages: list[dict], task_id: str,
     return res.result if isinstance(res.result, dict) else {}
 
 
-def _mine_business_rules(db, project_id: int) -> dict:
-    """业务规则挖掘（对标外部 SWRL 规则层）：LLM 通道候选 → 落推理规则表。
+def _mine_business_rules(db, project_id: int, model_config_id=None, cancel=None) -> dict:
+    """四通道统一规则发现（R1）：原文规则 / 公理 / 结构路径 / 统计规律。
 
-    rule_llm 的存在性门禁保证 IF 侧逐字命中骨架白名单（引用素材外的名字弃单），
-    THEN 侧是推导性新关系——规则只在推理引擎里派生新边，不写回事实，错误可停用。
-    与既有采纳门禁（POST /reasoning/rules）差异：管线内自动采纳（全 AI 裁决模式）。
+    空原文规则不再阻断其他通道；无模型配置时不调用模型；候选与拒绝原因全部留痕。
+    返回字段保持旧口径（rules_added/mined/rejected/doc_rules/patterns/evidence）并新增 channels。
     """
+    import hashlib as _hashlib
+    import json as _json
+
+    from sqlalchemy import inspect as _sa_inspect
+
     from app.infrastructure.database import Entity, OntologyRule, Project
-    from app.services.reasoning_service import llm_rule_suggestions
+    from app.services.reasoning_v2.discovery import (
+        DISCOVERY_VERSION, POLICY_VERSION, PROMPT_VERSION, discover, discovery_fingerprint,
+    )
+    from app.services.reasoning_v2.engine import Limits, from_graph_data
+    from app.services.reasoning_v2.quality import may_auto_enable
+    from app.services.reasoning_v2.rules import RuleV2
+    from app.services.reasoning_v2.store import (
+        load_rules, mark_stale_automatic, save_rules,
+    )
+    from app.services.topology_query import snapshot_id
 
     proj = db.query(Project).filter(Project.id == project_id).first()
     if proj is None:
         return {"rules_added": 0, "skipped": "project_not_found"}
-    # 语义采集表·规则层（骨架阶段逐片采集的文档级规则）作先验素材：
-    # IF 侧存在性门禁照常兜底，文档证据只引导不放行
+    source_version = (db.query(Project.graph_version)
+                      .filter(Project.id == project_id).scalar())
     gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
     schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    schema = {**schema, "axiom_records": (gd.get("data") or {}).get("axiom_records") or {}}
     doc_rules = [r for r in (schema.get("business_rules") or [])
-                 if isinstance(r, dict) and str(r.get("statement") or "").strip()]
-    import hashlib as _hashlib
-    import json as _json
+                 if isinstance(r, dict) and (str(r.get("statement") or "").strip() or (r.get("body") and r.get("head")))]
 
-    # Stream the fingerprint so a large graph does not need a second JSON copy.
+    # Cache fingerprint: graph facts + schema + document rules + discovery policy/version.
     facts = _hashlib.sha256()
     for collection in ("nodes", "edges"):
         for item in gd.get(collection) or []:
             facts.update(_json.dumps(item, sort_keys=True, ensure_ascii=False).encode())
             facts.update(b"\n")
+    doc_hashes = sorted(str(x) for x in (schema.get("source_document_hashes") or {}).values()) \
+        if isinstance(schema.get("source_document_hashes"), dict) else []
+    try:
+        from app.infrastructure.database import UploadedDocument as _UD
+        doc_hashes = sorted(set(doc_hashes) | {
+            str(sha) for (sha,) in db.query(_UD.sha256)
+            .filter(_UD.project_id == project_id, _UD.deleted_at.is_(None)).all()
+            if sha})
+    except Exception:  # noqa: BLE001
+        pass
     fp = _hashlib.sha256(_json.dumps({
         "classes": sorted(str(c.get("label")) for c in (schema.get("classes") or [])
                           if isinstance(c, dict)),
-        "relations": sorted(str(o.get("label")) for o in
-                            (schema.get("object_properties") or [])
+        "relations": sorted(str(o.get("label")) for o in (schema.get("object_properties") or [])
                             if isinstance(o, dict)),
-        "rule_version": 3,
+        "rule_version": 10, "model_config_id": model_config_id,
+        "axiom_records": schema["axiom_records"], "class_shapes": schema.get("classes"),
+        "source_docs": schema.get("source_document_ids"),
+        "discovery_version": DISCOVERY_VERSION,
+        "policy": POLICY_VERSION,
+        "prompt": PROMPT_VERSION,
         "source_rules": doc_rules,
+        "document_hashes": doc_hashes,
         "signatures": schema.get("object_properties"),
         "facts_digest": facts.hexdigest(),
         "entities": db.query(Entity).filter(Entity.project_id == project_id).count(),
-    }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    }, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     cache = gd.get("business_rules_cache") if isinstance(gd.get("business_rules_cache"), dict) else {}
-    if cache.get("fingerprint") == fp and isinstance(cache.get("result"), dict):
-        return {**cache["result"], "cached": True}
-    candidates, stats = llm_rule_suggestions(db, proj, doc_rules=doc_rules)
-    existing_n = (db.query(OntologyRule)
-                  .filter(OntologyRule.project_id == project_id).count())
-    added = 0
-    from app.services.rule_scope import declared_signatures, valid_implication
-    classes, declarations = declared_signatures(schema)
-    rejected = 0
-    for i, cand in enumerate(candidates or []):
-        try:
-            signature = (cand["if_subject_class"], cand["if_predicate"], cand["if_object_class"])
-            conclusion = cand["then_predicate"]
-            if not valid_implication(signature, conclusion, classes, declarations):
-                rejected += 1
-                continue
-            db.add(OntologyRule(
-                project_id=project_id,
-                name=str(cand.get("name") or f"自动规则{existing_n + i + 1}")[:128],
-                if_subject_class=str(cand["if_subject_class"])[:128],
-                if_predicate=str(cand["if_predicate"])[:128],
-                if_object_class=str(cand["if_object_class"])[:128],
-                then_predicate=str(cand["then_predicate"])[:128],
-                enabled=True))
-            added += 1
-        except (KeyError, TypeError):  # noqa: PERF203 —— 单条形状异常跳过
-            continue
-    if added:
-        db.commit()
-    result = {"rules_added": added, "invalid_signatures": rejected, "mined": len(candidates or []),
-              "doc_rules": len(doc_rules), "skipped": stats.get("skipped")}
-    if stats.get("skipped"):
-        return result
+    if (cache.get("fingerprint") == fp and isinstance(cache.get("result"), dict)
+            and cache.get("complete", True) and cache["result"].get("complete", True)):
+        return {**cache["result"], "cached": True, "doc_rules": len(doc_rules)}
+
+    snap = snapshot_id(db, project_id)
+    graph = from_graph_data(gd, snapshot=snap)
+
+    # Existing rule.v2 rows (for manual disable decisions) plus schema/legacy rules.
     try:
-        from sqlalchemy import update as _sa_update
+        # Manual/legacy rules must survive; automatic rules are re-discovered each run
+        # and become stale when their source disappears.
+        loaded = load_rules(db, project_id, snapshot=snap)
+        active_before = {r.fingerprint() for r in loaded if r.state == "active"}
+        existing_rules = [
+            r for r in loaded
+            if (r.meta or {}).get("legacy") or r.origin in ("manual", "human")
+            or (r.meta or {}).get("manual_decision")
+        ]
+    except Exception:
+        db.rollback()
+        raise  # Never overwrite manual decisions if the baseline could not be read.
 
-        from app.infrastructure.database import Project as _Project
+    from app.services.axiom_suggestion_service import _build_llm
+    from app.services.auto_adjudication import _llm_for_adjudication
+    client = (_llm_for_adjudication(db, project_id, model_config_id)
+              if model_config_id is not None else _build_llm(db, project_id))
+    # Channel 1a: model-based document rule suggestions — only when raw doc rules exist.
+    llm_status = {"called": False, "model": None, "prompt_version": PROMPT_VERSION}
+    llm_candidates, llm_stats = [], {}
+    if doc_rules:
+        try:
+            from app.services.reasoning_service import llm_rule_suggestions
+            if not client:
+                raise RuntimeError("抽取模型不可用")
+            llm_candidates, llm_stats = llm_rule_suggestions(db, proj, llm=client, doc_rules=doc_rules, cancel=cancel)
+            llm_stats = llm_stats or {}
+            llm_status["called"] = not bool(llm_stats.get("skipped"))
+            if llm_stats.get("skipped"):
+                llm_status["skipped"] = llm_stats["skipped"]
+                if "llm_call_failed" in str(llm_stats["skipped"]):
+                    llm_status["failed"] = True
+            if llm_stats.get("parse_rejected"):
+                llm_status["parse_rejected"] = llm_stats["parse_rejected"]
+        except _PipelineCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 模型失败不阻断结构/统计通道
+            llm_stats = {"skipped": f"llm_call_failed: {str(exc)[:120]}"}
+            llm_status["called"] = False
+            llm_status["failed"] = True
+            llm_status["error"] = str(exc)[:200]
 
-        gd2 = dict(gd)
-        gd2["business_rules_cache"] = {
-            "fingerprint": fp, "result": result,
-            "cached_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        db.execute(_sa_update(_Project).where(_Project.id == project_id)
-                   .values(graph_data=gd2))
+    proposed: list[RuleV2] = []
+    for idx, cand in enumerate(llm_candidates or []):
+        if not isinstance(cand, dict):
+            continue
+        try:
+            # Find a document-rule quote that mentions this candidate's declared terms.
+            quote = ""
+            for row in doc_rules:
+                text = str(row.get("statement") or "") + " " + str(row.get("evidence") or "")
+                if all(str(x) in text for x in (cand.get("if_predicate", ""),
+                                                 cand.get("then_predicate", ""))):
+                    quote = str(row.get("evidence") or "").strip()
+                    break
+            rv2 = RuleV2(
+                id=f"llm:{_hashlib.sha256((str(cand.get('name')) + str(idx)).encode()).hexdigest()[:12]}",
+                kind="implication", origin="document", state="candidate",
+                name=str(cand.get("name") or f"规则{idx + 1}")[:200],
+                variables={"x": str(cand.get("if_subject_class") or ""),
+                           "y": str(cand.get("if_object_class") or "")},
+                body=[{"s": "x", "p": str(cand.get("if_predicate") or ""), "o": "y"}],
+                head={"s": "x", "p": str(cand.get("then_predicate") or ""), "o": "y"},
+                evidence=[{"quote": quote}] if quote else [],
+                scope={"project_id": project_id, "snapshot": snap},
+                meta={"support": cand.get("support"), "llm_reason": cand.get("llm_reason") or "",
+                      "confidence": cand.get("confidence")},
+            )
+            proposed.append(rv2)
+        except Exception:  # noqa: PERF203 —— 形状异常候选跳过并保留原因
+            continue
+
+    # Scan active documents once. Keep exact quote offsets, not the full corpus.
+    from app.infrastructure.database import DocumentChunk, UploadedDocument
+    from app.services.reasoning_v2.discovery import extract_explicit_subclasses
+    wanted = set()
+    for raw in [*doc_rules, *(r.to_dict() for r in proposed)]:
+        evidence = raw.get("evidence")
+        for ev in evidence if isinstance(evidence, list) else [evidence]:
+            item = ev if isinstance(ev, dict) else {"quote": ev}
+            quote = str(item.get("quote") or "").strip()
+            if quote:
+                wanted.add((quote, item.get("document_id", raw.get("document_id")),
+                            item.get("chunk", raw.get("chunk_index"))))
+    from app.services.reasoning_v2.model_review import collect, balanced, semantic_rules
+    from sqlalchemy import func as sql_func
+    materials = {}
+    evidence_chunks, taxonomy_by_pair = [], {}
+    cursor = 0
+    while True:
+        rows = (db.query(DocumentChunk.id, DocumentChunk.document_id, DocumentChunk.chunk_index, DocumentChunk.text)
+                .join(UploadedDocument, UploadedDocument.id == DocumentChunk.document_id)
+                .filter(UploadedDocument.project_id == project_id, UploadedDocument.deleted_at.is_(None),
+                        sql_func.coalesce(DocumentChunk.meta["record_format"].as_string(), "") != "incomplete",
+                        DocumentChunk.id > cursor)
+                .order_by(DocumentChunk.id).limit(128).all())
+        if not rows:
+            break
+        cursor = rows[-1][0]
+        batch = [{"document_id": d, "chunk_index": c, "text": t or ""} for _, d, c, t in rows]
+        for item in extract_explicit_subclasses(batch):
+            taxonomy_by_pair.setdefault((item["child"], item["parent"]), item)
+        for ch in batch:
+            collect(materials, ch)
+            for key in tuple(wanted):
+                quote, doc, chunk = key
+                if doc is not None and doc != ch["document_id"] or chunk is not None and chunk != ch["chunk_index"]:
+                    continue
+                start = ch["text"].find(quote)
+                if start >= 0:
+                    evidence_chunks.append({**ch, "text": quote, "offset": start})
+                    wanted.remove(key)
+    snippets = balanced(materials)
+    semantic_audit = {"scanned": 0, "compiled": 0, "calls": 0}
+    if snippets:
+        if client:
+            db.commit()  # release the read snapshot while awaiting model calls
+            selected, semantic_audit = semantic_rules(client, snippets, schema, cancel)
+            llm_status["called"] = True
+            if semantic_audit["failed"]:
+                llm_status["failed"] = True
+            proposed.extend(selected)
+            evidence_chunks.extend(snippets)
+        else:
+            semantic_audit.update(scanned=len(snippets), unavailable=True)
+            llm_status["failed"] = True
+    taxonomy = list(taxonomy_by_pair.values())
+    schema_disc = {**schema}
+    schema_disc["classes"] = [dict(c) for c in (schema.get("classes") or []) if isinstance(c, dict)]
+    schema_disc["data"] = dict(schema_disc.get("data") or {})
+    schema_disc["data"]["axiom_records"] = dict(schema.get("axiom_records") or schema_disc["data"].get("axiom_records") or {})
+    taxonomy_added = []
+    if taxonomy:
+        by_label = {str(c.get("label")): c for c in schema_disc["classes"] if c.get("label")}
+        for item in taxonomy:
+            child, parent = item["child"], item["parent"]
+            for label in (child, parent):
+                if label not in by_label:
+                    entry = {"label": label, "properties": [], "source_document_id": item.get("document_id"),
+                             "source_chunk_no": item.get("chunk")}
+                    schema_disc["classes"].append(entry)
+                    by_label[label] = entry
+            child_entry = by_label[child]
+            parents = child_entry.setdefault("parent_classes", [])
+            if parent not in parents:
+                parents.append(parent)
+                taxonomy_added.append(item)
+                key = f"subclass_of:{child}|{parent}"
+                schema_disc["data"]["axiom_records"].setdefault(key, {
+                    "origin": "document",
+                    "summary": f"原文声明：{child} 是 {parent} 的子类",
+                    "evidence": {"quote": item["quote"], "document_id": item.get("document_id"),
+                                 "chunk": item.get("chunk")},
+                    "declared_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "human_approved": False,
+                })
+    schema_disc["axiom_records"] = schema_disc["data"]["axiom_records"]
+    schema_use = schema_disc
+
+    discovery_result = discover(
+        graph, schema_use, project_id=project_id, snapshot=snap,
+        doc_rules=doc_rules, proposed_rules=proposed, rules=existing_rules,
+        evidence_chunks=evidence_chunks, llm_status=llm_status,
+        limits=Limits(max_work=1_500_000, deadline=time.monotonic() + 20))
+
+    # Check the candidate batch against the same snapshot before taking the write lock.
+    from app.services.reasoning_v2.engine import run_engine
+    from app.services.reasoning_v2.quality import shadow_check
+    v2_rules = [RuleV2.from_dict(x) for x in discovery_result.get("rules") or []]
+    controlled = {r.fingerprint(): r for r in existing_rules if r.meta.get("manual_decision")}
+    v2_rules = [controlled.get(r.fingerprint(), r) for r in v2_rules]
+    from app.services.reasoning_v2.semantic_paths import discover_compositions
+    if not (db.new or db.dirty or db.deleted):
+        db.commit()
+    paths, analysis = discover_compositions(
+        client, graph, schema_use, discovery_result["patterns"], v2_rules, project_id, snap, cancel)
+    semantic_audit["structure"] = analysis
+    if analysis["failed"] or analysis.get("unavailable") or analysis["evaluated"] < analysis["eligible"]:
+        discovery_result["complete"] = False
+        discovery_result["limits"].append("部分路径未取得完整的模型判断")
+    if cancel:
+        cancel()
+    fresh = [r for r in v2_rules if r.state == "active" and r.origin not in ("manual", "human")
+             and (r.kind == "implication" or r.fingerprint() not in active_before)
+             and not r.meta.get("manual_decision")]
+    shadow = {"ok": True, "checked": len(fresh)}
+    if fresh:
+        base = [r for r in v2_rules if r not in fresh and r.state == "active"]
+        def simulate(plan):
+            return run_engine(graph, plan, schema=schema_use, include_structure=False,
+                              limits=Limits(max_work=1_500_000, deadline=time.monotonic()+12))["summary"]
+        before = simulate(base)
+        after = simulate(base + fresh)
+        shadow.update(shadow_check(before, after, fact_count=len(graph.facts)))
+        if after["constraint_violations"] > before["constraint_violations"]:
+            shadow.update(ok=False, reason="试算产生新的约束冲突，已暂停本轮新增规则")
+        if not before["complete"] or not after["complete"]:
+            shadow.update(ok=False, reason="试算未完整执行，暂不启用新增规则")
+            discovery_result["complete"] = False
+        if not shadow["ok"]:
+            for candidate in fresh:
+                candidate.state, candidate.reason = "quarantined", shadow["reason"]
+            for ch in discovery_result["channels"].values():
+                if ch.get("accepted"):
+                    ch.setdefault("rejected", []).append({"reason": shadow["reason"]})
+            discovery_result["channels"]["document_rules"]["accepted"] = 0
+
+    # Terminal compositions are non-recursive and budgeted separately from logical closure.
+    # Test against all enabled declarations and keep a safe subset if a hub blows up.
+    occupied = {r.fingerprint() for r in v2_rules} | {
+        r.fingerprint() for r in loaded if r.state in ("disabled", "rejected") or r.meta.get("manual_decision")}
+    selected = []
+    for rule in paths:
+        if rule.fingerprint() not in occupied:
+            selected.append(rule)
+            occupied.add(rule.fingerprint())
+    checked = []
+    if selected:
+        base = [r for r in v2_rules if r.state == "active"]
+        trial = run_engine(graph, base + selected, schema=schema_use, include_structure=False,
+                           trial_compositions=True, limits=Limits(
+                               max_work=12_000_000, max_derived=8000,
+                               deadline=time.monotonic()+60, cancel=cancel))["summary"]
+        trials = trial.get("trials", {})
+        analysis["trial_counts"] = trials
+        for r in selected:
+            row = trials.get(r.id)
+            if row and not row["reason"] and row["count"]:
+                r.meta.update(shadow_passed=True, trial_count=row["count"])
+                checked.append(r)
+                continue
+            if not row:
+                reason = "、".join(trial.get("limits", [])) or "规则未通过执行计划校验"
+            else:
+                reason = row["reason"] or "当前事实没有新增的目标对象对"
+            if "上限" in reason:
+                discovery_result["complete"] = False
+                if reason not in discovery_result["limits"]:
+                    discovery_result["limits"].append(reason)
+            r.state, r.reason = "quarantined", reason
+            analysis["rejected"].append({"reason": r.name + " · " + reason})
+        v2_rules.extend(selected)
+    shadow["checked"] += len(selected)
+    shadow["composition_passed"] = len(checked)
+    analysis["enabled"] = len(checked)
+    analysis["examples"] = [dict(name=r.meta["meaning"], path=[step["p"] for step in r.body],
+                                 roles=list(r.variables.values()), shared=bool(r.meta.get("shared_target")),
+                                 conclusion=r.head["p"], count=r.meta["trial_count"],
+                                 review=r.meta["review"]) for r in checked]
+    channel = discovery_result["channels"]["structural_paths"]
+    if analysis.get("shared"):
+        channel.update(status="ok", reason="" if not channel.get("partial") else channel.get("reason"),
+                       candidates=channel.get("candidates", 0) + analysis["shared"],
+                       mined=channel.get("mined", 0) + analysis["shared"])
+    channel.update(accepted=len(checked), model_called=bool(analysis["calls"]),
+                   rejected=analysis["rejected"])
+    if cancel:
+        cancel()
+    # Verify graph version under a short lock only after all model/discovery work;
+    # stale output must never overwrite a newer snapshot.
+    current = db.query(Project.graph_version).filter(Project.id == project_id).with_for_update().first()
+    if current is None or current[0] != source_version:
+        db.rollback()
+        return {"rules_added": 0, "skipped": "graph_changed", "complete": False}
+
+    # Keep pending axiom suggestions from this build as non-executable candidates.
+    try:
+        from app.infrastructure.database import ReviewItem
+        from app.services.reasoning_v2.rules import rule_from_axiom_payload
+        pending_axioms = (db.query(ReviewItem)
+                          .filter(ReviewItem.project_id == project_id,
+                                  ReviewItem.item_type == "axiom_suggestion",
+                                  ReviewItem.status.in_(("pending", "approved", "edited")))
+                          .order_by(ReviewItem.id.desc()).limit(50).all())
+        existing_fp = {r.fingerprint() for r in v2_rules}
+        for item in pending_axioms:
+            payload = item.payload if isinstance(item.payload, dict) else {}
+            cand = rule_from_axiom_payload(payload, project_id=project_id, snapshot=snap,
+                                           review_id=item.id)
+            if cand is None or cand.fingerprint() in existing_fp:
+                continue
+            _ref = item.result_ref if isinstance(item.result_ref, dict) else {}
+            _manual = (payload.get("authorized") is True
+                       or payload.get("human_approved") is True
+                       or (getattr(item, "decided_by", None) is not None
+                           and not _ref.get("auto_rule")))
+            if _manual:
+                cand.state = "active"
+                cand.reason = "人工审核/显式授权"
+            elif payload.get("kind") in ("functional", "inverse_functional", "cardinality",
+                                         "disjoint_with", "subclass_of", "equivalent_classes",
+                                         "transitive", "symmetric", "inverse_of", "subproperty_of"):
+                cand.state = "quarantined"
+            existing_fp.add(cand.fingerprint())
+            v2_rules.append(cand)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[business_rules] 收集公理候选失败，忽略: {type(exc).__name__}")
+    v2_saved = {"created": 0, "updated": 0, "merged": 0, "manual_preserved": 0}
+    table_ok = False
+    try:
+        table_ok = _sa_inspect(db.get_bind()).has_table("reasoning_rules_v2")
+    except Exception:  # noqa: BLE001
+        table_ok = False
+    if table_ok:
+        v2_saved = save_rules(db, project_id, v2_rules, snapshot=snap)
+        # An unconfirmed composition must not survive a partial model response.
+        v2_saved["stale"] = mark_stale_automatic(
+            db, project_id, {r.fingerprint() for r in v2_rules}, snapshot=snap,
+            compositions_only=not discovery_result.get("complete") or bool(llm_status.get("failed")))["stale"]
+
+    else:
+        discovery_result["complete"] = False
+        analysis.update(enabled=0, examples=[], storage_error=True)
+        discovery_result["channels"]["structural_paths"].update(accepted=0, status="failed",
+                                                               reason="规则库未就绪，无法保存结构规则")
+        for r in checked:
+            r.state = "quarantined"
+    # Use actual persisted decisions when reporting active counts.
+    effective_rules = load_rules(db, project_id, snapshot=snap) if table_ok else v2_rules
+    # Legacy ontology_rules compatibility: only verified active implication rules are
+    # mirrored for old CRUD/UI; manual disabled/duplicate keys are preserved.
+    accepted_legacy = []
+    existing_legacy = db.query(OntologyRule).filter(OntologyRule.project_id == project_id).all()
+    existing_keys = {(r.if_subject_class, r.if_predicate, r.if_object_class, r.then_predicate)
+                     for r in existing_legacy}
+    added = 0
+    for rule in effective_rules:
+        if rule.kind != "implication" or rule.state != "active":
+            continue
+        head = rule.head or {}
+        if (rule.meta.get("model_reviewed") or len(rule.body) != 1 or rule.conditions or not rule.body[0].get("p")
+                or head.get("s") != rule.body[0].get("s") or head.get("o") != rule.body[0].get("o")):
+            continue
+        step = rule.body[0]
+        key = (rule.variables.get(step.get("s"), ""), step.get("p"),
+               rule.variables.get(step.get("o"), ""), head.get("p"))
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        row = OntologyRule(
+            project_id=project_id, name=(rule.name or f"自动规则{len(existing_legacy) + added + 1}")[:128],
+            if_subject_class=str(key[0])[:128], if_predicate=str(key[1])[:128],
+            if_object_class=str(key[2])[:128], then_predicate=str(key[3])[:128], enabled=True)
+        db.add(row)
+        accepted_legacy.append((row, rule))
+        added += 1
+    if added:
+        db.flush()
+
+    channels = discovery_result.get("channels") or {}
+    def _channel_brief(ch):
+        if not isinstance(ch, dict):
+            return {}
+        return {k: ch.get(k) for k in
+                ("status", "reason", "candidates", "accepted", "deduped",
+                 "facts_scanned", "facts_deduped", "signatures", "mined",
+                 "material_count", "partial", "model_called", "declared", "breakdown")
+                if k in ch} | {"rejected_count": len(ch.get("rejected") or [])}
+
+    channels["axioms"]["accepted"] = sum(
+        r.id.startswith("axiom:") and r.state == "active" for r in effective_rules)
+    structural = channels.get("structural_paths") or {}
+    reasons = []
+    for name, ch in channels.items():
+        for item in (ch.get("rejected") or [])[:4]:
+            reasons.append(f"{name}: {item.get('reason') if isinstance(item, dict) else item}")
+    if llm_status.get("skipped"):
+        reasons.append(f"原文模型通道：{llm_status['skipped']}")
+    complete = bool(discovery_result.get("complete")) and not llm_status.get("failed")
+    result = {
+        "rules_added": sum(r.kind == "implication" and r.state == "active"
+                           and r.fingerprint() not in active_before for r in effective_rules),
+        "semantic_review": semantic_audit,
+        "mined": len(v2_rules),
+        "business_rules_active": sum(
+            1 for r in effective_rules if r.kind == "implication" and r.state == "active"),
+        "rejected": sum(len(ch.get("rejected") or []) for ch in channels.values()),
+        "reasons": reasons[:12],
+        "complete": complete,
+        "doc_rules": len(doc_rules),
+        "skipped": llm_stats.get("skipped") if not doc_rules else None,
+        "patterns": {
+            "mined": structural.get("mined", len(discovery_result.get("patterns") or [])),
+            "validated": structural.get("accepted", 0),
+            "rejected": len(structural.get("rejected") or []),
+            "path_audit": (gd.get("identity_discovery") or {}).get("path_audit") or {},
+        },
+        "channels": {name: _channel_brief(ch) for name, ch in channels.items()},
+        "rules_v2_saved": v2_saved, "shadow": shadow,
+        "v2_states": {state: sum(1 for r in v2_rules if r.state == state)
+                      for state in sorted({r.state for r in v2_rules})},
+        "evidence": [
+            {"rule_id": r.id, "state": r.state, "kind": r.kind,
+             "evidence_level": (r.meta or {}).get("evidence_level"),
+             **((r.evidence or [{}])[0] if r.evidence else {})}
+            for r in v2_rules if r.origin == "document"
+        ][:20],
+        "snapshot": snap,
+    }
+
+    # Persist discovery audit + cache atomically. Failed/incomplete results are visible
+    # in this response but never reused as a complete cached result.
+    try:
+        from app.services.graph_metadata import patch_metadata
+
+        gd2 = {}
+        if taxonomy_added:
+            gd2_schema = {**(gd.get("schema") or {})}
+            gd2_schema["classes"] = schema_disc["classes"]
+            gd2_schema["data"] = schema_disc["data"]
+            gd2["schema"] = gd2_schema
+            gd2_data = {**(gd.get("data") or {})}
+            gd2_data["axiom_records"] = schema_disc["data"]["axiom_records"]
+            gd2["data"] = gd2_data
+            result["taxonomy_added"] = taxonomy_added[:12]
+        if table_ok and complete:
+            gd2["business_rules_cache"] = {
+                "fingerprint": fp, "result": result, "complete": True,
+                "cached_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        else:
+            gd2["business_rules_cache"] = {
+                "fingerprint": fp if complete else "",
+                "result": {**result, "complete": False},
+                "complete": False, "cached_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        # Keep a compact auditable discovery snapshot (no huge raw fact dumps).
+        audit_channels = {}
+        for name, ch in channels.items():
+            audit_channels[name] = {
+                k: v for k, v in (ch or {}).items()
+                if k in ("status", "reason", "candidates", "accepted", "deduped",
+                         "facts_scanned", "facts_deduped", "signatures", "mined",
+                         "material_count", "partial", "model_called", "batches",
+                         "batch_failures", "uncovered", "breakdown", "risk")
+            } | {"rejected": (ch or {}).get("rejected", [])[:20]}
+        gd2["reasoning_v2_discovery"] = {
+            "semantic_review": semantic_audit,
+            "shadow": shadow,
+            "schema_version": discovery_result.get("schema_version"),
+            "scope": discovery_result.get("scope"),
+            "fingerprint": discovery_result.get("fingerprint"),
+            "complete": complete,
+            "limits": result["reasons"] + list(discovery_result.get("limits") or []),
+            "channels": audit_channels,
+            "patterns": (discovery_result.get("patterns") or [])[:24],
+            "statistical": discovery_result.get("statistical") or [],
+            "rule_counts": {key: sum(f"{r.origin}:{r.kind}" == key for r in v2_rules)
+                            for key in sorted({f"{r.origin}:{r.kind}" for r in v2_rules})},
+            "rules": [{"id": r.id, "kind": r.kind, "state": r.state,
+                       "origin": r.origin, "name": r.name, "reason": r.reason,
+                       "meta": r.meta} for r in v2_rules][:200],
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        patch_metadata(db, project_id, existing_object=isinstance(gd, dict) and bool(gd), **gd2)
         from app.services.graph_revision import bump_graph_version
         bump_graph_version(db, project_id)
         db.commit()
     except Exception:  # noqa: BLE001
-        pass
+        db.rollback()
+        raise
     return result
-
 
 def _default_guidance(proj) -> Optional[str]:
     """guidance 默认值：从项目知识域/描述自动生成（新手免填；CQ 追加注入）。"""
@@ -1109,7 +1611,7 @@ def _merge_extraction_health(summary: dict, stage_key: str, res: Any) -> None:
         "failure_reasons": failures[:5],
         "warnings": warnings[:5],
     }
-    if stage_key == "instances" and isinstance(res.get("identity_fusion"), dict):
+    if stage_key == "resolution" and isinstance(res.get("identity_fusion"), dict):
         fusion = res["identity_fusion"]
         entry["identity_limited"] = bool(fusion.get("limited"))
         entry["identity_pending"] = int(fusion.get("pending") or 0)
@@ -1220,7 +1722,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             except Exception:  # noqa: BLE001
                 sub = None
             raw = str((sub or {}).get("message") or res.get("reason") or "未知原因")
-            reason = _friendly_error(raw)
+            reason = raw[:300] if raw.startswith("身份核对未完成") else _friendly_error(raw)
             failed = _StageFailed(stage_key, reason,
                                   _failed_step_label(stage_key, sub))
             st = _stage(stages, stage_key)
@@ -1313,372 +1815,383 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 run_parse,
             )
 
-            st = _stage(stages, "parse")
-            st["status"] = "running"
-            profile_stage_begin("parse", "读取文档")
+            replay = options.get("start_from") == "resolution"
+            if replay:
+                from app.tasks.extract_tasks import validate_resolution_source
+                meta = validate_resolution_source(db, project_id, proj.graph_data or {})
+                summary["start_from"] = "resolution"
+                summary["extraction_health"] = meta.get("health") or {
+                    "instances": {"failed_chunks": meta.get("failed_chunks", 0)}}
+                for key in ("parse", "schema", "instances"):
+                    _stage(stages, key).update(status="skipped", detail="复用原始抽取快照")
+                _prog("resolution", "复用已有抽取结果，准备同义收敛", 0.0)
+            else:
+                st = _stage(stages, "parse")
+                st["status"] = "running"
+                profile_stage_begin("parse", "读取文档")
 
-            # 小步结论（2026-12-07）：判定完成 / 补写向量完成时分别记下文案，
-            # 后续每次写 steps 都带上，不再等整个解析阶段收尾才出现
-            _parse_notes: dict = {"inspect": "", "resync": ""}
+                # 小步结论（2026-12-07）：判定完成 / 补写向量完成时分别记下文案，
+                # 后续每次写 steps 都带上，不再等整个解析阶段收尾才出现
+                _parse_notes: dict = {"inspect": "", "resync": ""}
 
-            def _parse_steps(inspect_state: str = "running",
-                             resync_state: str = "pending", resync_pct: int = 0,
-                             parse_state: str = "pending", parse_pct: int = 0) -> list[dict]:
-                """解析阶段的子步骤：检查复用 → 补写向量 → 逐份解析。
+                def _parse_steps(inspect_state: str = "running",
+                                 resync_state: str = "pending", resync_pct: int = 0,
+                                 parse_state: str = "pending", parse_pct: int = 0) -> list[dict]:
+                    """解析阶段的子步骤：检查复用 → 补写向量 → 逐份解析。
 
-                前端时间线详情区按 steps 逐条渲染；没有这一步时，解析阶段整个
-                期间子区为空，会表现为「从 0 直接跳到骨架抽取」（2026-11-16）。
-                """
-                _steps = [
-                    _step("inspect", "检查已解析文档", inspect_state,
-                          100 if inspect_state == "done" else 0),
-                    _step("resync", "补写向量", resync_state, resync_pct),
-                    _step("parse", "逐份解析", parse_state, parse_pct),
-                ]
-                for _sp in _steps:
-                    _note = _parse_notes.get(str(_sp.get("key")))
-                    if _note and _sp.get("state") == "done":
-                        _sp["result"] = _note
-                return _steps
+                    前端时间线详情区按 steps 逐条渲染；没有这一步时，解析阶段整个
+                    期间子区为空，会表现为「从 0 直接跳到骨架抽取」（2026-11-16）。
+                    """
+                    _steps = [
+                        _step("inspect", "检查已解析文档", inspect_state,
+                              100 if inspect_state == "done" else 0),
+                        _step("resync", "补写向量", resync_state, resync_pct),
+                        _step("parse", "逐份解析", parse_state, parse_pct),
+                    ]
+                    for _sp in _steps:
+                        _note = _parse_notes.get(str(_sp.get("key")))
+                        if _note and _sp.get("state") == "done":
+                            _sp["result"] = _note
+                    return _steps
 
-            _sub_stage_progress(
-                task_id, "parse", 0, "检查已解析文档与切片…",
-                steps=_parse_steps(inspect_state="running"))
-            _prog("parse", "检查已解析文档与切片…", 0.0)
-            # 所有未删除文档都参与判定：uploaded/failed 必解析；parsing 在途的
-            # 等它结束（否则骨架阶段读到 0 切片直接失败）；parsed 的按指纹决定
-            # 「直接复用 / 只重嵌入向量 / 重新解析」——restart 不再无条件重解析。
-            parse_statuses = ("uploaded", "failed", "parsing", "parsed")
-            docs = (db.query(UploadedDocument)
-                    .filter(UploadedDocument.project_id == project_id,
-                            UploadedDocument.deleted_at.is_(None),
-                            UploadedDocument.parse_status.in_(parse_statuses))
-                    .all())
-            # 阶段 A：等待在途解析（10s 轮询，上限 30 分钟；取消可中断）
-            input_versions = {d.id: d.sha256 for d in docs}
-            parsing_ids = [d.id for d in docs if d.parse_status == "parsing"]
-            if parsing_ids:
-                st["detail"] = f"等待 {len(parsing_ids)} 个解析中的文档…"
-                st["task_id"] = ",".join(f"{task_id}:parse:{i}" for i in parsing_ids[:3])
-                _prog("parse", st["detail"], 0.0)
                 _sub_stage_progress(
-                    task_id, "parse", 0, st["detail"],
+                    task_id, "parse", 0, "检查已解析文档与切片…",
                     steps=_parse_steps(inspect_state="running"))
-                import time as _time
-
-                for _i in range(180):
-                    _cancel_check()
-                    _time.sleep(10)
-                    # commit 刷新 REPEATABLE READ 快照——只 expire_all 看不到子任务
-                    # 已提交的 parsed（快照仍固定在事务起点，白等 30 分钟）
-                    try:
-                        db.commit()
-                    except Exception:  # noqa: BLE001
-                        db.rollback()
-                    db.expire_all()
-                    still = (db.query(UploadedDocument)
-                             .filter(UploadedDocument.id.in_(parsing_ids))
-                             .filter(UploadedDocument.parse_status == "parsing")
-                             .count())
-                    if not still:
-                        break
-                    _sub_stage_progress(
-                        task_id, "parse", 0,
-                        f"等待 {still} 个解析中的文档…（已 {(_i + 1) * 10} 秒）",
-                        steps=_parse_steps(inspect_state="running"))
-                db.expire_all()
+                _prog("parse", "检查已解析文档与切片…", 0.0)
+                # 所有未删除文档都参与判定：uploaded/failed 必解析；parsing 在途的
+                # 等它结束（否则骨架阶段读到 0 切片直接失败）；parsed 的按指纹决定
+                # 「直接复用 / 只重嵌入向量 / 重新解析」——restart 不再无条件重解析。
+                parse_statuses = ("uploaded", "failed", "parsing", "parsed")
                 docs = (db.query(UploadedDocument)
                         .filter(UploadedDocument.project_id == project_id,
                                 UploadedDocument.deleted_at.is_(None),
                                 UploadedDocument.parse_status.in_(parse_statuses))
                         .all())
-            # 阶段 B：逐文档判定处置（复用 / 只重嵌入 / 重新解析）
-            parsed_docs = [d for d in docs if d.parse_status == "parsed"]
-            vector_fp = build_vector_fingerprint() if parsed_docs else ""
-            _vm_holder: list = []
+                # 阶段 A：等待在途解析（10s 轮询，上限 30 分钟；取消可中断）
+                input_versions = {d.id: d.sha256 for d in docs}
+                parsing_ids = [d.id for d in docs if d.parse_status == "parsing"]
+                if parsing_ids:
+                    st["detail"] = f"等待 {len(parsing_ids)} 个解析中的文档…"
+                    st["task_id"] = ",".join(f"{task_id}:parse:{i}" for i in parsing_ids[:3])
+                    _prog("parse", st["detail"], 0.0)
+                    _sub_stage_progress(
+                        task_id, "parse", 0, st["detail"],
+                        steps=_parse_steps(inspect_state="running"))
+                    import time as _time
 
-            def _vec_manager():
-                """惰性连接向量库：只有解析指纹对得上的文档才需要。"""
-                if not _vm_holder:
-                    from app.services.document_pipeline import _new_vector_manager
+                    for _i in range(180):
+                        _cancel_check()
+                        _time.sleep(10)
+                        # commit 刷新 REPEATABLE READ 快照——只 expire_all 看不到子任务
+                        # 已提交的 parsed（快照仍固定在事务起点，白等 30 分钟）
+                        try:
+                            db.commit()
+                        except Exception:  # noqa: BLE001
+                            db.rollback()
+                        db.expire_all()
+                        still = (db.query(UploadedDocument)
+                                 .filter(UploadedDocument.id.in_(parsing_ids))
+                                 .filter(UploadedDocument.parse_status == "parsing")
+                                 .count())
+                        if not still:
+                            break
+                        _sub_stage_progress(
+                            task_id, "parse", 0,
+                            f"等待 {still} 个解析中的文档…（已 {(_i + 1) * 10} 秒）",
+                            steps=_parse_steps(inspect_state="running"))
+                    db.expire_all()
+                    docs = (db.query(UploadedDocument)
+                            .filter(UploadedDocument.project_id == project_id,
+                                    UploadedDocument.deleted_at.is_(None),
+                                    UploadedDocument.parse_status.in_(parse_statuses))
+                            .all())
+                # 阶段 B：逐文档判定处置（复用 / 只重嵌入 / 重新解析）
+                parsed_docs = [d for d in docs if d.parse_status == "parsed"]
+                vector_fp = build_vector_fingerprint() if parsed_docs else ""
+                _vm_holder: list = []
 
-                    _vm_holder.append(_new_vector_manager())
-                return _vm_holder[0]
+                def _vec_manager():
+                    """惰性连接向量库：只有解析指纹对得上的文档才需要。"""
+                    if not _vm_holder:
+                        from app.services.document_pipeline import _new_vector_manager
 
-            todo: list = []      # 需要重新解析
-            resync: list = []    # 切片可复用，只需重嵌入向量
-            reused = 0           # 直接复用
-            parse_decisions: list[dict] = []
-            _reason_map = {
-                "reuse": "文档内容和解析结果都没有变化，直接复用已有切片",
-                "resync_vectors": "文档内容未变，但向量模型或集合有变化，只需补写向量",
-                "reparse": "文件内容有更新或解析结果缺失，需要重新解析",
-            }
-            from app.core.logging import logger as _plog
-            for d in docs:
-                action = "reparse"
-                if d.parse_status in ("uploaded", "failed"):
+                        _vm_holder.append(_new_vector_manager())
+                    return _vm_holder[0]
+
+                todo: list = []      # 需要重新解析
+                resync: list = []    # 切片可复用，只需重嵌入向量
+                reused = 0           # 直接复用
+                parse_decisions: list[dict] = []
+                _reason_map = {
+                    "reuse": "文档内容和解析结果都没有变化，直接复用已有切片",
+                    "resync_vectors": "文档内容未变，但向量模型或集合有变化，只需补写向量",
+                    "reparse": "文件内容有更新或解析结果缺失，需要重新解析",
+                }
+                from app.core.logging import logger as _plog
+                for d in docs:
                     action = "reparse"
-                elif d.parse_status == "parsed" and not restart:
-                    action = decide_parse_action(
-                        d, db, backend="auto", vector_fp=vector_fp,
-                        vm_getter=_vec_manager)
-                if restart and d.parse_status == "parsed":
-                    _reason_map["reparse"] = "已选择重新构建，重新解析原件并抽取"
-                _plog.info(f"[pipeline] 解析复用判定 doc={d.id}({d.filename}): {action}")
-                if action == "reparse":
-                    todo.append(d)
-                elif action == "resync_vectors":
-                    resync.append(d)
-                else:
-                    reused += 1
-                reason = _reason_map.get(action)
-                if d.parse_status in ("uploaded", "failed"):
-                    reason = ("上次解析失败，本次重新解析" if d.parse_status == "failed"
-                              else "新上传文档，尚未解析")
-                parse_decisions.append({
-                    "document_id": d.id, "filename": d.filename,
-                    "action": action, "reason": reason,
-                    "sha256": (d.sha256 or "")[:12],
-                })
-            _patch_sub_stats(task_id, "parse", {"parse_decisions": parse_decisions})
-
-            _parse_judge_msg = (f"判定完成：待解析 {len(todo)} 个、"
-                                f"补写向量 {len(resync)} 个、复用 {reused} 个")
-            _parse_notes["inspect"] = _parse_judge_msg
-            _sub_stage_progress(
-                task_id, "parse", 5, _parse_judge_msg,
-                steps=_parse_steps(
-                    inspect_state="done",
-                    resync_state="running" if resync else "skipped",
-                    parse_state="running" if todo else "skipped"))
-            # 第一步（检查已解析文档）已结束，主进度必须跟着走；否则后面
-            # 还没开始解析时总进度一直停在 0%（2026-11-17 用户反馈）
-            _prog("parse", _parse_judge_msg, 0.05)
-
-            if not todo and not resync:
-                if docs:  # 在途解析已全部结束 / 已解析文档全部命中复用
-                    st["status"] = "done"
-                    st["detail"] = (f"{reused} 个已解析文档直接复用（未重复解析）"
-                                    if reused else f"{len(docs)} 个文档已就绪")
-                    _p_steps = _parse_steps(inspect_state="done", resync_state="skipped",
-                                            parse_state="skipped")
-                    for _sp in _p_steps:
-                        if _sp.get("key") == "inspect" and _sp.get("state") == "done":
-                            _sp["result"] = (f"{reused} 份资料可直接复用" if reused else "没有可直接复用的资料")
-                    _sub_stage_progress(
-                        task_id, "parse", 100, st["detail"], steps=_p_steps)
-                    _prog("parse", st["detail"])
-                else:
-                    st["status"] = "skipped"
-                    st["detail"] = "没有待解析文档"
-                    _sub_stage_progress(
-                        task_id, "parse", 100, st["detail"],
-                        steps=_parse_steps(inspect_state="skipped", resync_state="skipped",
-                                           parse_state="skipped"))
-                    _prog("parse", "没有待解析文档")
-            else:
-                parse_failed: list[str] = []
-                parse_doc_times: list[dict] = []
-                resync_times: list[dict] = []
-                total_work = max(1, len(resync) + len(todo))
-                done_idx = 0
-                # 先补写向量：换嵌入模型/重建集合不需要再读原件、再切片
-                for i, d in enumerate(resync):
-                    _cancel_check()
-                    st["detail"] = f"补写向量 {i + 1}/{len(resync)}"
-                    # 检查已解析文档固定占阶段前 5%，其余 95% 按工作量折算；
-                    # 直接拿工作量当阶段进度会让「逐份解析」与阶段总进度相等
-                    _parse_frac = 0.05 + 0.95 * (done_idx / total_work)
-                    _prog("parse", f"补写向量 {i + 1}/{len(resync)}：{d.filename}",
-                          _parse_frac)
-                    _sub_stage_progress(
-                        task_id, "parse", min(99, math.ceil(100 * _parse_frac)),
-                        f"补写向量 {i + 1}/{len(resync)}：{d.filename}",
-                        steps=_parse_steps(
-                            inspect_state="done", resync_state="running",
-                            resync_pct=int(100 * i / max(1, len(resync))),
-                            parse_state="running" if todo else "skipped"))
-                    _doc_t0 = time.perf_counter()
-                    try:
-                        _n = resync_document_vectors(d, db, vector_fp)
-                        _ok = bool(_n)
-                        _err = None if _ok else "向量写入未完成（Milvus/嵌入服务）"
-                    except Exception as e:  # noqa: BLE001 —— 向量补写失败不阻断管线
-                        _n, _ok, _err = 0, False, str(e)[:300]
-                    resync_times.append({
-                        "document_id": d.id,
-                        "filename": d.filename,
-                        "seconds": round(time.perf_counter() - _doc_t0, 6),
-                        "ok": _ok,
-                        "error": _err,
-                        "vectors": _n,
-                    })
-                    done_idx += 1
-                profile_metric("parse_vector_resync", resync_times)
-                if resync:
-                    _rs_ok_n = sum(1 for x in resync_times if x.get("ok"))
-                    _parse_notes["resync"] = (f"为 {len(resync)} 份资料补写向量"
-                                              f"（成功 {_rs_ok_n}）")
-                    _sub_stage_progress(
-                        task_id, "parse",
-                        min(99, math.ceil(100 * (0.05 + 0.95 * (done_idx / total_work)))),
-                        f"补写向量完成 {_rs_ok_n}/{len(resync)}",
-                        steps=_parse_steps(
-                            inspect_state="done", resync_state="done", resync_pct=100,
-                            parse_state="running" if todo else "skipped"))
-                for i, d in enumerate(todo):
-                    _cancel_check()
-                    sub_id = f"{task_id}:parse:{d.id}"
-                    st["task_id"] = sub_id
-                    st["detail"] = f"{i + 1}/{len(todo)}"
-                    _parse_frac = 0.05 + 0.95 * (done_idx / total_work)
-                    _prog("parse", f"解析中 {i + 1}/{len(todo)}：{d.filename}",
-                          _parse_frac)
-                    _sub_stage_progress(
-                        task_id, "parse", min(99, math.ceil(100 * _parse_frac)),
-                        f"解析中 {i + 1}/{len(todo)}：{d.filename}",
-                        steps=_parse_steps(
-                            inspect_state="done",
-                            resync_state="done" if resync else "skipped",
-                            resync_pct=100,
-                            parse_state="running",
-                            parse_pct=int(100 * i / max(1, len(todo)))))
-                    # 单文档解析要几十秒、内部有 5/30/55/70/88% 的真实进度
-                    # （run_parse 写在 {sub_id} 键里）；不折进主进度的话，第一份
-                    # 文档解析全程总进度都停在 0%（2026-11-16 用户反馈）
-                    # done_idx 此时尚未 +1，就是「当前文档之前已完成的工作数」；
-                    # 之前多减 1 会让第 2 份文档起阶段进度回退到接近 5%
-                    _doc_base = done_idx
-                    _doc_i, _doc_n, _doc_name = i, len(todo), d.filename
-                    _doc_stop = _threading.Event()
-
-                    def _doc_ticker(_sid=sub_id, _base=_doc_base, _i=_doc_i,
-                                    _n=_doc_n, _name=_doc_name) -> None:
-                        while not _doc_stop.wait(2):
-                            p = get_task_progress(_sid) or {}
-                            try:
-                                dp = int(p.get("percent") or 0)
-                            except (TypeError, ValueError):
-                                dp = 0
-                            frac = 0.05 + 0.95 * min(
-                                1.0, (_base + dp / 100) / total_work)
-                            msg = f"解析中 {_i + 1}/{_n}：{_name}"
-                            _prog("parse", msg, frac)
-                            # 「逐份解析」子步骤用跨文档累计进度；直接写文档内
-                            # dp 会让第 2 份文档开始时从 0/5% 重新开始
-                            parse_pct = int(100 * (_i + dp / 100) / max(1, _n))
-                            _sub_stage_progress(
-                                task_id, "parse", min(99, math.ceil(100 * frac)), msg,
-                                steps=_parse_steps(
-                                    inspect_state="done",
-                                    resync_state="done" if resync else "skipped",
-                                    resync_pct=100,
-                                    parse_state="running", parse_pct=parse_pct))
-
-                    _doc_thread = _threading.Thread(
-                        target=_doc_ticker, name=f"parse-tick-{task_id}", daemon=True)
-                    _doc_thread.start()
-                    done_idx += 1
-                    _doc_t0 = time.perf_counter()
-                    _parse_res: dict = {}
-                    try:
-                        _parse_res = run_parse(d.id, backend="auto", task_id=sub_id) or {}
-                        _doc_ok, _doc_err = True, None
-                    except Exception as e:  # noqa: BLE001 —— 单文档失败继续其余
-                        _doc_ok, _doc_err = False, str(e)[:300]
-                        parse_failed.append(f"{d.filename}: {str(e)[:120]}")
-                    finally:
-                        _doc_stop.set()
-                        _doc_thread.join(timeout=1)
-                    parse_doc_times.append({
-                        "document_id": d.id,
-                        "filename": d.filename,
-                        "seconds": round(time.perf_counter() - _doc_t0, 6),
-                        "ok": _doc_ok,
-                        "error": _doc_err,
-                        "chunks": _parse_res.get("chunks"),
-                        "chars": _parse_res.get("chars"),
-                        "backend": _parse_res.get("backend"),
-                        "page_count": _parse_res.get("page_count"),
-                    })
-                profile_metric("parse_documents", parse_doc_times)
-                if parse_failed:
-                    st["status"] = "failed"
-                    st["detail"] = f"{len(parse_failed)}/{len(todo)} 个待解析文档失败，已暂停抽取"
-                    _sub_stage_progress(
-                        task_id, "parse",
-                        min(99, math.ceil(100 * (0.05 + 0.95
-                                                 * (done_idx / total_work)))),
-                        st["detail"],
-                        steps=_parse_steps(
-                            inspect_state="done",
-                            resync_state="done" if resync else "skipped", resync_pct=100,
-                            parse_state="failed", parse_pct=100))
-                    profile_stage_end("parse", status="failed", detail=st["detail"])
-                    raise RuntimeError(st["detail"] + "，首因：" + parse_failed[0])
-                st["status"] = "done"
-                parts = []
-                if todo:
-                    parts.append(f"{len(todo) - len(parse_failed)}/{len(todo)} 个文档解析")
-                if reused:
-                    parts.append(f"复用 {reused} 个已解析文档")
-                if resync:
-                    ok_vectors = sum(1 for x in resync_times if x.get("ok"))
-                    parts.append(f"重嵌入向量 {ok_vectors}/{len(resync)} 个")
-                st["detail"] = "，".join(parts) if parts else "文档已就绪"
-                if parse_failed:
-                    st["detail"] += f"（{len(parse_failed)} 个解析失败）"
-                summary["parse"] = {"total": len(todo), "failed": parse_failed,
-                                    "reused": reused, "vector_resync": len(resync),
-                                    "decisions": parse_decisions}
-                # 解析完成后补最终处置（失败原因 / 实际新增切片数），供明细逐份展示
-                _doc_ok = {int(x["document_id"]): x for x in parse_doc_times}
-                _resync_ok = {int(x["document_id"]): x for x in resync_times}
-                for _dec in parse_decisions:
-                    _d_id = int(_dec.get("document_id") or 0)
-                    if _dec.get("action") == "reparse":
-                        _r = _doc_ok.get(_d_id) or {}
-                        _dec["status"] = "parsed" if _r.get("ok") else "failed"
-                        _dec["chunks"] = _r.get("chunks")
-                        if _r.get("error"):
-                            _dec["error"] = str(_r["error"])[:160]
-                    elif _dec.get("action") == "resync_vectors":
-                        _r = _resync_ok.get(_d_id) or {}
-                        _dec["status"] = "resynced" if _r.get("ok") else "failed"
-                        _dec["vectors"] = _r.get("vectors")
-                        if _r.get("error"):
-                            _dec["error"] = str(_r["error"])[:160]
+                    if d.parse_status in ("uploaded", "failed"):
+                        action = "reparse"
+                    elif d.parse_status == "parsed" and not restart:
+                        action = decide_parse_action(
+                            d, db, backend="auto", vector_fp=vector_fp,
+                            vm_getter=_vec_manager)
+                    if restart and d.parse_status == "parsed":
+                        _reason_map["reparse"] = "已选择重新构建，重新解析原件并抽取"
+                    _plog.info(f"[pipeline] 解析复用判定 doc={d.id}({d.filename}): {action}")
+                    if action == "reparse":
+                        todo.append(d)
+                    elif action == "resync_vectors":
+                        resync.append(d)
                     else:
-                        _dec["status"] = "reused"
+                        reused += 1
+                    reason = _reason_map.get(action)
+                    if d.parse_status in ("uploaded", "failed"):
+                        reason = ("上次解析失败，本次重新解析" if d.parse_status == "failed"
+                                  else "新上传文档，尚未解析")
+                    parse_decisions.append({
+                        "document_id": d.id, "filename": d.filename,
+                        "action": action, "reason": reason,
+                        "sha256": (d.sha256 or "")[:12],
+                    })
                 _patch_sub_stats(task_id, "parse", {"parse_decisions": parse_decisions})
-                _p_steps = _parse_steps(
-                    inspect_state="done",
-                    resync_state="done" if resync else "skipped", resync_pct=100,
-                    parse_state="done" if todo else "skipped", parse_pct=100)
-                for _sp in _p_steps:
-                    if _sp.get("state") != "done":
-                        continue
-                    if _sp.get("key") == "inspect":
-                        _sp["result"] = (f"{reused} 份资料可直接复用" if reused else "没有可直接复用的资料")
-                    elif _sp.get("key") == "resync":
-                        _sp["result"] = f"为 {len(resync)} 份资料补写向量"
-                    elif _sp.get("key") == "parse":
-                        _sp["result"] = (f"解析了 {len(todo)} 份资料"
-                                         + (f"（失败 {len(parse_failed)}）" if parse_failed else ""))
+
+                _parse_judge_msg = (f"判定完成：待解析 {len(todo)} 个、"
+                                    f"补写向量 {len(resync)} 个、复用 {reused} 个")
+                _parse_notes["inspect"] = _parse_judge_msg
                 _sub_stage_progress(
-                    task_id, "parse", 100, f"解析完成（{st['detail']}）",
-                    steps=_p_steps)
-                _prog("parse", f"解析完成（{st['detail']}）")
-            _fresh_read()
-            live = db.query(UploadedDocument.id, UploadedDocument.sha256, UploadedDocument.parse_status).filter(
-                UploadedDocument.project_id == project_id, UploadedDocument.deleted_at.is_(None)).all()
-            if set(input_versions) != {i for i, _, _ in live} or any(
-                    state != "parsed" or (input_versions[i] and input_versions[i] != sha)
-                    for i, sha, state in live):
-                st.update(status="failed", detail="文档版本发生变化或尚未解析完成，请确认文件后重新构建")
-                raise RuntimeError(st["detail"])
-            profile_stage_end("parse", status=st["status"], detail=st["detail"])
+                    task_id, "parse", 5, _parse_judge_msg,
+                    steps=_parse_steps(
+                        inspect_state="done",
+                        resync_state="running" if resync else "skipped",
+                        parse_state="running" if todo else "skipped"))
+                # 第一步（检查已解析文档）已结束，主进度必须跟着走；否则后面
+                # 还没开始解析时总进度一直停在 0%（2026-11-17 用户反馈）
+                _prog("parse", _parse_judge_msg, 0.05)
+
+                if not todo and not resync:
+                    if docs:  # 在途解析已全部结束 / 已解析文档全部命中复用
+                        st["status"] = "done"
+                        st["detail"] = (f"{reused} 个已解析文档直接复用（未重复解析）"
+                                        if reused else f"{len(docs)} 个文档已就绪")
+                        _p_steps = _parse_steps(inspect_state="done", resync_state="skipped",
+                                                parse_state="skipped")
+                        for _sp in _p_steps:
+                            if _sp.get("key") == "inspect" and _sp.get("state") == "done":
+                                _sp["result"] = (f"{reused} 份资料可直接复用" if reused else "没有可直接复用的资料")
+                        _sub_stage_progress(
+                            task_id, "parse", 100, st["detail"], steps=_p_steps)
+                        _prog("parse", st["detail"])
+                    else:
+                        st["status"] = "skipped"
+                        st["detail"] = "没有待解析文档"
+                        _sub_stage_progress(
+                            task_id, "parse", 100, st["detail"],
+                            steps=_parse_steps(inspect_state="skipped", resync_state="skipped",
+                                               parse_state="skipped"))
+                        _prog("parse", "没有待解析文档")
+                else:
+                    parse_failed: list[str] = []
+                    parse_doc_times: list[dict] = []
+                    resync_times: list[dict] = []
+                    total_work = max(1, len(resync) + len(todo))
+                    done_idx = 0
+                    # 先补写向量：换嵌入模型/重建集合不需要再读原件、再切片
+                    for i, d in enumerate(resync):
+                        _cancel_check()
+                        st["detail"] = f"补写向量 {i + 1}/{len(resync)}"
+                        # 检查已解析文档固定占阶段前 5%，其余 95% 按工作量折算；
+                        # 直接拿工作量当阶段进度会让「逐份解析」与阶段总进度相等
+                        _parse_frac = 0.05 + 0.95 * (done_idx / total_work)
+                        _prog("parse", f"补写向量 {i + 1}/{len(resync)}：{d.filename}",
+                              _parse_frac)
+                        _sub_stage_progress(
+                            task_id, "parse", min(99, math.ceil(100 * _parse_frac)),
+                            f"补写向量 {i + 1}/{len(resync)}：{d.filename}",
+                            steps=_parse_steps(
+                                inspect_state="done", resync_state="running",
+                                resync_pct=int(100 * i / max(1, len(resync))),
+                                parse_state="running" if todo else "skipped"))
+                        _doc_t0 = time.perf_counter()
+                        try:
+                            _n = resync_document_vectors(d, db, vector_fp)
+                            _ok = bool(_n)
+                            _err = None if _ok else "向量写入未完成（Milvus/嵌入服务）"
+                        except Exception as e:  # noqa: BLE001 —— 向量补写失败不阻断管线
+                            _n, _ok, _err = 0, False, str(e)[:300]
+                        resync_times.append({
+                            "document_id": d.id,
+                            "filename": d.filename,
+                            "seconds": round(time.perf_counter() - _doc_t0, 6),
+                            "ok": _ok,
+                            "error": _err,
+                            "vectors": _n,
+                        })
+                        done_idx += 1
+                    profile_metric("parse_vector_resync", resync_times)
+                    if resync:
+                        _rs_ok_n = sum(1 for x in resync_times if x.get("ok"))
+                        _parse_notes["resync"] = (f"为 {len(resync)} 份资料补写向量"
+                                                  f"（成功 {_rs_ok_n}）")
+                        _sub_stage_progress(
+                            task_id, "parse",
+                            min(99, math.ceil(100 * (0.05 + 0.95 * (done_idx / total_work)))),
+                            f"补写向量完成 {_rs_ok_n}/{len(resync)}",
+                            steps=_parse_steps(
+                                inspect_state="done", resync_state="done", resync_pct=100,
+                                parse_state="running" if todo else "skipped"))
+                    for i, d in enumerate(todo):
+                        _cancel_check()
+                        sub_id = f"{task_id}:parse:{d.id}"
+                        st["task_id"] = sub_id
+                        st["detail"] = f"{i + 1}/{len(todo)}"
+                        _parse_frac = 0.05 + 0.95 * (done_idx / total_work)
+                        _prog("parse", f"解析中 {i + 1}/{len(todo)}：{d.filename}",
+                              _parse_frac)
+                        _sub_stage_progress(
+                            task_id, "parse", min(99, math.ceil(100 * _parse_frac)),
+                            f"解析中 {i + 1}/{len(todo)}：{d.filename}",
+                            steps=_parse_steps(
+                                inspect_state="done",
+                                resync_state="done" if resync else "skipped",
+                                resync_pct=100,
+                                parse_state="running",
+                                parse_pct=int(100 * i / max(1, len(todo)))))
+                        # 单文档解析要几十秒、内部有 5/30/55/70/88% 的真实进度
+                        # （run_parse 写在 {sub_id} 键里）；不折进主进度的话，第一份
+                        # 文档解析全程总进度都停在 0%（2026-11-16 用户反馈）
+                        # done_idx 此时尚未 +1，就是「当前文档之前已完成的工作数」；
+                        # 之前多减 1 会让第 2 份文档起阶段进度回退到接近 5%
+                        _doc_base = done_idx
+                        _doc_i, _doc_n, _doc_name = i, len(todo), d.filename
+                        _doc_stop = _threading.Event()
+
+                        def _doc_ticker(_sid=sub_id, _base=_doc_base, _i=_doc_i,
+                                        _n=_doc_n, _name=_doc_name) -> None:
+                            while not _doc_stop.wait(2):
+                                p = get_task_progress(_sid) or {}
+                                try:
+                                    dp = int(p.get("percent") or 0)
+                                except (TypeError, ValueError):
+                                    dp = 0
+                                frac = 0.05 + 0.95 * min(
+                                    1.0, (_base + dp / 100) / total_work)
+                                msg = f"解析中 {_i + 1}/{_n}：{_name}"
+                                _prog("parse", msg, frac)
+                                # 「逐份解析」子步骤用跨文档累计进度；直接写文档内
+                                # dp 会让第 2 份文档开始时从 0/5% 重新开始
+                                parse_pct = int(100 * (_i + dp / 100) / max(1, _n))
+                                _sub_stage_progress(
+                                    task_id, "parse", min(99, math.ceil(100 * frac)), msg,
+                                    steps=_parse_steps(
+                                        inspect_state="done",
+                                        resync_state="done" if resync else "skipped",
+                                        resync_pct=100,
+                                        parse_state="running", parse_pct=parse_pct))
+
+                        _doc_thread = _threading.Thread(
+                            target=_doc_ticker, name=f"parse-tick-{task_id}", daemon=True)
+                        _doc_thread.start()
+                        done_idx += 1
+                        _doc_t0 = time.perf_counter()
+                        _parse_res: dict = {}
+                        try:
+                            _parse_res = run_parse(d.id, backend="auto", task_id=sub_id) or {}
+                            _doc_ok, _doc_err = True, None
+                        except Exception as e:  # noqa: BLE001 —— 单文档失败继续其余
+                            _doc_ok, _doc_err = False, str(e)[:300]
+                            parse_failed.append(f"{d.filename}: {str(e)[:120]}")
+                        finally:
+                            _doc_stop.set()
+                            _doc_thread.join(timeout=1)
+                        parse_doc_times.append({
+                            "document_id": d.id,
+                            "filename": d.filename,
+                            "seconds": round(time.perf_counter() - _doc_t0, 6),
+                            "ok": _doc_ok,
+                            "error": _doc_err,
+                            "chunks": _parse_res.get("chunks"),
+                            "chars": _parse_res.get("chars"),
+                            "backend": _parse_res.get("backend"),
+                            "page_count": _parse_res.get("page_count"),
+                        })
+                    profile_metric("parse_documents", parse_doc_times)
+                    if parse_failed:
+                        st["status"] = "failed"
+                        st["detail"] = f"{len(parse_failed)}/{len(todo)} 个待解析文档失败，已暂停抽取"
+                        _sub_stage_progress(
+                            task_id, "parse",
+                            min(99, math.ceil(100 * (0.05 + 0.95
+                                                     * (done_idx / total_work)))),
+                            st["detail"],
+                            steps=_parse_steps(
+                                inspect_state="done",
+                                resync_state="done" if resync else "skipped", resync_pct=100,
+                                parse_state="failed", parse_pct=100))
+                        profile_stage_end("parse", status="failed", detail=st["detail"])
+                        raise RuntimeError(st["detail"] + "，首因：" + parse_failed[0])
+                    st["status"] = "done"
+                    parts = []
+                    if todo:
+                        parts.append(f"{len(todo) - len(parse_failed)}/{len(todo)} 个文档解析")
+                    if reused:
+                        parts.append(f"复用 {reused} 个已解析文档")
+                    if resync:
+                        ok_vectors = sum(1 for x in resync_times if x.get("ok"))
+                        parts.append(f"重嵌入向量 {ok_vectors}/{len(resync)} 个")
+                    st["detail"] = "，".join(parts) if parts else "文档已就绪"
+                    if parse_failed:
+                        st["detail"] += f"（{len(parse_failed)} 个解析失败）"
+                    summary["parse"] = {"total": len(todo), "failed": parse_failed,
+                                        "reused": reused, "vector_resync": len(resync),
+                                        "decisions": parse_decisions}
+                    # 解析完成后补最终处置（失败原因 / 实际新增切片数），供明细逐份展示
+                    _doc_ok = {int(x["document_id"]): x for x in parse_doc_times}
+                    _resync_ok = {int(x["document_id"]): x for x in resync_times}
+                    for _dec in parse_decisions:
+                        _d_id = int(_dec.get("document_id") or 0)
+                        if _dec.get("action") == "reparse":
+                            _r = _doc_ok.get(_d_id) or {}
+                            _dec["status"] = "parsed" if _r.get("ok") else "failed"
+                            _dec["chunks"] = _r.get("chunks")
+                            if _r.get("error"):
+                                _dec["error"] = str(_r["error"])[:160]
+                        elif _dec.get("action") == "resync_vectors":
+                            _r = _resync_ok.get(_d_id) or {}
+                            _dec["status"] = "resynced" if _r.get("ok") else "failed"
+                            _dec["vectors"] = _r.get("vectors")
+                            if _r.get("error"):
+                                _dec["error"] = str(_r["error"])[:160]
+                        else:
+                            _dec["status"] = "reused"
+                    _patch_sub_stats(task_id, "parse", {"parse_decisions": parse_decisions})
+                    _p_steps = _parse_steps(
+                        inspect_state="done",
+                        resync_state="done" if resync else "skipped", resync_pct=100,
+                        parse_state="done" if todo else "skipped", parse_pct=100)
+                    for _sp in _p_steps:
+                        if _sp.get("state") != "done":
+                            continue
+                        if _sp.get("key") == "inspect":
+                            _sp["result"] = (f"{reused} 份资料可直接复用" if reused else "没有可直接复用的资料")
+                        elif _sp.get("key") == "resync":
+                            _sp["result"] = f"为 {len(resync)} 份资料补写向量"
+                        elif _sp.get("key") == "parse":
+                            _sp["result"] = (f"解析了 {len(todo)} 份资料"
+                                             + (f"（失败 {len(parse_failed)}）" if parse_failed else ""))
+                    _sub_stage_progress(
+                        task_id, "parse", 100, f"解析完成（{st['detail']}）",
+                        steps=_p_steps)
+                    _prog("parse", f"解析完成（{st['detail']}）")
+                _fresh_read()
+                live = db.query(UploadedDocument.id, UploadedDocument.sha256, UploadedDocument.parse_status).filter(
+                    UploadedDocument.project_id == project_id, UploadedDocument.deleted_at.is_(None)).all()
+                if set(input_versions) != {i for i, _, _ in live} or any(
+                        state != "parsed" or (input_versions[i] and input_versions[i] != sha)
+                        for i, sha, state in live):
+                    st.update(status="failed", detail="文档版本发生变化或尚未解析完成，请确认文件后重新构建")
+                    raise RuntimeError(st["detail"])
+                profile_stage_end("parse", status=st["status"], detail=st["detail"])
 
             # 模型前置检查：解析不需要 LLM，抽取需要——缺配置时文档已解析完，
             # 报错提示人话（不浪费已完成的解析成果）
@@ -1727,217 +2240,255 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 pass
 
             tasks = _task_index()
-
-            # ── 阶段 2：骨架抽取（已有骨架跳过，避免覆盖人工修订）──
-            _cancel_check()
-            _fresh_read()
-            st = _stage(stages, "schema")
-            profile_stage_begin("schema", "提炼概念")
-            proj = db.query(Project).filter(Project.id == project_id).first()
-            gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-            schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
-            # R28 三态：锁定 / 增量演化 / 全量抽取
-            from datetime import datetime as _dt
-
-            from app.infrastructure.database import UploadedDocument as _Doc
-
-            locked = bool(getattr(proj, "schema_locked", False) or schema.get("locked"))
-            active_docs = (db.query(_Doc.id, _Doc.updated_at, _Doc.sha256)
-                           .filter(_Doc.project_id == project_id,
-                                   _Doc.deleted_at.is_(None)).all())
-            active_doc_ids = {int(i) for i, _, _ in active_docs}
-            extracted_at = int(schema.get("extracted_at") or 0)
-            prev_sources = {int(x) for x in (schema.get("source_document_ids") or [])}
-            prev_hashes = schema.get("source_document_hashes") or {}
-            changed_doc_ids = [
-                int(i) for i, updated, sha in active_docs
-                if (prev_sources and i not in prev_sources)
-                or (str(i) in prev_hashes and prev_hashes[str(i)] != sha)
-                or (str(i) not in prev_hashes and extracted_at and updated
-                    and updated > _dt.utcfromtimestamp(extracted_at))
-            ]
-            deleted_doc_ids = sorted(prev_sources - active_doc_ids)
-            has_schema = bool(schema.get("classes"))
-            # 删除后补传不能只做增量合并，否则被删除的概念仍会保留。
-            if not locked and deleted_doc_ids and changed_doc_ids:
-                restart = True
-
-            if locked:
-                _sk_meta = schema.get("skeleton") if isinstance(schema, dict) else {}
-                _sk_id = (_sk_meta or {}).get("id") if isinstance(_sk_meta, dict) else None
-                # 历史治理可能把锁定骨架的类归档/收敛（394：30 → 24）。重新构建时
-                # 以骨架资产为准恢复一次，避免用户还要手动「重新应用骨架」。
-                _drifted = bool(schema.get("archived_classes")
-                                or schema.get("collapsed_classes")
-                                or (isinstance(_sk_meta, dict) and _sk_meta.get("class_count")
-                                    and len(schema.get("classes") or [])
-                                    != int(_sk_meta.get("class_count"))))
-                if _sk_id and _drifted:
-                    from app.core.logging import logger as _heal_logger
-
-                    try:
-                        from app.infrastructure.database import SkeletonTemplate as _Skel
-                        from app.services.skeleton_service import apply_template_to_project as _apply_tpl
-
-                        _tpl = db.query(_Skel).filter(_Skel.id == int(_sk_id)).first()
-                        if _tpl is not None:
-                            _apply_tpl(db, proj, _tpl,
-                                       user_id=int(trigger_user_id or proj.owner_id or 0),
-                                       rebuild_instances=True, lock=True)
-                            db.expire_all()
-                            proj = db.query(Project).filter(Project.id == project_id).first()
-                            gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-                            schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
-                            _heal_logger.info(f"[pipeline] 锁定骨架漂移已恢复 project={project_id} "
-                                              f"classes={len(schema.get('classes') or [])}")
-                    except Exception as _heal_err:  # noqa: BLE001
-                        _heal_logger.warning(f"[pipeline] 锁定骨架恢复失败 project={project_id}: {_heal_err}")
-                _sk_name = (schema.get("skeleton") or {}).get("name") if isinstance(schema, dict) else None
-                st["status"] = "skipped"
-                st["detail"] = (
-                    f"使用自定义骨架「{_sk_name}」，跳过语义提炼；实例严格按该骨架生成" if _sk_name
-                    else ("已使用自定义语义框架，跳过提炼；具体数据仍按该框架识别"
-                          "（如需调整请先解锁）"))
-                summary["schema_locked"] = True
-                if isinstance(schema, dict) and schema.get("skeleton"):
-                    summary["skeleton"] = schema.get("skeleton")
-                _prog("schema", st["detail"])
-                profile_stage_end("schema", status="skipped", detail=st["detail"])
-            elif has_schema and not restart and changed_doc_ids:
-                # ── 增量演化：只抽变更文档，旧骨架保留，冲突/删除进审核 ──
-                st["status"] = "running"
-                _init_stage_sub(task_id, "schema", "增量提炼骨架中…")
-                _prog("schema", f"增量提炼 {len(changed_doc_ids)} 份变更文档…", 0.0)
+            from app.tasks.extract_tasks import _preloaded_raw, reusable_extraction
+            prepared = None
+            if not replay and not restart and not todo:
+                _cancel_check()
+                _fresh_read()
                 try:
-                    from app.services.cq_service import guidance_from_cqs
-
-                    guidance = guidance_from_cqs(db, project_id, _default_guidance(proj))
-                except Exception:  # noqa: BLE001
-                    guidance = _default_guidance(proj)
-                _schema_res = _run_stage_task(
-                    tasks["schema"], "schema", stages, task_id,
-                    project_id=project_id, document_ids=changed_doc_ids,
-                    request_interval=_extract_request_interval(db, project_id, model_config_id),
-                    guidance=guidance,
-                    model_config_id=model_config_id, strict_config=None,
-                    merge_base=schema, evolution_changed_docs=changed_doc_ids)
-                _check_stage_result(_schema_res, "schema")
-                _merge_extraction_health(summary, "schema", _schema_res)
-                _evolution = (_schema_res or {}).get("evolution") or {}
-                _added = (_evolution.get("added") or {})
-                _n_cls = len(_added.get("classes") or [])
-                _n_rel = len(_added.get("relations") or [])
-                _n_conf = len(_evolution.get("conflicts") or [])
-                _n_rem = len(_evolution.get("removal_candidates") or [])
-                st["detail"] = (f"语义提炼完成：新增 {_n_cls} 个对象 / {_n_rel} 种关系；"
-                                f"{_n_conf} 处与已有框架不一致、{_n_rem} 个待清理（AI 已判断）")
-                summary["schema_evolution"] = _evolution
-                st["status"] = "done"
-                _prog("schema", st["detail"])
-                profile_stage_end("schema", status="done", detail=st["detail"])
-            elif has_schema and not restart and deleted_doc_ids:
-                # ── 仅删档：不重抽，只产出"待确认移除"审核项 ──
-                from app.services.schema_evolution import (
-                    merge_schema as _merge_schema,
-                    persist_evolution_reviews as _persist_evo,
-                )
-
-                _merged, _diff = _merge_schema(schema, {}, active_doc_ids=active_doc_ids)
-                _gd = dict(gd)
-                _gd["schema"] = _merged
-                proj.graph_data = _gd
-                from sqlalchemy.orm.attributes import flag_modified as _flag
-
-                _flag(proj, "graph_data")
-                db.commit()
-                try:
-                    _persist_evo(db, project_id, _diff)
+                    prepared = reusable_extraction(db, proj, model_config_id)
                     db.commit()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:
+                    # Snapshot loss or incompatible legacy metadata is a cache miss.
                     db.rollback()
-                st["status"] = "skipped"
-                st["detail"] = (f"语义框架保持稳定（没有新增文档）；检测到 {len(deleted_doc_ids)} 份文档"
-                                f"已删除，{len(_diff.get('removal_candidates') or [])} 个元素待清理（AI 已处理）")
-                summary["schema_evolution"] = _diff
-                _prog("schema", st["detail"])
-                profile_stage_end("schema", status="skipped", detail=st["detail"])
-            elif has_schema and not restart:
-                st["status"] = "skipped"
-                _n_cls = len(schema["classes"])
-                _n_docs = len(active_doc_ids)
-                st["detail"] = (
-                    f"项目已有 {_n_cls} 个对象的语义框架，且 {_n_docs} 份资料的内容"
-                    "没有新增、修改或删除，本次不需要重复提炼；为避免覆盖已有框架，"
-                    "直接沿用上次结果。如需按当前资料全量重抽，请点「重新构建」。")
-                _prog("schema", st["detail"])
-                profile_stage_end("schema", status="skipped", detail=st["detail"])
-            else:
+                    _plog.info("[pipeline] project=%s skip raw cache: %s",
+                               project_id, type(exc).__name__)
+                if prepared:
+                    replay = True
+                    summary["start_from"] = "resolution"
+                    summary["extraction_health"] = dict(prepared["meta"].get("health") or {})
+                    for key in ("schema", "instances"):
+                        _stage(stages, key).update(status="skipped", detail="已复用上次结果")
+                    _prog("resolution", "正在整理实体与关系", 0.0)
+
+            if not replay:
+                # ── 阶段 2：骨架抽取（已有骨架跳过，避免覆盖人工修订）──
+                _cancel_check()
+                _fresh_read()
+                st = _stage(stages, "schema")
+                profile_stage_begin("schema", "提炼概念")
+                proj = db.query(Project).filter(Project.id == project_id).first()
+                gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+                schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+                # R28 三态：锁定 / 增量演化 / 全量抽取
+                from datetime import datetime as _dt
+
+                from app.infrastructure.database import UploadedDocument as _Doc
+
+                locked = bool(getattr(proj, "schema_locked", False) or schema.get("locked"))
+                active_docs = (db.query(_Doc.id, _Doc.updated_at, _Doc.sha256)
+                               .filter(_Doc.project_id == project_id,
+                                       _Doc.deleted_at.is_(None)).all())
+                active_doc_ids = {int(i) for i, _, _ in active_docs}
+                extracted_at = int(schema.get("extracted_at") or 0)
+                prev_sources = {int(x) for x in (schema.get("source_document_ids") or [])}
+                prev_hashes = schema.get("source_document_hashes") or {}
+                changed_doc_ids = [
+                    int(i) for i, updated, sha in active_docs
+                    if (prev_sources and i not in prev_sources)
+                    or (str(i) in prev_hashes and prev_hashes[str(i)] != sha)
+                    or (str(i) not in prev_hashes and extracted_at and updated
+                        and updated > _dt.utcfromtimestamp(extracted_at))
+                ]
+                deleted_doc_ids = sorted(prev_sources - active_doc_ids)
+                has_schema = bool(schema.get("classes"))
+                prior_health = (gd.get("raw_extraction") or {}).get("health") or {}
+                if (prior_health.get("schema") or {}).get("failed_chunks"):
+                    restart = True
+                # 删除后补传不能只做增量合并，否则被删除的概念仍会保留。
+                if not locked and deleted_doc_ids and changed_doc_ids:
+                    restart = True
+
+                if locked:
+                    _sk_meta = schema.get("skeleton") if isinstance(schema, dict) else {}
+                    _sk_id = (_sk_meta or {}).get("id") if isinstance(_sk_meta, dict) else None
+                    # 历史治理可能把锁定骨架的类归档/收敛（394：30 → 24）。重新构建时
+                    # 以骨架资产为准恢复一次，避免用户还要手动「重新应用骨架」。
+                    _drifted = bool(schema.get("archived_classes")
+                                    or schema.get("collapsed_classes")
+                                    or (isinstance(_sk_meta, dict) and _sk_meta.get("class_count")
+                                        and len(schema.get("classes") or [])
+                                        != int(_sk_meta.get("class_count"))))
+                    if _sk_id and _drifted:
+                        from app.core.logging import logger as _heal_logger
+
+                        try:
+                            from app.infrastructure.database import SkeletonTemplate as _Skel
+                            from app.services.skeleton_service import apply_template_to_project as _apply_tpl
+
+                            _tpl = db.query(_Skel).filter(_Skel.id == int(_sk_id)).first()
+                            if _tpl is not None:
+                                _apply_tpl(db, proj, _tpl,
+                                           user_id=int(trigger_user_id or proj.owner_id or 0),
+                                           rebuild_instances=True, lock=True)
+                                db.expire_all()
+                                proj = db.query(Project).filter(Project.id == project_id).first()
+                                gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+                                schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+                                _heal_logger.info(f"[pipeline] 锁定骨架漂移已恢复 project={project_id} "
+                                                  f"classes={len(schema.get('classes') or [])}")
+                        except Exception as _heal_err:  # noqa: BLE001
+                            _heal_logger.warning(f"[pipeline] 锁定骨架恢复失败 project={project_id}: {_heal_err}")
+                    _sk_name = (schema.get("skeleton") or {}).get("name") if isinstance(schema, dict) else None
+                    st["status"] = "skipped"
+                    st["detail"] = (
+                        f"使用自定义骨架「{_sk_name}」，跳过语义提炼；实例严格按该骨架生成" if _sk_name
+                        else ("已使用自定义语义框架，跳过提炼；具体数据仍按该框架识别"
+                              "（如需调整请先解锁）"))
+                    summary["schema_locked"] = True
+                    if isinstance(schema, dict) and schema.get("skeleton"):
+                        summary["skeleton"] = schema.get("skeleton")
+                    _prog("schema", st["detail"])
+                    profile_stage_end("schema", status="skipped", detail=st["detail"])
+                elif has_schema and not restart and changed_doc_ids:
+                    # ── 增量演化：只抽变更文档，旧骨架保留，冲突/删除进审核 ──
+                    st["status"] = "running"
+                    _init_stage_sub(task_id, "schema", "增量提炼骨架中…")
+                    _prog("schema", f"增量提炼 {len(changed_doc_ids)} 份变更文档…", 0.0)
+                    try:
+                        from app.services.cq_service import guidance_from_cqs
+
+                        guidance = guidance_from_cqs(db, project_id, _default_guidance(proj))
+                    except Exception:  # noqa: BLE001
+                        guidance = _default_guidance(proj)
+                    _schema_res = _run_stage_task(
+                        tasks["schema"], "schema", stages, task_id,
+                        project_id=project_id, document_ids=changed_doc_ids,
+                        request_interval=_extract_request_interval(db, project_id, model_config_id),
+                        guidance=guidance,
+                        model_config_id=model_config_id, strict_config=None,
+                        merge_base=schema, evolution_changed_docs=changed_doc_ids)
+                    _check_stage_result(_schema_res, "schema")
+                    _merge_extraction_health(summary, "schema", _schema_res)
+                    _evolution = (_schema_res or {}).get("evolution") or {}
+                    _added = (_evolution.get("added") or {})
+                    _n_cls = len(_added.get("classes") or [])
+                    _n_rel = len(_added.get("relations") or [])
+                    _n_conf = len(_evolution.get("conflicts") or [])
+                    _n_rem = len(_evolution.get("removal_candidates") or [])
+                    st["detail"] = (f"语义提炼完成：新增 {_n_cls} 个对象 / {_n_rel} 种关系；"
+                                    f"{_n_conf} 处与已有框架不一致、{_n_rem} 个待清理（AI 已判断）")
+                    summary["schema_evolution"] = _evolution
+                    st["status"] = "done"
+                    _prog("schema", st["detail"])
+                    profile_stage_end("schema", status="done", detail=st["detail"])
+                elif has_schema and not restart and deleted_doc_ids:
+                    # ── 仅删档：不重抽，只产出"待确认移除"审核项 ──
+                    from app.services.schema_evolution import (
+                        merge_schema as _merge_schema,
+                        persist_evolution_reviews as _persist_evo,
+                    )
+
+                    _merged, _diff = _merge_schema(schema, {}, active_doc_ids=active_doc_ids)
+                    _gd = dict(gd)
+                    _gd["schema"] = _merged
+                    proj.graph_data = _gd
+                    from sqlalchemy.orm.attributes import flag_modified as _flag
+
+                    _flag(proj, "graph_data")
+                    db.commit()
+                    try:
+                        _persist_evo(db, project_id, _diff)
+                        db.commit()
+                    except Exception:  # noqa: BLE001
+                        db.rollback()
+                    st["status"] = "skipped"
+                    st["detail"] = (f"语义框架保持稳定（没有新增文档）；检测到 {len(deleted_doc_ids)} 份文档"
+                                    f"已删除，{len(_diff.get('removal_candidates') or [])} 个元素待清理（AI 已处理）")
+                    summary["schema_evolution"] = _diff
+                    _prog("schema", st["detail"])
+                    profile_stage_end("schema", status="skipped", detail=st["detail"])
+                elif has_schema and not restart:
+                    st["status"] = "skipped"
+                    _n_cls = len(schema["classes"])
+                    _n_docs = len(active_doc_ids)
+                    st["detail"] = (
+                        f"项目已有 {_n_cls} 个对象的语义框架，且 {_n_docs} 份资料的内容"
+                        "没有新增、修改或删除，本次不需要重复提炼；为避免覆盖已有框架，"
+                        "直接沿用上次结果。如需按当前资料全量重抽，请点「重新构建」。")
+                    _prog("schema", st["detail"])
+                    profile_stage_end("schema", status="skipped", detail=st["detail"])
+                else:
+                    st["status"] = "running"
+                    _prog("schema", "正在从资料里识别业务对象和关系…", 0.0)
+                    # 骨架抽取前还有 CQ 设计（数秒到数十秒），先把分步清单写出去
+                    _init_stage_sub(task_id, "schema", "准备抽取骨架…")
+                    # CQ 前置（外部方法论「能力问题法」）：解析完成后、建模前先圈定
+                    # "本体要能回答什么"，经 guidance 注入骨架抽取（抽取受它约束）
+                    try:
+                        from app.services.cq_service import generate_cqs, sample_cq_documents
+
+                        doc_heads = sample_cq_documents(db, project_id)
+                        _cq_t0 = time.perf_counter()
+                        cq_res = generate_cqs(db, project_id, created_by=trigger_user_id,
+                                              doc_texts=doc_heads)
+                        profile_metric("cq_generation_seconds",
+                                       round(time.perf_counter() - _cq_t0, 6))
+                        summary["cq_generation"] = cq_res
+                        n_cq = int(cq_res.get("generated") or 0)
+                        if n_cq:
+                            st["detail"] = f"已设计能力问题 {n_cq} 条"
+                            _prog("schema", st["detail"], 0.02)
+                    except Exception as e:  # noqa: BLE001 —— CQ 生成失败不阻断构建
+                        summary["cq_generation"] = {"generated": 0, "skipped": str(e)[:120]}
+                    guidance = _default_guidance(proj)
+                    try:
+                        from app.services.cq_service import guidance_from_cqs
+
+                        guidance = guidance_from_cqs(db, project_id, guidance)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _schema_res = _run_stage_task(
+                        tasks["schema"], "schema", stages, task_id,
+                        project_id=project_id, document_ids=None,
+                        request_interval=_extract_request_interval(db, project_id, model_config_id),
+                        guidance=guidance,
+                        model_config_id=model_config_id, strict_config=None)
+                    _check_stage_result(_schema_res, "schema")
+                    _merge_extraction_health(summary, "schema", _schema_res)
+                    st["status"] = "done"
+                    _prog("schema", "语义提炼完成")
+                    profile_stage_end("schema", status="done",
+                                      detail=st.get("detail") or "完成")
+
+                # ── 阶段 3：实例抽取 ──
+                _cancel_check()
+                st = _stage(stages, "instances")
+                profile_stage_begin("instances", "识别业务数据")
                 st["status"] = "running"
-                _prog("schema", "正在从资料里识别业务对象和关系…", 0.0)
-                # 骨架抽取前还有 CQ 设计（数秒到数十秒），先把分步清单写出去
-                _init_stage_sub(task_id, "schema", "准备抽取骨架…")
-                # CQ 前置（外部方法论「能力问题法」）：解析完成后、建模前先圈定
-                # "本体要能回答什么"，经 guidance 注入骨架抽取（抽取受它约束）
-                try:
-                    from app.services.cq_service import generate_cqs, sample_cq_documents
-
-                    doc_heads = sample_cq_documents(db, project_id)
-                    _cq_t0 = time.perf_counter()
-                    cq_res = generate_cqs(db, project_id, created_by=trigger_user_id,
-                                          doc_texts=doc_heads)
-                    profile_metric("cq_generation_seconds",
-                                   round(time.perf_counter() - _cq_t0, 6))
-                    summary["cq_generation"] = cq_res
-                    n_cq = int(cq_res.get("generated") or 0)
-                    if n_cq:
-                        st["detail"] = f"已设计能力问题 {n_cq} 条"
-                        _prog("schema", st["detail"], 0.02)
-                except Exception as e:  # noqa: BLE001 —— CQ 生成失败不阻断构建
-                    summary["cq_generation"] = {"generated": 0, "skipped": str(e)[:120]}
-                guidance = _default_guidance(proj)
-                try:
-                    from app.services.cq_service import guidance_from_cqs
-
-                    guidance = guidance_from_cqs(db, project_id, guidance)
-                except Exception:  # noqa: BLE001
-                    pass
-                _schema_res = _run_stage_task(
-                    tasks["schema"], "schema", stages, task_id,
+                _prog("instances", "正在把具体数据归到对象上…", 0.0)
+                _init_stage_sub(task_id, "instances", "准备抽取实例…")
+                _inst_res = _run_stage_task(
+                    tasks["instances"], "instances", stages, task_id,
                     project_id=project_id, document_ids=None,
+                    strict_gate=True, promote_policy="review",
                     request_interval=_extract_request_interval(db, project_id, model_config_id),
-                    guidance=guidance,
-                    model_config_id=model_config_id, strict_config=None)
-                _check_stage_result(_schema_res, "schema")
-                _merge_extraction_health(summary, "schema", _schema_res)
+                    model_config_id=model_config_id)
+                _check_stage_result(_inst_res, "instances")
+                _merge_extraction_health(summary, "instances", _inst_res)
                 st["status"] = "done"
-                _prog("schema", "语义提炼完成")
-                profile_stage_end("schema", status="done",
+                _prog("instances", "角色识别完成")
+                profile_stage_end("instances", status="done",
                                   detail=st.get("detail") or "完成")
 
-            # ── 阶段 3：实例抽取 ──
-            _cancel_check()
-            st = _stage(stages, "instances")
-            profile_stage_begin("instances", "识别业务数据")
-            st["status"] = "running"
-            _prog("instances", "正在把具体数据归到对象上…", 0.0)
-            _init_stage_sub(task_id, "instances", "准备抽取实例…")
-            _inst_res = _run_stage_task(
-                tasks["instances"], "instances", stages, task_id,
-                project_id=project_id, document_ids=None,
-                strict_gate=True, promote_policy="review",
-                request_interval=_extract_request_interval(db, project_id, model_config_id),
-                model_config_id=model_config_id)
-            _check_stage_result(_inst_res, "instances")
-            _merge_extraction_health(summary, "instances", _inst_res)
-            # 实例属性 → 框架类属性补全（保证实例属性是其类属性的子集）
-            _fresh_read()
-            _props_added = _sync_instance_props_to_classes(db, project_id)
-            if _props_added:
-                summary["schema_props_added"] = _props_added
-            st["status"] = "done"
-            _prog("instances", "角色识别完成")
-            profile_stage_end("instances", status="done",
-                              detail=st.get("detail") or "完成")
+            # A reused or locked schema may predate CQ generation. Respect disabled questions.
+            if "cq_generation" not in summary:
+                from app.services.cq_service import generate_cqs, list_cqs, sample_cq_documents
+                _cancel_check()
+                try:
+                    if not list_cqs(db, project_id):
+                        _prog("resolution", "正在补充能力问题（CQ）…", 0.0)
+                        summary["cq_generation"] = generate_cqs(
+                            db, project_id, created_by=trigger_user_id,
+                            doc_texts=sample_cq_documents(db, project_id))
+                        db.commit()
+                except _PipelineCancelled:
+                    raise
+                except Exception as exc:
+                    db.rollback()
+                    from app.core.logging import logger as cq_log
+                    cq_log.exception("CQ 补充失败 project=%s", project_id)
+                    summary["cq_generation"] = {"generated": 0, "skipped": type(exc).__name__}
 
             # ── 阶段 4：实体消解 ──
             _cancel_check()
@@ -1946,11 +2497,43 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             st["status"] = "running"
             _prog("resolution", "正在合并重复叫法…", 0.0)
             _init_stage_sub(task_id, "resolution", "准备消解实体…")
-            _check_stage_result(_run_stage_task(
-                tasks["resolution"], "resolution", stages, task_id,
-                project_id=project_id), "resolution")
+            token = _preloaded_raw.set(prepared)
+            try:
+                _resolution = _run_stage_task(
+                    tasks["resolution"], "resolution", stages, task_id,
+                    project_id=project_id, resolve_raw=True, replay=replay,
+                    model_config_id=model_config_id, extraction_health=summary.get("extraction_health"))
+            finally:
+                _preloaded_raw.reset(token)
+                prepared = None
+            _check_stage_result(_resolution, "resolution")
+            _merge_extraction_health(summary, "resolution", _resolution)
+            # Resolve pending identities before mining any constraints or paths.
+            # A late merge changes both join cardinality and middle-node identity.
+            _fresh_read()
+            _cancel_check()
+            from app.services.auto_adjudication import run_auto_adjudication
+            _prog("resolution", "模型正在核对相似对象的身份和适用范围…")
+            merge_review = run_auto_adjudication(
+                project_id, db=db, level="llm", include_high=True, model_config_id=model_config_id,
+                item_types=["entity_merge"], build_task_id=task_id, build_stage="resolution",
+                reconfirmed_merge_ids=_resolution.get("reconfirmed_merge_ids"),
+                min_review_id=summary.get("review_baseline_id"))
+            summary["identity_review"] = {
+                key: merge_review.get(key) for key in ("scanned", "auto_approved", "llm")}
+            _cancel_check()
+            unresolved = int((merge_review.get("llm") or {}).get("unresolved") or 0)
+            if unresolved:
+                raise _StageFailed("resolution", f"仍有 {unresolved} 组同义称呼未核对，已停止后续构建。", "判断同义称呼")
             st["status"] = "done"
-            _prog("resolution", "同义收敛完成")
+            _fresh_read()
+            # Keep all source identifiers available until both identity passes finish.
+            _props_added = _sync_instance_props_to_classes(db, project_id)
+            if _props_added:
+                summary["schema_props_added"] = _props_added
+            fusion_summary = st.get("identity_summary") or {}
+            missing_groups = fusion_summary.get("unreviewed", 0)
+            _prog("resolution", f"仍有 {missing_groups} 组未核对" if missing_groups else "同义收敛完成")
             _fresh_read()
             _rec = {}
             # 索引表对账：LLM/结构展开可能漏行（3820 实测 152 行只建 151 个
@@ -2071,6 +2654,11 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                              {"percent": pct, "status": "running", "stats": _sc_acc})},
                         queue="extract")
 
+                # Replays bypass schema extraction. Re-read both lock sources before any repair.
+                project_lock, schema_lock = db.query(
+                    Project.schema_locked, Project.graph_data["schema"]["locked"]
+                ).filter(Project.id == project_id).one()
+                locked = bool(project_lock or schema_lock)
                 sc = run_selfcheck_repair(project_id, db=db,
                                           rounds=profile["selfcheck_rounds"],
                                           model_config_id=model_config_id,
@@ -2151,6 +2739,17 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     axiom_res = _run_stage_task(tasks["axioms"], "axioms", stages, task_id,
                                                 project_id=project_id, channel="all")
                     _check_stage_result(axiom_res, "axioms")
+                    summary["reconfirmed_axiom_ids"] = axiom_res.get("reconfirmed_axiom_ids") or []
+                    owl = ((axiom_res.get("llm") or {}).get("gates") or {}).get("owlrl") or {}
+                    shadow = ((axiom_res.get("llm") or {}).get("gates") or {}).get("shadow_shacl") or {}
+                    if shadow.get("incomplete"):
+                        owl = {**owl, "incomplete": True}
+                    if axiom_res.get("cached") and owl:
+                        owl = {**owl, "closures": 0, "cache_hits": 1, "seconds": 0}
+                    if owl:
+                        st["owl_check"] = {k: owl[k] for k in (
+                            "checked", "closures", "cache_hits", "seconds", "incomplete", "skipped", "rejected"
+                        ) if k in owl}
                     if (axiom_res.get("llm") or {}).get("skipped") or axiom_res.get("skipped"):
                         st["status"] = "skipped"
                         st["detail"] = "模型不可用，已跳过公理扫描"
@@ -2159,7 +2758,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         # 先置 done 再挖规则，页面会在「AI 公理扫描」已完成的格子上
                         # 挂着「业务规则挖掘中…」近 1 分钟，状态与进度自相矛盾）
                         llm_ch = axiom_res.get("llm") or {}
-                        n_axioms = int(axiom_res.get("review_created") or 0)
+                        n_axioms = int(axiom_res.get("review_created") or 0) + len(summary["reconfirmed_axiom_ids"])
                         if axiom_res.get("cached"):
                             # 骨架/数据未变化：沿用上次扫描与已申报公理，不重复调用模型
                             n_axioms = 0
@@ -2206,11 +2805,17 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 #    界面沿用该阶段的子进度区展示，不新增阶段/前端组件。
                 #    阶段状态保持 running 直到本段结束：业务规则挖掘属于公理阶段
                 #    的一部分，不能先给阶段打勾再继续干活（2026-11-16 用户反馈）。
+                try:
+                    from app.infrastructure.database import DataRule as _DR0
+                    _dr_early = int(db.query(_DR0).filter(_DR0.project_id == project_id).count())
+                except Exception:  # noqa: BLE001
+                    _dr_early = 0
+                _patch_sub_stats(task_id, "axioms", {"data_rules_total": _dr_early})
                 _br_start = _silent_overall("axioms", "business_rules", 5)
                 _sub_stage_progress(
-                    task_id, "axioms", _br_start, "正在校验并补充数据规则…",
+                    task_id, "axioms", _br_start, "正在生成业务规则（四通道统一发现）…",
                     steps=_phase_steps("axioms", "business_rules", "running", 5))
-                _prog("axioms", "正在校验并补充数据规则…", _br_start / 100)
+                _prog("axioms", "正在生成业务规则（四通道统一发现）…", _br_start / 100)
                 # 单次 LLM 调用要 1 分钟上下，期间没有可报的百分比；
                 # 每 10s 把「已用时」和软进度写进子进度，避免看起来卡死（2026-11-16）
                 _br_t0 = time.perf_counter()
@@ -2223,10 +2828,10 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         overall = _silent_overall("axioms", "business_rules", pct)
                         _sub_stage_progress(
                             task_id, "axioms", overall,
-                            f"数据规则校验中… 已 {elapsed} 秒",
+                            f"业务规则生成中… 已 {elapsed} 秒",
                             steps=_phase_steps(
                                 "axioms", "business_rules", "running", pct))
-                        _prog("axioms", f"数据规则校验中… 已 {elapsed} 秒",
+                        _prog("axioms", f"业务规则生成中… 已 {elapsed} 秒",
                               overall / 100)
 
                 _br_thread = _threading.Thread(
@@ -2235,13 +2840,25 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _br_msg = ""
                 _br_step_state = "done"
                 n_rules = 0
+                _dr_total = _or_total = 0
                 try:
                     _fresh_read()
                     if not profile.get("include_axioms"):
                         rules_res = {"rules_added": 0, "mined": 0,
                                      "skipped": "快速档跳过数据规则校验"}
                     else:
-                        rules_res = _mine_business_rules(db, project_id)
+                        from app.services.auto_adjudication import run_auto_adjudication
+                        _cancel_check()
+                        _prog("axioms", "正在确认公理与适用范围…", _br_start / 100)
+                        summary["axiom_governance"] = run_auto_adjudication(
+                            project_id, db=db, level="llm", model_config_id=model_config_id,
+                            item_types=["axiom_suggestion"], include_high=True,
+                            build_task_id=task_id, build_stage="axioms",
+                            reconfirmed_axiom_ids=summary.get("reconfirmed_axiom_ids"),
+                            min_review_id=summary.get("review_baseline_id"))
+                        _fresh_read()
+                        _cancel_check()
+                        rules_res = _mine_business_rules(db, project_id, model_config_id, _cancel_check)
                     profile_metric("business_rules_seconds",
                                    round(time.perf_counter() - _br_t0, 6))
                     summary["business_rules"] = rules_res
@@ -2255,21 +2872,59 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                      .filter(_DR.project_id == project_id).count())
                         _or_total = (db.query(_OR)
                                      .filter(_OR.project_id == project_id).count())
+                        if rules_res.get("business_rules_active") is not None:
+                            _or_total = int(rules_res.get("business_rules_active") or 0)
                         _patch_sub_stats(task_id, "axioms", {
                             "data_rules_total": _dr_total,
                             "business_rules_total": _or_total,
                         })
                     except Exception:  # noqa: BLE001
                         _dr_total = _or_total = 0
-                    if rules_res.get("skipped") and not n_rules:
-                        _br_msg = f"数据规则校验结束（{str(rules_res['skipped'])[:40]}）"
+                    _ch = rules_res.get("channels") or {}
+                    _patch_sub_stats(task_id, "axioms", {
+                        "data_rules_total": _dr_total,
+                        "business_rules_total": _or_total,
+                        "axiom_approved": (summary.get("axiom_governance") or {}).get("auto_approved"),
+                        "business_rules_added": n_rules,
+                        "business_rules_rejected": int(rules_res.get("rejected") or 0),
+                        "business_rules_mined": int(rules_res.get("mined") or 0),
+                        "business_rules_channels": {
+                            name: {k: int((ch or {}).get(k) or 0) for k in
+                                   ("candidates", "accepted", "deduped", "rejected_count", "mined")}
+                            | {"status": (ch or {}).get("status"),
+                               "reason": (ch or {}).get("reason")}
+                            for name, ch in _ch.items()
+                        },
+                        "discovery_limits": (rules_res.get("reasons") or [])[:8],
+                    })
+                    if rules_res.get("skipped") and not n_rules and not _ch:
+                        _br_msg = f"业务规则生成结束（{str(rules_res['skipped'])[:40]}）"
                         _br_step_state = "skipped"
                     else:
                         st["detail"] += f"、业务规则 {_or_total} 条"
-                        _br_msg = f"数据规则校验完成：新增或调整规则 {n_rules} 条"
+                        _doc = _ch.get("document_rules") or {}
+                        _ax = _ch.get("axioms") or {}
+                        _sp = _ch.get("structural_paths") or {}
+                        _st = _ch.get("statistical_patterns") or {}
+                        _br_msg = (
+                            f"业务规则生成：原文通过 {_doc.get('accepted', 0)}/{_doc.get('candidates', 0)}"
+                            f" · 启用公理 {_ax.get('accepted', 0)}"
+                            f" · 结构规则启用 {_sp.get('accepted', 0)}/{_sp.get('mined', 0)}"
+                            f" · 关系分布观察 {_st.get('candidates', 0)}"
+                            f"；可执行业务规则 {rules_res.get('business_rules_active', 0)} 条，过滤候选 {rules_res.get('rejected', 0)} 条"
+                            + ("（沿用上次结果）" if rules_res.get("cached") else ""))
+                except _PipelineCancelled:
+                    raise
                 except Exception as e:  # noqa: BLE001
-                    summary["business_rules"] = {"rules_added": 0, "skipped": str(e)[:120]}
-                    _br_msg = "数据规则校验失败（不影响公理规则结果）"
+                    db.rollback()
+                    from app.core.logging import logger as _rules_log
+                    _rules_log.exception("业务规则生成或复核失败 project=%s", project_id)
+                    summary["business_rules"] = {"rules_added": 0, "complete": False, "error": type(e).__name__}
+                    from sqlalchemy.exc import DBAPIError
+                    if isinstance(e, DBAPIError):
+                        st["status"] = "running"
+                        raise _StageFailed("axioms", "业务规则生成或保存时数据库异常，事务已回滚，请确认数据库恢复后重新构建。", "业务规则生成") from e
+                    _br_msg = "业务规则生成或复核未完成"
                     _br_step_state = "failed"
                 finally:
                     _br_stop.set()
@@ -2279,11 +2934,13 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     if _sp.get("state") != "done":
                         continue
                     if _sp.get("key") == "scan":
-                        _sp["result"] = (f"检查并处理了 {n_axioms} 条公理规则" if n_axioms
+                        _sp["result"] = (f"发现 {n_axioms} 条公理候选" if n_axioms
                                          else "公理规则没有变化")
+                    elif _sp.get("key") == "data_rules":
+                        _sp["result"] = (f"校验了 {_dr_total} 条列级数据规则" if _dr_total
+                                         else "没有列级数据规则")
                     elif _sp.get("key") == "business_rules":
-                        _sp["result"] = (f"AI 校验并补充了 {n_rules} 条数据规则" if n_rules
-                                         else "数据规则没有需要调整的地方")
+                        _sp["result"] = _br_msg
                 _sub_stage_progress(
                     task_id, "axioms", 100, _br_msg, steps=_ax_steps)
                 # 扫描成功才收尾为 done；扫描本身失败/跳过时保持原状态，只补规则结果
@@ -2333,11 +2990,24 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             try:
                 adj = run_auto_adjudication(
                     project_id, db=db, level="llm", include_high=True, model_config_id=model_config_id,
-                    build_task_id=task_id, build_stage="adjudicate",
+                    build_task_id=task_id, build_stage="adjudicate", exclude_types=("entity_merge",),
+                    reconfirmed_axiom_ids=summary.get("reconfirmed_axiom_ids"),
                     min_review_id=summary.get("review_baseline_id"))
             finally:
                 _adj_stop.set()
                 _adj_thread.join(timeout=1)
+            for early in (merge_review, summary.get("axiom_governance") or {}):
+                for key in ("scanned", "auto_approved", "rolled_back"):
+                    adj[key] = int(adj.get(key) or 0) + int(early.get(key) or 0)
+                types = adj.setdefault("by_type", {})
+                for kind, count in (early.get("by_type") or {}).items():
+                    types[kind] = types.get(kind, 0) + count
+                for key, count in (early.get("llm") or {}).items():
+                    if type(count) is int:
+                        totals = adj.setdefault("llm", {})
+                        old = int(totals.get(key) or 0)
+                        totals[key] = max(old, count) if key.startswith("parallel_") else old + count
+            adj["merge_outcome"] = merge_review.get("merge_outcome") or {}
             summary["adjudication"] = adj
             _record_merge_outcome(task_id, adj, stages)
             # AI 裁决可能又合并了若干实体：重算最终实例数，保证小步数字与明细一致
@@ -2390,14 +3060,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             _base_id = int(summary.get("review_baseline_id") or 0)
             pending_rows = (db.query(ReviewItem.priority, sa_func.count())
                             .filter(ReviewItem.project_id == project_id,
-                                    ReviewItem.status == "pending")
+                                    ReviewItem.status.in_(("pending", "claimed")))
                             .group_by(ReviewItem.priority).all())
             project_by_priority = {p: int(c) for p, c in pending_rows}
             project_need_human = (project_by_priority.get("critical", 0)
                                   + project_by_priority.get("high", 0))
             current_rows = (db.query(ReviewItem.priority, sa_func.count())
                             .filter(ReviewItem.project_id == project_id,
-                                    ReviewItem.status == "pending",
+                                    ReviewItem.status.in_(("pending", "claimed")),
                                     ReviewItem.id > _base_id)
                             .group_by(ReviewItem.priority).all())
             by_priority = {p: int(c) for p, c in current_rows}
@@ -2416,6 +3086,25 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             # 不能伪装成全部成功；本轮高优先级待审项需要用户复查。
             health = summary.get("extraction_health") or {}
             partial_reasons = []
+            owl_state = _stage(stages, "axioms").get("owl_check") or {}
+            if owl_state.get("incomplete") or owl_state.get("skipped"):
+                partial_reasons.append("部分公理未完成约束或一致性核验")
+            if _stage(stages, "selfcheck")["status"] == "failed":
+                partial_reasons.append("语义编排未完成，结构自检结果不可用")
+            build_rules = summary.get("business_rules") or {}
+            if profile.get("include_axioms") and build_rules.get("complete") is False:
+                partial_reasons.append("本轮业务规则发现或复核未完成，推理范围受限")
+            if (merge_review.get("llm") or {}).get("unresolved"):
+                partial_reasons.append("模型未完成部分相似对象的判断，未确认的对象保持独立")
+            from app.infrastructure.database import DocumentChunk as _Chunk
+            quality_rows = (db.query(UploadedDocument.filename, _Chunk.meta["parse_quality"])
+                            .join(_Chunk, _Chunk.document_id == UploadedDocument.id)
+                            .filter(UploadedDocument.project_id == project_id,
+                                    UploadedDocument.deleted_at.is_(None), _Chunk.chunk_index == 0))
+            for filename, quality in quality_rows:
+                missing = int(quality.get("incomplete_records") or 0) if isinstance(quality, dict) else 0
+                if missing:
+                    partial_reasons.append(f"{filename} 有 {missing} 条源记录不完整，只使用可核实的内容。缺失部分需补齐原文件后重新构建")
             for stage_key, entry in health.items():
                 failed_n = int((entry or {}).get("failed_chunks") or 0)
                 if failed_n:
@@ -2425,12 +3114,12 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         + (f"（{str(first)[:100]}）" if first else "")
                     )
                 if (entry or {}).get("identity_limited"):
-                    partial_reasons.append(f"{stage_key} 阶段身份分析未覆盖全部候选")
+                    partial_reasons.append(f"{_stage_label(stage_key)}阶段身份核对不完整")
             review_reasons = []
             if sum(by_priority.values()):
                 review_reasons.append(f"本轮 {sum(by_priority.values())} 项未完成自动复核")
-            if project_need_human > need_human:
-                review_reasons.append(f"项目累计另有 {project_need_human - need_human} 项历史待办未改动")
+            if sum(project_by_priority.values()) > sum(by_priority.values()):
+                review_reasons.append(f"项目累计另有 {sum(project_by_priority.values()) - sum(by_priority.values())} 项历史待办未改动")
             # 事实审计中的悬空端点/约束冲突不能伪装成完整成功。
             try:
                 import json as _json
@@ -2503,8 +3192,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     ensure_rdf_graphs, evaluate_cqs, list_cqs, cq_cache_entry,
                 )
 
-                _cq_fp = cq_eval_fingerprint(db, project_id)
-                _cached_ev = cached_cq_evaluation(db, project_id, _cq_fp)
+                enabled_cqs = list_cqs(db, project_id, enabled_only=True)
+                _cq_fp = cq_eval_fingerprint(db, project_id) if enabled_cqs else None
+                _cached_ev = cached_cq_evaluation(db, project_id, _cq_fp) if _cq_fp else None
                 if _cached_ev is not None:
                     ev = _cached_ev
                     graph_state = "cached"
@@ -2516,7 +3206,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题可回答（缓存）"
                                if ev.answerable_count < ev.total_cq else
                                f"{ev.total_cq} 个能力问题全部可回答（缓存）")
-                elif list_cqs(db, project_id, enabled_only=True):
+                elif enabled_cqs:
                     _cq_steps: dict = {}
                     _t = time.perf_counter()
                     _fresh_read()
@@ -2559,34 +3249,55 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                 from app.core.logging import logger as repair_logger
                                 repair_logger.warning("CQ 定向补抽未完成 %s", type(repair_error).__name__)
                         _report_cache = cq_cache_entry(cq_eval_fingerprint(db, project_id), ev)
+                        unjudged = sum(r.get("judged") is False for r in ev.results or [])
+                        summary["cq_unjudged"] = unjudged
+                        if unjudged:
+                            summary["result_status"] = "partial"
+                            summary["result_reasons"].append(f"{unjudged} 个能力问题尚未完成模型复核")
                         ok = ev.answerable_count == ev.total_cq
                         mode_note = "（图查询与检索评测）" if ev.mode == "sparql+retrieval" else ""
                         cq_note = (f"，能力问题可回答 {ev.answerable_count}/{ev.total_cq}{mode_note}"
-                                   + ("" if ok else "（部分问题暂无证据，可补充文档后重新构建）"))
+                                   + (f"（{unjudged} 项待复核，可重新评测）" if unjudged else "" if ok else "（请查看评测明细核对缺口）"))
                         _cq_msg = (f"{ev.answerable_count}/{ev.total_cq} 个能力问题可回答"
                                    if ev.answerable_count < ev.total_cq else
                                    f"{ev.total_cq} 个能力问题全部可回答")
                     else:
                         _cq_msg = "能力问题验证结束：暂无评测结果"
+                        _cq_step_state = "failed"
                 else:
-                    _cq_msg = "能力问题验证结束：没有配置能力问题"
-                    _cq_step_state = "skipped"
+                    if list_cqs(db, project_id):
+                        _cq_msg = "没有启用的能力问题，跳过评测"
+                        _cq_step_state = "skipped"
+                    else:
+                        _cq_msg = "未生成能力问题，无法评测，请检查模型配置和文档内容"
+                        _cq_step_state = "failed"
+                if enabled_cqs and ev is not None:
+                    gaps=sum(r.get("assessment")=="source_missing" for r in ev.results or [])
+                    if gaps:
+                        summary["cq_source_missing"]=gaps
+                        _cq_msg=f"严格通过 {ev.answerable_count}/{ev.total_cq} 题，{gaps} 题原文缺值"
+                        cq_note=f"，{_cq_msg}"
             except Exception as e:  # noqa: BLE001
                 from app.core.logging import logger
 
                 logger.warning(f"[pipeline] CQ 评测失败 project={project_id}: {e}")
-                _cq_msg = "能力问题评测失败（不影响构建结果）"
+                db.rollback()
+                _cq_msg = "能力问题评测失败，未取得覆盖结果"
                 _cq_step_state = "failed"
             finally:
                 _cq_stop.set()
                 _cq_thread.join(timeout=1)
+            if _cq_step_state == "failed":
+                summary["result_status"] = "partial"
+                summary["result_reasons"].append(_cq_msg)
+            summary["cq_status"] = _cq_step_state
+            if not cq_note:
+                cq_note = "，" + _cq_msg
             _adj_steps = _phase_steps("adjudicate", "cq_eval", _cq_step_state, 100)
             _auto_n = int((adj or {}).get("auto_approved") or 0)
             # llm 档单列模型裁决；全自动档的 llm_leftover 已计入 auto_approved。
             _auto_n += int(((adj or {}).get("llm") or {}).get("llm_adjudicated") or 0)
             for _sp in _adj_steps:
-                if _sp.get("state") == "skipped":
-                    continue
                 if _sp.get("key") == "adjudicate":
                     _sp["result"] = f"处理 {_auto_n} 项"
                 elif _sp.get("key") == "cq_eval":
@@ -2668,10 +3379,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         ("classes_before", "classes_after", "archived")}
                     db.expire_all()
                 except Exception as _gov_err:  # noqa: BLE001
+                    db.rollback()
+                    summary["result_status"] = "partial"
+                    summary["result_reasons"].append("结构治理未完成")
+                    summary["schema_governance_failed"] = True
                     from app.core.logging import logger as _logger
 
                     _logger.warning(f"[pipeline] 过度抽取治理失败 project={project_id}: {_gov_err}")
-            profile_stage_end("schema_governance", status="done", detail="完成")
+            profile_stage_end("schema_governance", status="failed" if summary.get("schema_governance_failed") else "done", detail="未完成" if summary.get("schema_governance_failed") else "完成")
 
             # ── 建议级警告的 AI 清理（2026-12-05）：硬伤清零后，把孤岛类/单子类链/
             # 兄弟层级等建议项交给 AI 判断；有实例的类禁止合并，高风险动作需更高
@@ -2696,10 +3411,14 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                          "rolled_back", "skipped") if _wr.get(k) is not None}
                     db.expire_all()
                 except Exception as _wr_err:  # noqa: BLE001 —— 建议项清理失败不阻塞构建
+                    db.rollback()
+                    summary["result_status"] = "partial"
+                    summary["result_reasons"].append("建议项清理未完成")
+                    summary["warning_repair_failed"] = True
                     from app.core.logging import logger as _logger
 
                     _logger.warning(f"[pipeline] 建议项清理失败 project={project_id}: {_wr_err}")
-            profile_stage_end("warning_repair", status="done", detail="完成")
+            profile_stage_end("warning_repair", status="failed" if summary.get("warning_repair_failed") else "done", detail="未完成" if summary.get("warning_repair_failed") else "完成")
 
             # 治理/建议清理可能归档、合并类：同步“语义提炼”阶段口径，让阶段摘要
             # 与明细弹窗、构建报告统一为终态 schema 数字（393 实测 359 vs 282）。
@@ -2736,13 +3455,21 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         "created": _final_rec.get("created"),
                         "linked": _final_rec.get("linked")}
             except Exception as _final_err:  # noqa: BLE001
+                db.rollback()
+                summary["result_status"] = "partial"
+                summary["result_reasons"].append("索引对账未完成")
+                summary["index_reconcile_failed"] = True
                 from app.core.logging import logger as _logger
 
                 _logger.warning(f"[pipeline] 收尾索引对账失败 project={project_id}: {_final_err}")
-            profile_stage_end("index_reconcile", status="done", detail="完成")
+            profile_stage_end("index_reconcile", status="failed" if summary.get("index_reconcile_failed") else "done", detail="未完成" if summary.get("index_reconcile_failed") else "完成")
 
             # ── 构建报告（外部方法论交付物对照：人话版，零 LLM）──
             profile_stage_begin("build_report", "构建报告", tracked=False)
+            report_started = time.monotonic()
+            st = _stage(stages, "adjudicate")
+            st["report_write"] = {"state": "running"}
+            _prog("adjudicate", "正在生成构建报告…", 0.99)
             _sub_stage_progress(task_id, "adjudicate", 100,
                                 "构建收尾：生成构建报告…",
                                 steps=_final_steps)
@@ -2760,16 +3487,28 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 report_res = generate_build_report(
                     db, project_id, depth_label=profile["label"], model_name=model_name,
                     cq_cache=_report_cache,
+                    cq_run={"id": summary.get("cq_evaluation_id") if _cq_step_state == "done" else None,
+                            "message": _cq_msg},
                     review_baseline_id=summary.get("review_baseline_id"),
                     result_status=summary.get("result_status"),
                     result_reasons=summary.get("result_reasons") or [],
                     extraction_health=summary.get("extraction_health") or {})
                 summary["build_report"] = {k: report_res[k] for k in
-                                           ("sections", "chars", "pending",
+                                           ("sections", "chars", "pending", "skipped",
                                             "rules", "doc_rules") if k in report_res}
             except Exception as e:  # noqa: BLE001 —— 报告失败不影响构建终态
-                summary["build_report"] = {"skipped": str(e)[:120]}
-            profile_stage_end("build_report", status="done",
+                db.rollback()
+                from app.core.logging import logger as report_log
+                report_log.exception("构建报告写入失败 project=%s", project_id)
+                summary["build_report"] = {"skipped": type(e).__name__}
+            report_failed = bool(summary["build_report"].get("skipped"))
+            st["report_write"] = {"state": "failed" if report_failed else "done",
+                                  "seconds": round(time.monotonic() - report_started, 2)}
+            if report_failed:
+                summary["result_status"] = "partial"
+                summary["result_reasons"].append("本轮报告未保存，请核对报告时间")
+                st["detail"] = (st.get("detail") or "核验结束") + "；本轮报告未保存"
+            profile_stage_end("build_report", status="failed" if report_failed else "done",
                               detail=("跳过"
                                       if (summary.get("build_report") or {}).get("skipped")
                                       else "完成"))
@@ -2777,7 +3516,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             # 收尾全部完成：核验阶段此时才置 done（总进度由 finish_task_progress 置 100）
             st["status"] = "done"
             _prog("adjudicate", f"结果核检完成{cq_note}" if cq_note else "结果核检完成")
-            profile_stage_end("cq_eval", status="done", detail=cq_note or "完成")
+            profile_stage_end("cq_eval", status=_cq_step_state, detail=cq_note or "完成")
 
             profile_stage_begin("finalize", "落终态", tracked=False)
             sc = summary.get("selfcheck") or {}
@@ -2790,8 +3529,8 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 done_note += f"（影响较大重检 {_hi_reviewed} 项）"
             if sum(by_priority.values()):
                 done_note += f"，本轮 {sum(by_priority.values())} 项未完成自动复核"
-            if project_need_human > need_human:
-                done_note += f"（项目另有历史待办 {project_need_human - need_human} 项未改动）"
+            if sum(project_by_priority.values()) > sum(by_priority.values()):
+                done_note += f"（项目另有历史待办 {sum(project_by_priority.values()) - sum(by_priority.values())} 项未改动）"
             if summary.get("result_status") == "partial":
                 done_note += "；部分结果，详见构建报告"
             if _prof is not None:
@@ -2806,6 +3545,12 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                        "need_human": need_human,
                        "project_need_human": project_need_human, **_prof_extra(), **summary})
             profile_stage_end("finalize", status="done", detail="完成")
+            if os.getenv("ONTOLOGY_REPORT_CACHE_DIR") and summary.get("result_status") != "partial":
+                try:
+                    warm_inference_report.apply_async(args=[project_id], expires=300, retry=False)
+                except Exception:
+                    from app.core.logging import logger as warm_logger
+                    warm_logger.warning("推理报告预计算未入队，访问时再计算", exc_info=True)
             return {"status": "completed", "need_human": need_human,
                     "pending_by_priority": by_priority,
                     "project_need_human": project_need_human,
@@ -3040,6 +3785,15 @@ def dispatch_pipeline_run(project_id: int, trigger_user_id: Optional[int] = None
     threading.Thread(target=_worker, name=f"pipeline-inline-{project_id}",
                      daemon=True).start()
     return {"mode": "inline", "task_id": task_id, "already_running": False}
+
+
+@celery_app.task(name="app.tasks.pipeline_tasks.warm_inference_report", ignore_result=True)
+def warm_inference_report(project_id):
+    from app.adapters.retrieval import RetrievalQuery
+    from app.infrastructure.database import SessionLocal
+    from app.services.inference_report import get_report
+    with SessionLocal() as session:
+        get_report(session, RetrievalQuery(project_id=project_id, question="项目推理分析"))
 
 
 @celery_app.task(name="app.tasks.pipeline_tasks.run_scheduled_pipeline",

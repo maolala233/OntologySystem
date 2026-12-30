@@ -43,6 +43,72 @@ def entity_uri(project_id: int, node_id: str) -> str:
     return f"urn:onto:{project_id}:entity/{quote(str(node_id), safe='')}"
 
 
+def _reconcile_rows(db, project_id, model, records, keys, fields):
+    """Diff complete projected rows. Provenance is a multiset, including locator and offsets."""
+    from decimal import Decimal, ROUND_HALF_UP
+    import json
+
+    table = model.__table__
+    evidence = model is ProvenanceRecord
+    def signature(row):
+        values = []
+        for name in fields:
+            value = row[name]
+            if name == "confidence" and value is not None:
+                value = Decimal(str(value)).quantize(Decimal(".001"), rounding=ROUND_HALF_UP)
+            if name in ("props", "aliases", "locator"):
+                value = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            values.append(value)
+        return tuple(values)
+
+    def identity(row):
+        return tuple(row[k] for k in keys)
+
+    pending = {}
+    for row in records:
+        key = signature(row) if evidence else identity(row)
+        if evidence:
+            pending.setdefault(key, []).append(row)
+        elif key in pending:
+            raise ValueError("图谱投影中存在重复的实体或关系键")
+        else:
+            pending[key] = row
+
+    columns = [table.c.id, *(table.c[k] for k in dict.fromkeys((*keys, *fields)))]
+    query = select(*columns).where(table.c.project_id == project_id)
+    if evidence:
+        query = query.where(table.c.target_type.in_(("entity", "relation")))
+    removed, changed, reused = [], [], 0
+    # Consume the cursor before issuing any DML on this connection.
+    for old in db.execute(query.execution_options(yield_per=1024)).mappings():
+        key = signature(old) if evidence else identity(old)
+        if key not in pending:
+            removed.append(old["id"])
+        elif evidence:
+            pending[key].pop()
+            if not pending[key]:
+                del pending[key]
+            reused += 1
+        else:
+            new = pending.pop(key)
+            if signature(old) == signature(new):
+                reused += 1
+            else:
+                changed.append(dict(new, id=old["id"]))
+    for start in range(0, len(removed), 512):
+        db.execute(table.delete().where(table.c.project_id == project_id,
+                                        table.c.id.in_(removed[start:start + 512])))
+    for start in range(0, len(changed), 256):
+        db.bulk_update_mappings(model, changed[start:start + 256])
+    inserts = (row for group in pending.values() for row in group) if evidence else iter(pending.values())
+    from itertools import islice
+    added = 0
+    while batch := list(islice(inserts, 256)):
+        db.execute(table.insert(), batch)
+        added += len(batch)
+    return dict(reused=reused, updated=len(changed), inserted=added, deleted=len(removed))
+
+
 def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> dict:
     """把 graph_data 全量重建为行表（幂等，同事务，调用方 commit 提交）。
 
@@ -53,6 +119,8 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
     nodes = graph_data.get("nodes") or []
     edges = graph_data.get("edges") or []
 
+    if len(nodes) + len(edges) >= 1000 and db.get_bind().dialect.name == "mysql":
+        return append_graph_rows(db, project_id, nodes, edges, {}, rebuild=True)
     # 清旧行（对账口径：行表 == 当前 blob 投影）
     db.query(ProvenanceRecord).filter(
         ProvenanceRecord.project_id == project_id,
@@ -62,11 +130,28 @@ def sync_project_rows(db: Session, project_id: int, graph_data: dict | None) -> 
     db.query(Entity).filter(Entity.project_id == project_id).delete(synchronize_session=False)
     db.flush()
 
-    return append_graph_rows(db, project_id, nodes, edges, {})
+    return append_graph_rows(db, project_id, nodes, edges, {}, rebuild=True)
 
 
-def append_graph_rows(db, project_id, nodes, edges, existing):
+def append_graph_rows(db, project_id, nodes, edges, existing, *, rebuild=False):
     """Append a verified delta in the caller transaction without resetting row IDs or decisions."""
+    # Only a complete replacement has an isolated keyspace. Never infer SQL IDs
+    # from insertion order, which is unsafe with concurrent auto-increment writers.
+    bulk = rebuild and len(nodes) + len(edges) >= 1000 and db.get_bind().dialect.name == "mysql"
+
+    delta = {}
+    def write_batches(model, rows):
+        if model is Entity:
+            keys = ("uri",)
+            fields = ("label", "label_normalized", "class_label", "aliases", "props",
+                      "confidence", "status", "is_class_node", "canonical_id")
+        else:
+            keys = ("subject_id", "predicate", "object_id")
+            fields = ("props", "confidence", "status", "is_class_edge")
+        records = (dict(project_id=project_id, **{k: getattr(obj, k) for k in (*keys, *fields)})
+                   for obj in rows)
+        delta[model.__tablename__] = _reconcile_rows(db, project_id, model, records, keys, fields)
+
     id_map = {k: v[0] for k, v in existing.items()}
     class_map = {k: v[1] for k, v in existing.items()}
     n_entities = 0
@@ -91,11 +176,24 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
             status="rejected" if data.get("archived") else "auto",
             is_class_node=is_class,
         )
-        db.add(row)
+        if not bulk:
+            db.add(row)
         node_rows.append((node_id, row))
         class_map[node_id] = is_class
         n_entities += 1
-    if node_rows:
+    if bulk:
+        # Entity deletion can cascade to relations before their reconciliation.
+        from sqlalchemy import func
+        previous_relations = db.query(func.count(Relation.id)).filter(Relation.project_id == project_id).scalar()
+        write_batches(Entity, (row for _, row in node_rows))
+        by_uri = dict(db.query(Entity.uri, Entity.id).filter_by(project_id=project_id).all())
+        if len(by_uri) != len(node_rows):
+            raise ValueError("实体批量写入后标识对账失败")
+        for node_id, row in node_rows:
+            id_map[node_id] = by_uri[row.uri]
+        del by_uri
+        node_rows.clear()
+    elif node_rows:
         db.flush()  # 一次 flush 取自增 id（量级百~万节点）
         for node_id, row in node_rows:
             id_map[node_id] = row.id
@@ -137,10 +235,23 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
             is_class_edge=class_map.get(str(edge.get("source")), False)
             and class_map.get(str(edge.get("target")), False),
         )
-        db.add(row)
+        if not bulk:
+            db.add(row)
         relation_prov.append((row, data))
         n_relations += 1
-    if relation_prov:
+    if bulk:
+        write_batches(Relation, (row for row, _ in relation_prov))
+        counts = delta[Relation.__tablename__]
+        counts["deleted"] = previous_relations - counts["reused"] - counts["updated"]
+        by_edge = {(a, p, b): rid for a, p, b, rid in db.query(
+            Relation.subject_id, Relation.predicate, Relation.object_id, Relation.id
+        ).filter_by(project_id=project_id).yield_per(2048)}
+        if len(by_edge) != len(relation_prov):
+            raise ValueError("关系批量写入后端点对账失败")
+        for row, _ in relation_prov:
+            row.id = by_edge[row.subject_id, row.predicate, row.object_id]
+        del by_edge
+    elif relation_prov:
         db.flush()  # 一次 flush 取关系自增 id（关系溯源 FK 需要）
 
     # 3) 溯源：实体级 + 关系级。文档 id 优先取节点自带 source_document_id（抽取时记录），
@@ -195,10 +306,15 @@ def append_graph_rows(db, project_id, nodes, edges, existing):
             if isinstance(ref, dict) and ref.get("source_quote"):
                 _prov_target(ref, "relation", rel_row.id)
 
-    if prov_rows:
+    if bulk:
+        delta["provenance"] = _reconcile_rows(db, project_id, ProvenanceRecord, prov_rows, (),
+            ("target_type", "target_id", "source_document_id", "chunk_index", "evidence_text",
+             "char_start", "char_end", "extraction_method", "checksum", "locator"))
+        logger.info("graph projection project=%s delta=%s", project_id, delta)
+    elif prov_rows:
         # 溯源不依赖返回的自增 ID，批量写入，避免每条证据单独往返数据库。
         db.bulk_insert_mappings(ProvenanceRecord, prov_rows, render_nulls=True)
-    return {"entities": n_entities, "relations": n_relations,
+    return {**({"delta": delta} if bulk else {}), "entities": n_entities, "relations": n_relations,
             "provenance": n_prov, "skipped_edges": skipped_edges,
             "skipped_prov": skipped_prov}
 

@@ -1,7 +1,7 @@
 # app/services/build_report.py - 构建报告（人话版，2026-11-08 方法论对齐）
 # 外部 skill 交付物对照：每次构建产出一份人能直接读的报告（类树/统计/CQ 验证/
 # 业务规则/采集表规则层/待确认项）。纯模板渲染，零 LLM 成本。
-# 存放：graph_data["build_report"]（随项目快照走）；API 暴露 markdown 文本。
+# 存放：project_build_artifacts（每项目一份）；API 暴露 markdown 文本。
 from __future__ import annotations
 
 import datetime
@@ -88,8 +88,9 @@ def generate_build_report(db: Session, project_id: int,
                           review_baseline_id: int | None = None,
                           result_status: str | None = None,
                           result_reasons: list[str] | None = None,
-                          extraction_health: dict | None = None) -> dict:
-    """渲染构建报告并写入 graph_data["build_report"]。返回 {sections: N} 概要。
+                          extraction_health: dict | None = None,
+                          cq_run: dict | None = None) -> dict:
+    """渲染构建报告并独立保存。返回 {sections: N} 概要。
 
     数据全部来自库内已有资产（零 LLM）：schema 类树 / 行表统计 / CQ 最近评测 /
     推理规则 / 采集表规则层 / 待确认审核项。失败静默返回 skipped，不阻断管线。
@@ -98,7 +99,7 @@ def generate_build_report(db: Session, project_id: int,
         CqEvaluation, OntologyRule, Project, ReviewItem,
     )
 
-    proj = (db.query(Project.name, Project.graph_data["schema"], Project.graph_data["narrative_stats"])
+    proj = (db.query(Project.name, Project.graph_data["schema"], Project.graph_data["narrative_stats"], Project.graph_version)
             .filter(Project.id == project_id).first())
     if proj is None:
         return {"skipped": "project_not_found"}
@@ -159,9 +160,13 @@ def generate_build_report(db: Session, project_id: int,
     tree = _class_tree(schema)
     lines += ["## 二、类树（自顶向下）", ""] + tree + [""]
 
-    # CQ 验证（最近一次）
-    ev = (db.query(CqEvaluation).filter(CqEvaluation.project_id == project_id)
-          .order_by(CqEvaluation.id.desc()).first())
+    # Pipeline reports must not attribute a prior run's evaluation to this snapshot.
+    evaluations = db.query(CqEvaluation).filter(CqEvaluation.project_id == project_id)
+    if cq_run is None:
+        ev = evaluations.order_by(CqEvaluation.id.desc()).first()
+    else:
+        eid = cq_run.get("id")
+        ev = evaluations.filter(CqEvaluation.id == eid).first() if eid else None
     lines += ["## 三、能力问题验证", ""]
     if ev is not None:
         mode_note = "（SPARQL 实查/检索式回落）" if ev.mode == "sparql+retrieval" \
@@ -180,19 +185,28 @@ def generate_build_report(db: Session, project_id: int,
             elif r.get("judged") is False:
                 mode_txt += "，未复核"
                 mark = "待复核"
+            if r.get("assessment")=="source_missing":
+                mark="原文缺值"
+            elif r.get("assessment")=="partial":
+                mark="范围不全"
+            if r.get("standard"):
+                mode_txt = r["standard"]+" · "+("原文逐项核对" if mode=="record_inventory" else mode_txt)
             lines.append(f"- {mark} {r.get('question')}（{mode_txt}）")
             if r.get("judged") and r.get("answer"):
                 lines.append(f"  - 评测回答 {str(r['answer'])[:500]}")
             if not r.get("answerable") and r.get("missing"):
                 lines.append(f"  - 待补充 {str(r['missing'])[:300]}")
     else:
-        lines.append("未执行能力问题评测")
+        lines.append((cq_run or {}).get("message") or "未执行能力问题评测")
     lines.append("")
 
     # 推理规则
     rule_query = db.query(OntologyRule).filter(OntologyRule.project_id == project_id)
-    rule_count = rule_query.count()
-    rules = rule_query.order_by(OntologyRule.id.asc()).limit(MAX_RULE_ROWS).all()
+    rule_count = rule_query.with_entities(OntologyRule.id).count()
+    rules = rule_query.with_entities(
+        OntologyRule.if_subject_class, OntologyRule.if_predicate, OntologyRule.if_object_class,
+        OntologyRule.then_predicate, OntologyRule.enabled
+    ).order_by(OntologyRule.id.asc()).limit(MAX_RULE_ROWS).all()
     lines += ["## 四、业务规则（推理引擎）", ""]
     if rules:
         for r in rules:
@@ -245,11 +259,19 @@ def generate_build_report(db: Session, project_id: int,
     markdown = "\n".join(lines)
     report = {"markdown": markdown,
                           "generated_at": datetime.datetime.utcnow().isoformat() + "Z"}
-    from app.services.graph_metadata import patch_metadata
-    fields = {"build_report": report}
+    from app.infrastructure.database import ProjectBuildArtifact
+    version = db.query(Project.graph_version).filter_by(id=project_id).with_for_update().one()
+    if version[0] != proj[3]:
+        db.rollback()
+        return {"skipped": "生成报告期间图谱已变化，未覆盖原报告"}
+    artifact = db.get(ProjectBuildArtifact, project_id, populate_existing=True, with_for_update=True)
+    if artifact is None:
+        artifact = ProjectBuildArtifact(project_id=project_id)
+        db.add(artifact)
+    artifact.graph_version = version[0]
+    artifact.report = report
     if cq_cache and ev and cq_cache.get("evaluation_id") == ev.id:
-        fields["cq_eval_cache"] = cq_cache
-    patch_metadata(db, project_id, **fields)
+        artifact.cq_cache = cq_cache
     db.commit()  # 报告是管线收尾的最后写入：自带提交，调用方不再依赖外层 commit
     return {"sections": 6, "chars": len(markdown),
             "pending": pending_count, "rules": rule_count, "doc_rules": len(doc_rules)}

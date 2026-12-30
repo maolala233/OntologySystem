@@ -18,6 +18,7 @@ import { publishApi } from '../api/governance';
 import { ProjectData } from '../types/ontology';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
 import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../shared/treeKey';
+import { useTreeViewport } from '../shared/useTreeViewport';
 
 /** 资产详情返回的是「发布快照」视角，比构建器的 ProjectData 多这几个字段（2026-11-16） */
 interface AssetProjectData extends ProjectData {
@@ -95,6 +96,7 @@ const AssetDetailPage: React.FC = () => {
         query: treeSearchQuery,
         inputProps: treeSearchInputProps,
     } = useImeSafeSearch(200);
+    const treeViewport = useTreeViewport();
     const [manualExpandedKeys, setManualExpandedKeys] = useState<Set<string>>(new Set());
     const [exportOpen, setExportOpen] = useState(false);
     // 节点间距（0–100）：控件放在顶部工具条里，值由页面持有再传给画布（画布受控模式）
@@ -703,7 +705,7 @@ const AssetDetailPage: React.FC = () => {
                                         prefix={<SearchOutlined style={{ color: '#6E7B99' }} />}
                                     />
                                 </div>
-                                <div className="flex-1 overflow-auto p-2">
+                                <div ref={treeViewport.ref} className="graph-tree-viewport min-h-0 flex-1 overflow-auto p-2">
                                     <style>{`
                                         /* 列表树（2026-11-17 逐项对齐）。antd v5 Tree 的默认值有三处和深色列表冲突，
                                            不显式压掉就会出现"箭头偏下、圆点和文字不共线、hover 字消失"：
@@ -780,7 +782,7 @@ const AssetDetailPage: React.FC = () => {
                                             onAction={() => setTreeSearchValue('')}
                                         />
                                     ) : (
-                                        <Tree height={540} virtual
+                                        <Tree height={treeViewport.height} virtual
                                             showIcon
                                             expandedKeys={Array.from(manualExpandedKeys)}
                                             onExpand={(keys) => setManualExpandedKeys(new Set(keys as string[]))}

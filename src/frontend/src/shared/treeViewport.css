@@ -1,0 +1,14 @@
+/* 虚拟列表仅在内容溢出时挂载滚动条，覆盖停止滚动后的内联隐藏样式。 */
+.graph-tree-viewport .ant-tree-list-scrollbar-vertical {
+    visibility: visible !important;
+    background: rgba(139, 166, 218, .09);
+    border-radius: 8px;
+    --rc-virtual-list-scrollbar-bg: #586f99;
+}
+.graph-tree-viewport .ant-tree-list-scrollbar-vertical:hover,
+.graph-tree-viewport .ant-tree-list-scrollbar-vertical:active {
+    --rc-virtual-list-scrollbar-bg: #8baeff;
+}
+.graph-tree-viewport .ant-tree-list-holder {
+    padding-inline-end: 10px;
+}

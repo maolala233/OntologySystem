@@ -421,19 +421,117 @@ def answer_violation(data, answer, citations, reference):
     return ""
 
 
+
+def evidence_topology(rows, *, historical=False):
+    """Project saved evidence, preserving independent starts and original arrows."""
+    nodes, edges, routes, seen = {}, [], [], set()
+    clipped = False
+    for row in rows:
+        ns, es = row.get("nodes") or [], row.get("edges") or []
+        if not es or len(ns) != len(es) + 1:
+            continue
+        if len(routes) >= 48 or len(edges) + len(es) > 256:
+            clipped = True
+            break
+        ids = [n.get("id") for n in ns]
+        if any(type(i) is not int for i in ids) or len(set(ids)) != len(ids):
+            continue
+        path = []
+        for a, b, e in zip(ids, ids[1:], es):
+            if not e or not e.get("predicate") or e.get("status") not in (None, "approved", "auto"):
+                break
+            src, dst = (b, a) if e.get("reverse") else (a, b)
+            src, dst = e.get("src", src), e.get("dst", dst)
+            if {src, dst} != {a, b}:
+                break
+            path.append(dict(src=src, dst=dst, predicate=e["predicate"], doc=e.get("doc"),
+                             file=e.get("file") or "", chunk=e.get("chunk"), parts=(e.get("parts") or [])[:12],
+                             quote=(e.get("quote") or "")[:180], status=e.get("status"), fact_id=e.get("fact_id")))
+        if len(path) != len(es):
+            continue
+        signature = tuple((e["src"], e["predicate"], e["dst"]) for e in path)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        for n in ns:
+            nodes.setdefault(n["id"], dict(id=n["id"], name=n.get("name") or str(n["id"]),
+                kind=n.get("kind") or "", code=n.get("code") or "", ip=n.get("ip") or "",
+                doc=n.get("doc"), chunk=n.get("chunk")))
+        routes.append(dict(nodes=ids, edges=list(range(len(edges), len(edges) + len(path))),
+                           target=ids[-1], kind="direct" if len(es) == 1 else "chain",
+                           via=None, basis=row.get("basis") or "已核实关系"))
+        edges.extend(path)
+    if not routes:
+        return None
+    return dict(mode="neighborhood", anchor=routes[0]["nodes"][0], nodes=list(nodes.values()), edges=edges,
+                routes=routes, targets_total=len({r["target"] for r in routes}), candidate_only=0,
+                partial=False, truncated=clipped, historical=historical, evidence_only=True)
+
+
+def attach_evidence_maps(state, sources):
+    """Attach after generation so a visual aid cannot change agent planning or answer scope."""
+    changed = False
+    context_only = not any(s.topology or s.path_details or state.visuals.get(id(s)) for s in sources)
+    for ref in sources:
+        if ref.topology:
+            continue
+        # For an attribute-only answer, show the inspected object's immediate
+        # context separately. It does not prove a relationship asked elsewhere.
+        inspected = state.inspected.get(id(ref))
+        if context_only and inspected and len(state.anchors) == 1 and inspected in state.anchors[0]:
+            from itertools import chain, islice
+            edges = chain(state.graph.down.get(inspected, ()), state.graph.up.get(inspected, ()))
+            for edge in islice(edges, 24):
+                state.remember_route(ref, inspected, (edge,), "对象周边关系")
+        rows = state.visuals.get(id(ref)) or ref.path_details or []
+        if not rows:
+            continue
+        try:
+            data = evidence_topology(rows)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if data:
+            data["schema_only"] = bool(rows[0].get("schema_only"))
+            data["context_only"] = context_only
+            if ref.verified_claims and ref.verified_claims.get("partial"):
+                data["partial"] = True
+            ref.topology = data
+            changed = True
+    return changed
+
+
 def history_sources(sources):
-    """Rebuild a view only from paired, stored branch evidence. Never join to a newer graph."""
-    if not sources or any(not isinstance(s, dict) or s.get("topology") for s in sources):
+    """Replay saved paths without consulting today's graph or parsing answer prose."""
+    if not sources or any(not isinstance(s, dict) for s in sources):
         return sources or []
     saved = [s for s in sources if s.get("predicate") == "共享资源候选" and s.get("path_details")]
-    if not saved:
+    needs = any(
+        (not s.get("topology") and s.get("path_details"))
+        for s in sources if isinstance(s, dict)
+    )
+    if not needs:
         return sources
-    try:
-        data = _saved_topology(saved)
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-        # Old or incomplete history should still open normally.
-        return sources
-    return [dict(s, topology=data) if s is saved[0] else s for s in sources] if data else sources
+    result = list(sources)
+    changed = False
+    if saved and not any(s.get("topology") for s in saved):
+        try:
+            data = _saved_topology(saved)
+            if data:
+                result[sources.index(saved[0])] = dict(saved[0], topology=data)
+                changed = True
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            pass
+    for i, src in enumerate(result):
+        if src.get("topology") or not src.get("path_details") or src.get("predicate") == "共享资源候选":
+            continue
+        try:
+            data = evidence_topology(src["path_details"], historical=True)
+            if data:
+                result[i] = dict(src, topology=data)
+                changed = True
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            continue
+    return result if changed else sources
 
 
 def _saved_topology(saved):

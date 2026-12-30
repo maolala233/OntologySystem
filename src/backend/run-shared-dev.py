@@ -14,6 +14,7 @@ def main():
     raw = subprocess.check_output(["docker", "inspect", service], text=True)
     env = dict(v.split("=", 1) for v in json.loads(raw)[0]["Config"]["Env"])
     prefixes = (
+        "DATA_ONTOLOGY_",
         "MYSQL_",
         "REDIS_",
         "CELERY_",

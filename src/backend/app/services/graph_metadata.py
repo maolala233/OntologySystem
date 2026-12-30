@@ -7,11 +7,11 @@ from sqlalchemy import case, func, update
 from app.infrastructure.database import Project
 
 
-def patch_metadata(db, project_id, **fields):
+def patch_metadata(db, project_id, *, existing_object=False, **fields):
     db.flush()
     graph = Project.graph_data
     if db.get_bind().dialect.name in {"mysql", "sqlite"}:
-        obj = case((func.lower(func.json_type(graph)) == "object", graph), else_=func.json_object())
+        obj = graph if existing_object else case((func.lower(func.json_type(graph)) == "object", graph), else_=func.json_object())
         args = []
         for key, value in fields.items():
             args.extend(("$." + key, func.json_extract(json.dumps(value, ensure_ascii=False), "$")))

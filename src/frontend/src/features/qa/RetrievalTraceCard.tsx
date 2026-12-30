@@ -121,21 +121,27 @@ function AgentTrace({ steps, streaming, onCite }: {
     const calls = steps.filter(t => t.tool && t.state === 'done').length;
     const refs = new Set(steps.flatMap(t => t.refs));
     const last = steps[steps.length - 1];
+    const timedOut = !streaming && (last.state === 'error' || last.stage === '按已检索证据作答')
+        && /超时|总预算耗尽/.test(last.what || '');
+    const generated = !streaming && last.stage === '生成答案' && (last.state === 'done' || last.state === 'partial');
+    const outcome = timedOut ? '超时' : generated || last.stage === '按已检索证据作答' ? '已完成' : '';
+    const diagnostics = steps[0]?.diagnostics;
     return <section aria-label="智能体执行过程" className="mt-1 rounded-xl border border-[#d8e4fb] bg-[#f5f8ff] p-3">
         <button type="button" onClick={() => setCollapsed(!collapsed)} aria-expanded={!collapsed}
             className="flex w-full flex-wrap items-center gap-2 text-xs text-[#627597]">
             <span className="font-semibold text-[#22447c]"><ApartmentOutlined /> 本体智能体</span>
             <span>{calls} 次工具调用 · {refs.size} 条证据</span>
-            <span className="ml-auto text-[#2856b5]">{streaming ? last.stage : last.state === 'error' ? '未完成' : last.stage === '按已检索证据作答' ? '证据摘要' : last.state === 'partial' ? '证据有限' : collapsed ? '查看过程' : '收起过程'}</span>
+            <span className="ml-auto text-[#2856b5]">{streaming ? last.stage : outcome || (last.state === 'error' ? '未完成' : collapsed ? '查看过程' : '收起过程')}</span>
             {collapsed ? <DownOutlined /> : <UpOutlined />}
         </button>
         {!collapsed && <ol className="mt-3 space-y-2" aria-live="polite">
-            {steps[0]?.diagnostics && <li className="rounded-lg bg-white px-3 py-2 text-xs leading-5 text-slate-600">
-                <RunSummary info={steps[0].diagnostics} />
+            {diagnostics && <li className="rounded-lg bg-white px-3 py-2 text-xs leading-5 text-slate-600">
+                <RunSummary info={diagnostics} outcome={outcome} />
             </li>}
             {steps.map((step, index) => {
                 const running = step.state === 'running' && streaming;
-                const warn = step.state === 'retry' || step.state === 'error' || step.state === 'partial';
+                const finalLabel = index === steps.length - 1 && outcome;
+                const warn = finalLabel ? timedOut : step.state === 'retry' || step.state === 'error' || step.state === 'partial';
                 const rows = step.rows || [];
                 return <li key={index + step.stage} className="relative flex items-start gap-2.5">
                     {index < steps.length - 1 && <span className="absolute -bottom-2 left-[9px] top-[18px] w-px bg-[#cad9f7]" />}
@@ -144,8 +150,8 @@ function AgentTrace({ steps, streaming, onCite }: {
                     </span>
                     <div className="min-w-0 flex-1 text-xs leading-5">
                         <div className="flex flex-wrap items-baseline gap-x-2">
-                            <strong className="text-[#244371]">{step.stage}</strong>
-                            <span className="max-w-full text-[#647898] [overflow-wrap:anywhere]">{step.what}</span>
+                            <strong className="text-[#244371]">{finalLabel ? '生成答案' : step.stage}</strong>
+                            <span className="max-w-full text-[#647898] [overflow-wrap:anywhere]">{finalLabel || step.what}</span>
                             {step.tool && !running && <span className="text-[#315dcc]">{step.tool === 'evidence' ? `${step.count} 段原文` : `命中 ${step.count}`}</span>}
                             {step.tool && step.origin === 'platform' && <span className="rounded bg-[#eef3fd] px-1.5 py-[1px] text-[10.5px] text-[#4b6b9c]">平台补充</span>}
                             {step.tool && step.origin === 'model' && <span className="rounded bg-[#eef3fd] px-1.5 py-[1px] text-[10.5px] text-[#4b6b9c]">模型调用</span>}
@@ -191,12 +197,16 @@ function AgentTrace({ steps, streaming, onCite }: {
     </section>;
 }
 
-function RunSummary({info}: {info: NonNullable<QaTraceStep['diagnostics']>}) {
-    const status = {running: '执行中', stopped: '已中断', failed: '失败', complete: '完成', partial: '证据有限', fallback: '仅显示证据'};
+function RunSummary({info, outcome}: {outcome?: string; info: NonNullable<QaTraceStep['diagnostics']>}) {
+    const status = {running: '执行中', stopped: '已中断', failed: '失败', complete: '完成', partial: '已完成', fallback: '仅显示证据'};
     return <>
-        <div>{status[info.status]}{info.status !== 'running' && <> · {info.source_count} 条证据 · 工具累计 {info.tool_ms} ms · 总计 {info.elapsed_ms} ms</>}</div>
+        <div>{outcome || status[info.status]}{info.status !== 'running' && <> · {info.source_count} 条证据 · 工具累计 {info.tool_ms} ms · 总计 {info.elapsed_ms} ms</>}</div>
         {info.inference_enabled === false ? <div>本轮未启用规则推理</div> :
-            info.rules_loaded != null && info.rules_usable != null && <div>
+            info.rules_declared != null ? (
+                (info.rules_executable ?? 0) > 0
+                    ? <div>已启用规则 {info.rules_executable} 条参与推理</div>
+                    : <div>当前没有可执行的已确认规则</div>
+            ) : info.rules_loaded != null && info.rules_usable != null && <div>
                 可用规则 {info.rules_usable} / {info.rules_loaded}
                 {info.rules_loaded > info.rules_usable && <span> · {info.rules_loaded - info.rules_usable} 条未通过端点类型检查</span>}
             </div>}

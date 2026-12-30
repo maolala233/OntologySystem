@@ -10,8 +10,9 @@ import {
     DeleteOutlined, DownloadOutlined, ExperimentOutlined, PlusOutlined, ReloadOutlined, SettingOutlined,
 } from '@ant-design/icons';
 
-import { reasoningApi, type DeclaredAxiom, type OntologyRule, type ReasoningItem, type ReasoningSummary, type RuleSuggestion } from '../../../api/reasoning';
+import { reasoningApi, type DeclaredAxiom, type OntologyRule, type ReasoningItem, type ReasoningSummary, type RuleSuggestion, type UnifiedRule } from '../../../api/reasoning';
 import apiClient from '../../../api/client';
+import InferenceReport from '../../qa/InferenceReport';
 import { triggerBlobDownload } from '../../../utils/blobDownload';
 
 const SOURCE_TAG: Record<string, { color: string; label: string }> = {
@@ -33,6 +34,21 @@ const AXIOM_KIND_LABEL: Record<string, string> = {
     subproperty_of: '关系层级',
     domain_fix: '定义域修正',
     range_fix: '值域修正',
+};
+
+/** 规则状态/原因 → 普通用户能看懂的话 */
+const plainRuleReason = (reason: string): string => {
+    const t = String(reason || '');
+    if (/高风险规则仅有统计|模型\/统计公理候选|模型\/统计基数候选|模型\/统计互斥候选|模型\/统计互逆候选|模型\/名称相似子类候选|子属性候选/.test(t))
+        return '自动发现，依据不足；确认后才会参与推理';
+    if (/统计样本 100%/.test(t))
+        return '从当前数据样本观察到的规律，仅作参考，不会自动变成硬规则';
+    if (/缺少可定位原文依据/.test(t))
+        return '缺少明确原文依据，仅作参考';
+    if (/来源\/快照已变化/.test(t))
+        return '资料或图谱已变化，该规则已失效';
+    if (/人工停用/.test(t)) return '已手动停用';
+    return t;
 };
 
 /** 公理条目 → 人话描述 */
@@ -116,6 +132,9 @@ const ReasoningModal: React.FC<{
     const [axiomForm, setAxiomForm] = useState<AxiomForm | null>(null);
     const [editingAxiom, setEditingAxiom] = useState<DeclaredAxiom | null>(null);
     const [savingAxiom, setSavingAxiom] = useState(false);
+    const [v2Rules, setV2Rules] = useState<UnifiedRule[]>([]);
+    const [v2Counts, setV2Counts] = useState<Record<string, number>>({});
+    const [updatingV2, setUpdatingV2] = useState<string | null>(null);
 
     const loadResults = useCallback(async (src?: string, page = 1) => {
         setLoading(true);
@@ -141,6 +160,29 @@ const ReasoningModal: React.FC<{
         } catch { /* 规则加载失败不阻断 */ }
     }, [projectId]);
 
+    const loadUnifiedRules = useCallback(async () => {
+        try {
+            const r = await reasoningApi.listUnifiedRules(projectId);
+            setV2Rules(r.items);
+            setV2Counts(r.counts || {});
+        } catch { /* 统一规则加载失败不阻断 */ }
+    }, [projectId]);
+
+    const changeUnifiedRule = async (rule: UnifiedRule, state: string) => {
+        setUpdatingV2(rule.id);
+        try {
+            await reasoningApi.setUnifiedRuleState(projectId, rule.id, state,
+                state === 'active' ? '人工授权启用' : '人工停用');
+            message.success(state === 'active' ? '规则已授权启用' : '规则已停用');
+            await loadUnifiedRules();
+            if (rule.id.startsWith('legacy:')) await loadRules();
+        } catch (e: any) {
+            notifyError(e, '更新规则状态失败');
+        } finally {
+            setUpdatingV2(null);
+        }
+    };
+
     const loadAxioms = useCallback(async () => {
         try {
             const r = await reasoningApi.listAxioms(projectId);
@@ -155,6 +197,7 @@ const ReasoningModal: React.FC<{
             setPage(1);
             loadResults(sourceFilter, 1);
             loadRules();
+            loadUnifiedRules();
         }
     }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -403,7 +446,7 @@ const ReasoningModal: React.FC<{
                     <Button icon={<DownloadOutlined />}>导出含推理 ▾</Button>
                 </Dropdown>
                 <Button icon={<SettingOutlined />} onClick={() => {
-                    setRulesOpen(true); loadRules(); loadAxioms();
+                    setRulesOpen(true); loadRules(); loadAxioms(); loadUnifiedRules();
                 }}>
                     规则与公理{rules.length + axioms.length > 0 ? `（${rules.length + axioms.length}）` : ''}
                 </Button>
@@ -413,6 +456,7 @@ const ReasoningModal: React.FC<{
                 推理结果<span className="font-medium text-purple-400">与原始事实分开存放、处处标注来源</span>，不会混入抽取数据。
             </div>
 
+            {open && <InferenceReport key={projectId} projectId={projectId} builder />}
             {/* 摘要 */}
             {summary && (
                 <div className="flex flex-wrap items-center gap-2 mb-3 p-3 rounded" style={{ background: 'rgba(91,141,239,0.08)' }}>
@@ -565,7 +609,7 @@ const ReasoningModal: React.FC<{
                     </div>
                 )}
                 {axioms.length === 0 ? (
-                    <Empty description="暂无已声明公理（可在审核工作台批准 AI 公理建议，或点「新建公理」手工声明）" className="py-3" />
+                    <Empty description="暂无已声明公理，可在构建结果中查看系统发现和依据" className="py-3" />
                 ) : (
                     <div className="max-h-[220px] overflow-y-auto mb-3">
                         {axioms.map((a) => (
@@ -578,6 +622,66 @@ const ReasoningModal: React.FC<{
                                 <Popconfirm title="撤销该公理？" onConfirm={() => removeAxiom(a)}>
                                     <Button size="small" type="text" danger icon={<DeleteOutlined />} />
                                 </Popconfirm>
+                            </div>
+                        ))}
+                    </div>
+                )}
+
+                {/* 统一规则区（rule.v2：公理/子类/结构/统计候选 + 可执行原因） */}
+                <div className="flex items-center gap-2 mb-2">
+                    <span className="text-sm font-medium" style={{ color: '#2F62D8' }}>自动发现的规则</span>
+                    <span className="text-xs text-gray-500">
+                        （已启用 {v2Counts.active || 0} · 需确认 {v2Counts.quarantined || 0} · 仅参考 {v2Counts.candidate || 0}）
+                    </span>
+                </div>
+                {v2Rules.length === 0 ? (
+                    <div className="mb-3 text-xs text-gray-500">暂无统一规则；完成一次构建或声明公理后生成。</div>
+                ) : (
+                    <div className="max-h-[200px] overflow-y-auto mb-3 border rounded" style={{ borderColor: '#2A3550' }}>
+                        {v2Rules.filter(r => !r.id.startsWith('legacy:')).map((r) => (
+                            <div key={r.id} className="flex items-start gap-2 px-2 py-1.5 border-b text-xs" style={{ borderColor: '#1E2A44' }}>
+                                <Tag color={r.state === 'active' ? 'green' : r.state === 'quarantined' ? 'orange'
+                                    : r.state === 'disabled' || r.state === 'stale' ? 'default'
+                                    : r.state === 'rejected' ? 'red' : 'blue'}
+                                     className="flex-shrink-0" style={{ fontSize: 11 }}>
+                                    {r.state === 'active' ? '已启用' : r.state === 'quarantined' ? '需确认'
+                                        : r.state === 'disabled' ? '已停用' : r.state === 'stale' ? '已过期'
+                                        : r.state === 'rejected' ? '已忽略' : '仅参考'}
+                                </Tag>
+                                <div className="min-w-0 flex-1">
+                                    <div className="break-words text-slate-200">{r.when || r.name || r.id}</div>
+                                    <div className="mt-0.5 text-gray-500">
+                                        发现来源 {r.origin === 'document' ? '资料原文' : r.origin === 'statistical' ? '样本统计' : r.origin === 'axiom' ? '本体声明' : r.origin === 'llm' || r.origin === 'model' ? '模型建议' : r.origin}
+                                        {r.executable ? ' · 可执行' : ' · 未参与推理'}
+                                        {r.reason ? ` · ${plainRuleReason(r.reason)}` : ''}
+                                        {r.evidence?.slice(0, 3).map((raw, i) => {
+                                            if (!raw || typeof raw !== 'object') return null;
+                                            const ev = raw as Record<string, unknown>;
+                                            if (typeof ev.quote !== 'string' || !ev.quote) return null;
+                                            return <details key={i} className="mt-1 rounded bg-slate-800 px-2 py-1 text-slate-300">
+                                                <summary className="cursor-pointer text-indigo-200">{ev.shadow_passed ? '模型复核与试算依据' : '查看原文依据'}</summary>
+                                                {typeof ev.model_review === 'string' && <p>{ev.model_review}</p>}
+                                                <blockquote className="break-words">{ev.quote}</blockquote>
+                                                {typeof ev.document_id === 'number' && <span>文档 #{ev.document_id}{typeof ev.chunk === 'number' && ` · 第 ${ev.chunk + 1} 段`}</span>}
+                                            </details>;
+                                        })}
+                                    </div>
+                                </div>
+                                {r.state === 'active' ? (
+                                    <Button size="small" loading={updatingV2 === r.id}
+                                            onClick={() => changeUnifiedRule(r, 'disabled')}>停用</Button>
+                                ) : r.state === 'stale' ? (
+                                    <span className="text-[11px] text-gray-500">需重新发现</span>
+                                ) : (
+                                    <Popconfirm title={r.kind === 'functional' || r.kind === 'inverse_functional'
+                                        || r.kind === 'cardinality' || r.kind === 'subclass' || r.kind === 'disjoint'
+                                        ? '该规则属于高风险/受控类型，确认明确授权启用？' : '确认启用该规则？'}
+                                        onConfirm={() => changeUnifiedRule(r, 'active')}>
+                                        <Button size="small" type="primary" loading={updatingV2 === r.id}>
+                                            {r.state === 'quarantined' ? '确认启用' : '启用'}
+                                        </Button>
+                                    </Popconfirm>
+                                )}
                             </div>
                         ))}
                     </div>

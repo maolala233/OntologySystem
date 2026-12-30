@@ -389,7 +389,7 @@ def run_resolution(project_id: int, scope: str = "all",
         if len(ents) < 2 and not merge_specs:
             _prog("detect", {"clusters_total": 0})
             _prog("merge", {"auto_merged": 0, "review_created": 0})
-            return {**fusion, "clusters_total": 0, "auto_merged": 0, "review_created": 0,
+            return {**fusion, "reconfirmed_merge_ids": [], "clusters_total": 0, "auto_merged": 0, "review_created": 0,
                     "prop_key_merged": prop_key_merged,
                     "relations_migrated": prop_key_migrated,
                     "entities_scanned": len(ents)}
@@ -412,21 +412,29 @@ def run_resolution(project_id: int, scope: str = "all",
             relations_migrated += res.relations_migrated
             auto_merged += 1
         review_clusters = [c for c in clusters if c.needs_review]
-        pending = _pending_merge_keys(db, project_id) if review_clusters else set()
+        pending = _pending_merge_keys(db, project_id) if review_clusters else {}
+        reconfirmed_merge_ids = []
+        seen_sources = set()
         members = {e.id: e for e in ents} if review_clusters else {}
         from app.adapters.shared_paths import conflicting_keys
         for c in review_clusters:
             key = _merge_key(c.class_label, c.member_labels)
-            if key in pending:
-                continue
-            pending.add(key)
             rows = [members[i] for i in c.member_ids if i in members]
             member_classes = [{"label": e.label, "class": e.class_label} for e in rows]
             conflicts = conflicting_keys(e.props for e in rows)
+            from app.services.identity_discovery import digest
+            source_hash = digest([[e.uri, e.class_label, e.label, e.props, e.aliases] for e in rows])
+            signature = (key, source_hash)
+            if signature in seen_sources:
+                continue
+            seen_sources.add(signature)
+            if signature in pending:
+                reconfirmed_merge_ids.append(pending[signature])
+                continue
             db.add(ReviewItem(
                 project_id=project_id,
                 item_type="entity_merge",
-                payload={"cluster": c.model_dump(),
+                payload={"cluster": c.model_dump(), "source_hash": source_hash,
                          "layer": c.layer, "member_classes": member_classes, "identity_conflicts": conflicts},
                 reason=f"相似度 {c.similarity} 落在人工复核区间（{c.layer} 层）",
                 priority="high" if conflicts else "medium",
@@ -453,7 +461,7 @@ def run_resolution(project_id: int, scope: str = "all",
             raise
         if blob_n:
             logger.info(f"[resolution] blob 收敛完成：{blob_n} 个节点合并/类边回写 graph_data")
-        return {**fusion, "clusters_total": len(clusters), "auto_merged": auto_merged,
+        return {**fusion, "reconfirmed_merge_ids": reconfirmed_merge_ids, "clusters_total": len(clusters), "auto_merged": auto_merged,
                 "review_created": review_created,
                 "prop_key_merged": prop_key_merged,
                 "bridge_merged": bridge_merged,
@@ -480,12 +488,13 @@ def _merge_key(cls, labels):
 
 def _pending_merge_keys(db, project_id):
     """One project scan per run. Row IDs can change after a rebuild."""
-    pending = set()
-    for (payload,) in db.query(ReviewItem.payload).filter_by(
-            project_id=project_id, item_type="entity_merge", status="pending"):
+    pending = {}
+    for rid, payload in db.query(ReviewItem.id, ReviewItem.payload).filter_by(
+            project_id=project_id, item_type="entity_merge", status="pending", assigned_to=None):
         c = (payload or {}).get("cluster") or {}
-        if c.get("member_labels"):
-            pending.add(_merge_key(c.get("class_label"), c["member_labels"]))
+        if c.get("member_labels") and payload.get("source_hash"):
+            key = _merge_key(c.get("class_label"), c["member_labels"])
+            pending[key, payload["source_hash"]] = rid
     return pending
 
 

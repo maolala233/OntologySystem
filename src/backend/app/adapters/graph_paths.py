@@ -884,8 +884,10 @@ def project_path_index(db, query, *, force=False, required=False):
             ).filter(Relation.is_class_edge.is_(False))
         )
         index = PathIndex(vertices, edges, names)
-        templates = db.query(Project.graph_data["identity_discovery"]["paths"]).filter(Project.id == pid).scalar()
-        index.path_templates = templates if isinstance(templates, list) else []
+        from app.services.identity_discovery import merged_paths
+        paths = db.query(Project.graph_data["identity_discovery"]["paths"],
+                         Project.graph_data["reasoning_v2_discovery"]["patterns"]).filter(Project.id == pid).first()
+        index.path_templates = merged_paths(*paths) if paths else []
         # Fingerprint the actual cache generation, excluding the local engine and raw metadata.
         if cache_key is not None:
             import hashlib

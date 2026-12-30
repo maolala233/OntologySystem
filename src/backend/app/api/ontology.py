@@ -137,6 +137,8 @@ class ProjectPage(BaseModel):
     pages: int
     has_next: bool
     has_prev: bool
+    structured_enabled: bool = False
+    structured_counts: dict[int, int]
 
 
 # 获取我的项目列表（兼容旧接口：不分页）
@@ -155,7 +157,7 @@ def get_my_projects(scope: str = "mine", current_user: User = Depends(get_curren
         joinedload(Project.owner),
         joinedload(Project.domain),
         load_only(Project.id, Project.name, Project.description, Project.owner_id,
-                  Project.domain_id, Project.is_published,
+                  Project.domain_id, Project.is_published, Project.schema_locked,
                   Project.created_at, Project.updated_at))
     if scope == "all":
         if not is_super_admin(current_user):
@@ -164,6 +166,34 @@ def get_my_projects(scope: str = "mine", current_user: User = Depends(get_curren
     else:
         rows = q.filter(Project.owner_id == current_user.id).order_by(Project.id).all()
     return _build_project_list_items(db, rows)
+
+
+def _structured_available(user: User, db: Session) -> bool:
+    from app.core.deps import ensure_module
+    from app.core.exceptions import ForbiddenError
+    from app.data_ontology.config import is_enabled
+    if not is_enabled():
+        return False
+    try:
+        ensure_module(user, db, "data_ontology")
+    except ForbiddenError:
+        return False
+    return True
+
+
+@router.get("/structured-enabled")
+def structured_enabled(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"enabled": _structured_available(current_user, db)}
+
+
+@router.get("/accessible/options")
+def accessible_options(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    # Selection needs neither graph counts nor publication or pipeline state.
+    member = db.query(ProjectMember.project_id).filter(ProjectMember.user_id == current_user.id)
+    rows = db.query(Project.id, Project.name).filter(
+        (Project.owner_id == current_user.id) | Project.id.in_(member)
+    ).order_by(Project.id.desc())
+    return [{"id": pid, "name": name} for pid, name in rows]
 
 
 @router.get("/accessible", response_model=list[ProjectBrief])
@@ -185,9 +215,28 @@ def get_accessible_projects(current_user: User = Depends(get_current_user),
         return []
     rows = (db.query(Project).options(load_only(
                 Project.id, Project.name, Project.description, Project.owner_id,
-                Project.domain_id, Project.is_published, Project.created_at, Project.updated_at))
+                Project.domain_id, Project.is_published, Project.schema_locked, Project.created_at, Project.updated_at))
             .filter(Project.id.in_(ids)).order_by(Project.id).all())
     return _build_project_list_items(db, rows)
+
+
+@router.get("/my/counts")
+def my_project_counts(scope: str = "mine", current_user: User = Depends(get_current_user),
+                      db: Session = Depends(get_db)):
+    from app.tasks.pipeline_tasks import pipeline_active_project_ids
+    if scope == "all" and not is_super_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅超级管理员可查看全部项目")
+    running, scheduled = pipeline_active_project_ids()
+    query = db.query(Project.id, Project.is_published, _project_class_count_expr(db),
+                     _project_archived_count_expr(db))
+    if scope != "all":
+        query = query.filter(Project.owner_id == current_user.id)
+    counts = dict.fromkeys(_PROJECT_STATUS_VALUES, 0)
+    for pid, published, classes, archived in query:
+        status = ("building" if pid in running else "scheduled" if pid in scheduled else
+                  "published" if published else "ready" if (classes or 0) > (archived or 0) else "draft")
+        counts[status] += 1
+    return dict(counts, total=sum(counts.values()))
 
 
 # 获取我的项目列表（分页）
@@ -220,7 +269,7 @@ def _project_class_count_expr(db: Session):
     dialect = db.get_bind().dialect.name
     if dialect == "mysql":
         return func.coalesce(
-            func.json_length(func.json_extract(Project.graph_data, "$.schema.classes")), 0)
+            func.json_length(Project.graph_data, "$.schema.classes"), 0)
     if dialect == "sqlite":
         return func.coalesce(
             func.json_array_length(func.json_extract(Project.graph_data, "$.schema.classes")), 0)
@@ -234,7 +283,7 @@ def _project_node_count_expr(db: Session):
     dialect = db.get_bind().dialect.name
     if dialect == "mysql":
         return func.coalesce(
-            func.json_length(func.json_extract(Project.graph_data, "$.nodes")), 0)
+            func.json_length(Project.graph_data, "$.nodes"), 0)
     if dialect == "sqlite":
         return func.coalesce(
             func.json_array_length(func.json_extract(Project.graph_data, "$.nodes")), 0)
@@ -252,8 +301,7 @@ def _project_archived_count_expr(db: Session):
     dialect = db.get_bind().dialect.name
     if dialect == "mysql":
         return func.coalesce(
-            func.json_length(func.json_extract(
-                Project.graph_data, "$.schema.archived_classes")), 0)
+            func.json_length(Project.graph_data, "$.schema.archived_classes"), 0)
     if dialect == "sqlite":
         return func.coalesce(
             func.json_array_length(func.json_extract(
@@ -386,7 +434,7 @@ def get_my_projects_paged(
                 joinedload(Project.owner),
                 joinedload(Project.domain),
                 load_only(Project.id, Project.name, Project.description, Project.owner_id,
-                          Project.domain_id, Project.is_published,
+                          Project.domain_id, Project.is_published, Project.schema_locked,
                           Project.created_at, Project.updated_at))
             .order_by(*order_by)
             .offset((page - 1) * page_size)
@@ -395,7 +443,20 @@ def get_my_projects_paged(
     items = _build_project_list_items(db, rows,
                                       running_ids=running_ids, scheduled_ids=sched_ids)
     pages = (total + page_size - 1) // page_size
+    available = _structured_available(current_user, db)
+    structured_counts = {}
+    if available and rows:
+        from app.data_ontology.models import DataSource, SemTerm
+        # Same default as the status endpoint: newest compiled source per project.
+        counts_by_source = (db.query(DataSource.project_id, DataSource.id, func.count(SemTerm.id))
+            .join(SemTerm, and_(SemTerm.source_id == DataSource.id, SemTerm.project_id == DataSource.project_id))
+            .filter(DataSource.project_id.in_([row.id for row in rows]))
+            .group_by(DataSource.project_id, DataSource.id).order_by(DataSource.id.desc()))
+        for pid, _, count in counts_by_source:
+            structured_counts.setdefault(pid, count)
     return ProjectPage(
+        structured_counts=structured_counts,
+        structured_enabled=available,
         items=items,
         total=total,
         page=page,
@@ -594,7 +655,7 @@ def _light_graph_from_sql(db: Session, project_id: int) -> dict | None:
         meta = db.execute(sa_text("""
             SELECT
                 JSON_EXTRACT(graph_data, '$.fact_audit'),
-                JSON_EXTRACT(graph_data, '$.identity_discovery'),
+                JSON_REMOVE(JSON_EXTRACT(graph_data, '$.identity_discovery'), '$.cache', '$.protected'),
                 JSON_EXTRACT(graph_data, '$.build_report'),
                 JSON_EXTRACT(graph_data, '$.identity_map'),
                 JSON_LENGTH(graph_data, '$.schema.classes'),
@@ -665,7 +726,7 @@ def _graph_meta_payload(db: Session, project_id: int) -> dict | None:
                JSON_LENGTH(graph_data, '$.schema.classes'),
                JSON_EXTRACT(graph_data, '$.schema.classes'),
                JSON_EXTRACT(graph_data, '$.fact_audit'),
-               JSON_EXTRACT(graph_data, '$.identity_discovery'),
+               JSON_REMOVE(JSON_EXTRACT(graph_data, '$.identity_discovery'), '$.cache', '$.protected'),
                JSON_EXTRACT(graph_data, '$.build_report'),
                JSON_EXTRACT(graph_data, '$.identity_map'),
                JSON_LENGTH(graph_data, '$.identity_candidates.groups')

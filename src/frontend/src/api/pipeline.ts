@@ -21,7 +21,12 @@ export interface BuildDecisions {
 
 export interface PipelineStageState {
     same_type_predicates?: number;
-    identity_summary?: {groups: number; merged_groups: number; different: number; pending: number; missing_evidence: number; model_decisions?: number};
+    owl_check?: { checked?: number; closures?: number; cache_hits?: number; seconds?: number; incomplete?: boolean; skipped?: string; rejected?: number };
+    report_write?: { state: 'running' | 'failed' | 'done'; seconds?: number };
+    identity_summary?: {
+        delta?: Record<string, { reused: number; inserted: number; updated: number; deleted: number }> | null;
+        arrays_reused?: boolean; fusion_seconds?: number; write_seconds?: number;
+        reviewed?: number; unreviewed?: number; stop_reason?: string; groups: number; merged_groups: number; different: number; pending: number; missing_evidence: number; model_decisions?: number};
     key: PipelineStageKey;
     label: string;
     status: 'pending' | 'running' | 'done' | 'skipped' | 'failed' | 'cancelled';
@@ -184,6 +189,19 @@ export interface BuildSummary {
         total_edges: number;
     };
     /** 解析质量报告（构建结果页展示） */
+    automation?: {
+        fusion: { rule_samples?: {label: string; keys: string[]; scope: string[]; examples: number}[];
+            learned?: number; resumed_groups?: number; parallel_limit?: number; parallel_peak?: number; avg_seconds?: number; calls?: number; groups?: number; pending?: number; reused_groups?: number; policy_groups?: number; screened_groups?: number; choice_groups?: number; reviewed?: number;
+            stop_reason?: string; continuations?: number; merged?: number;
+            recovered?: { document_id: number; offset: number; nodes: number; edges: number }[] };
+        semantic: { structure?: {
+            parallel_peak?: number; eligible: number; evaluated: number; proposed: number; approved: number; enabled: number;
+            failed: number; unavailable?: boolean; storage_error?: boolean;
+            examples: { name: string; path: string[]; roles?: string[]; shared?: boolean; conclusion: string; count: number; review: string }[];
+            rejected: { id?: number; reason: string }[];
+        }; scanned?: number; compiled?: number; calls?: number; failed?: number; unavailable?: boolean };
+        shadow: { checked?: number; ok?: boolean; reason?: string };
+    };
     parse_quality?: {
         total: number;
         grades: Record<string, number>;
@@ -196,11 +214,12 @@ export interface BuildSummary {
             document_id: number; filename: string; parse_status: string;
             backend?: string | null; grade: string; chars: number; lines: number;
             chunks: number; table_lines: number; heading_lines: number;
+            incomplete_records?: number; incomplete_offsets?: number[]; incomplete_locations?: string[];
             empty_chunks: number; cjk_ratio?: number | null;
             avg_chunk_chars?: number | null;
         }>;
     };
-    axioms: { total: number; items: AxiomItem[] };
+    axioms: { effective?: EffectiveRule[]; round?: { processed: number; approved: number; unconfirmed: number; observed: number; rejected: number } | null; total: number; pending?: number; observations?: number; items: AxiomItem[] };
     reviews: PipelineReviews;
     checks: { passed: boolean; error_count: number; warning_count: number; issues: Array<Record<string, any>> };
     pipeline: {
@@ -410,3 +429,7 @@ export const pipelineApi = {
             { canonical_id: canonicalId, split_ids: splitIds });
     },
 };
+
+export interface EffectiveRule {
+    id: string; name: string; group: string; basis: string; premises: string[]; conclusion: string;
+}

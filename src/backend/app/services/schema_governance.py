@@ -242,10 +242,14 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
     # 索引对账会用 raw UPDATE 改 graph_data；同一 session 的 identity map 可能还是旧值，
     # 不刷新会把刚补的多类边/节点覆盖掉。
     db.expire_all()
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    proj = db.query(Project.graph_data["schema"], Project.graph_version).filter(Project.id == project_id).first()
     if proj is None:
         return {"error": "project_not_found"}
-    gd = copy.deepcopy(proj.graph_data) if isinstance(proj.graph_data, dict) else {}
+    gd = {"schema": copy.deepcopy(proj[0])}
+    def load_canvas():
+        if "edges" not in gd:
+            graph = db.query(Project.graph_data).filter(Project.id == project_id).scalar() or {}
+            gd.update(nodes=graph.get("nodes", []), edges=graph.get("edges", []))
     schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
     # 每轮构建重置 AI 建议项处理记录（warning_repair 在本阶段之后重新写入）
     schema.pop("warning_repairs", None)
@@ -370,6 +374,7 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
         # 画布边同步改指（subclass_of / 关系两端都用类标签）
         _renames = _ref_rep.get("renames") or {}
         if _renames:
+            load_canvas()
             for e in gd.get("edges") or []:
                 d = e.get("data") or {}
                 for side in ("domain", "range"):
@@ -401,6 +406,7 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
     }
     # 链收敛同步到画布：移除被并父类节点，重映射 TBox 边端点，补 子类→祖父 层级边
     if collapsed_rows:
+        load_canvas()
         _class_ids = {str((n.get("data") or {}).get("label")): str(n.get("id"))
                       for n in gd.get("nodes") or []
                       if str((n.get("data") or {}).get("type")) in ("owl:Class", "Class")}
@@ -455,7 +461,15 @@ def govern_schema(project_id: int, db: Session, apply: bool = True) -> dict:
     # 直接 UPDATE blob，不走 ORM 脏检查：graph_data 的 after_flush 监听器会全量
     # 重建行表（删除关系再按 blob 重建），会把刚补的多类 instance_of 边冲掉。
     # 治理只改 schema 清单，行表/关系状态由下面显式更新，不需要整图重投影。
-    db.execute(update(Project).where(Project.id == project_id).values(graph_data=gd))
+    from app.services.graph_metadata import patch_metadata
+    if "edges" not in gd and schema == proj[0] and not archived:
+        return {**stats, "archived_labels": []}
+    current = db.query(Project.graph_version).filter_by(id=project_id).with_for_update().scalar()
+    if current != proj[1]:
+        raise RuntimeError("治理期间图谱已变更，停止覆盖")
+    if not collapsed_rows:
+        gd.pop("nodes", None)
+    patch_metadata(db, project_id, existing_object=True, **gd)
     from app.services.graph_revision import bump_graph_version
     bump_graph_version(db, project_id)
 

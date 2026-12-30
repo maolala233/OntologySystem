@@ -197,10 +197,14 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 def _pinyin_similar(n1: str, n2: str) -> Optional[float]:
     """拼音层判定：jaro_winkler≥0.9 或 leva≤2 → 返回相似度（取 JW）；否则 None。"""
-    k1, k2 = pinyin_keys(n1), pinyin_keys(n2)
+    return _key_similarity(pinyin_keys(n1), pinyin_keys(n2))
+
+
+def _key_similarity(k1, k2):
     for a, b in zip(k1, k2):
         jw = jaro_winkler(a, b)
-        if jw >= PINYIN_JW_THRESHOLD or levenshtein(a, b) <= PINYIN_LEVA_MAX:
+        if jw >= PINYIN_JW_THRESHOLD or (
+                abs(len(a) - len(b)) <= PINYIN_LEVA_MAX and levenshtein(a, b) <= PINYIN_LEVA_MAX):
             return jw
     return None
 
@@ -327,12 +331,15 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
         buckets: dict[str, list[int]] = {}
         from pypinyin import lazy_pinyin
 
-        if all(_is_code_like(e["label"]) for e in members):
+        coded = {index_of[id(e)] for e in members if _is_code_like(e["label"])}
+        spellings = {}
+        if len(coded) == len(members):
             continue
         shapes = {index_of[id(e)]: re.sub(r"\d+", "#", normalize_label(e["label"])) for e in members}
         for e in members:
             i = index_of[id(e)]
-            keys = list(pinyin_keys(e["label"]) or [normalize_label(e["label"])[:1]])
+            spellings[i] = pinyin_keys(e["label"])
+            keys = list(spellings[i] or [normalize_label(e["label"])[:1]])
             keys += [s for s in lazy_pinyin(e["label"],
                                             errors=lambda x: [x.lower()]) if s]
             for k in set(keys):
@@ -341,21 +348,21 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
         for bucket in buckets.values():
             if len(bucket) < 2 or all(shapes[i] == shapes[bucket[0]] for i in bucket):
                 continue
-            for x in range(len(bucket)):
-                for y in range(x + 1, len(bucket)):
-                    i, j = bucket[x], bucket[y]
+            from bisect import bisect_right
+            ordinary = [i for i in bucket if i not in coded]
+            for x, i in enumerate(bucket):
+                targets = ordinary if i in coded else bucket
+                start = bisect_right(ordinary, i) if i in coded else x + 1
+                for y in range(start, len(targets)):
+                    j = targets[y]
                     if shapes[i] == shapes[j] or find(i) == find(j):
                         continue
                     pair = (min(i, j), max(i, j))
                     if pair in seen_pairs:
                         continue
                     seen_pairs.add(pair)
-                    # 编码形对：拼音/JW 相似无意义（长公共前缀虚高），跳过
-                    if _is_code_like(ents[i]["label"]) and _is_code_like(ents[j]["label"]):
-                        continue
-                    if _differs_only_by_numbers(ents[i]["label"], ents[j]["label"]):
-                        continue
-                    sim = _pinyin_similar(ents[i]["label"], ents[j]["label"])
+                    # Numeric-only variants and code pairs were excluded by the bucket indexes.
+                    sim = _key_similarity(spellings[i], spellings[j])
                     if sim is None:
                         continue
                     if embeddings_fn is not None:
@@ -367,15 +374,24 @@ def detect_duplicates(entities: list, blocking: str = "pinyin",
     if embeddings_fn is not None and vector_pairs:
         uniq_pairs = sorted(set(vector_pairs))[:max_vector_pairs]
         texts = {i: _embed_text(ents[i]) for pair in uniq_pairs for i in pair}
-        vecs = embeddings_fn(list(texts.values()))
-        vec_by_text = dict(zip(texts.keys(), vecs))  # 键=实体下标 i
+        def embed_unique(values):
+            unique = list(dict.fromkeys(values))
+            vectors = embeddings_fn(unique)
+            if len(vectors) != len(unique):
+                raise ValueError("向量服务返回数量不完整")
+            return dict(zip(unique, vectors))
+
+        vectors = embed_unique(texts.values())
+        vec_by_text = {i: vectors[text] for i, text in texts.items()}
         # 标签独立嵌入（366 根治）：展开行实体的 props 是整行单元格值，同一模板
         # 表格（各 Sheet 列结构相同）不同主体的 props 余弦可达 0.93（合同签订/
         # 贷款申请 实测，纯标签仅 0.66）——props 把标签差异淹没导致跨流程误并。
         # 自动合并必须标签自身也过 auto 线；标签不过线时压回 review 区间转人工/AI 复核
         _pair_idx = sorted({k for pair in uniq_pairs for k in pair})
-        label_vecs = embeddings_fn([ents[i]["label"] for i in _pair_idx])
-        lvec = dict(zip(_pair_idx, label_vecs))
+        missing = [ents[i]["label"] for i in _pair_idx if ents[i]["label"] not in vectors]
+        if missing:
+            vectors.update(embed_unique(missing))
+        lvec = {i: vectors[ents[i]["label"]] for i in _pair_idx}
         for i, j in uniq_pairs:
             sim = _cosine(vec_by_text[i], vec_by_text[j])
             if sim >= review_threshold:

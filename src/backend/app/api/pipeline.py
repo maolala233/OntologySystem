@@ -70,7 +70,7 @@ def _reviews_summary(db: Session, project_id: int,
         for status, priority, cnt in rows:
             if status in ("pending", "claimed") and priority in ("critical", "high"):
                 need_human += int(cnt)
-            if status == "pending":
+            if status in ("pending", "claimed"):
                 by_priority[priority] = by_priority.get(priority, 0) + int(cnt)
         auto_handled = (db.query(sa_func.count(ReviewItem.id))
                         .filter(ReviewItem.project_id == project_id, query_filter,
@@ -135,6 +135,14 @@ def run_pipeline_endpoint(
                        http_status=400)
     if options.get("restart") is not None:
         options["restart"] = bool(options["restart"])
+    if options.get("start_from") is not None:
+        if options["start_from"] != "resolution" or options.get("restart"):
+            raise APIError("不能同时指定重新构建与阶段重跑", code="INVALID_STAGE", http_status=400)
+        from app.tasks.extract_tasks import validate_resolution_source
+        try:
+            validate_resolution_source(db, project_id, proj.graph_data or {})
+        except ValueError as exc:
+            raise APIError(str(exc), code="STALE_EXTRACTION", http_status=409) from exc
     # 0 文档直接拒绝：空管线除白烧一次 AI 调用（公理扫描等）外无任何产出，
     # 还会把项目置成「构建中」误导用户（2026-11-06 项目 3784 实测）
     from sqlalchemy import func as sa_func
@@ -545,7 +553,10 @@ def get_build_report(
     """构建报告（人话版 markdown）：最近一次一键构建的类树/统计/CQ 验证/
     业务规则/采集表规则层/待确认项。纯模板渲染，构建收尾自动更新。"""
     require_project_role(project_id, "viewer", current_user, db)
-    row = db.query(Project.graph_data["build_report"]).filter(Project.id == project_id).first()
+    from app.infrastructure.database import ProjectBuildArtifact
+    row = db.query(ProjectBuildArtifact.report).filter_by(project_id=project_id).first()
+    if not row or not row[0]:
+        row = db.query(Project.graph_data["build_report"]).filter(Project.id == project_id).first()
     if row is None:
         raise NotFoundError(f"项目不存在: {project_id}")
     report = row[0] if isinstance(row[0], dict) else {}
@@ -669,10 +680,30 @@ def build_summary_endpoint(
                 [SimpleNamespace(text=t) for t in texts])
         grade = str(q.get("grade") or "low")
         grade_counts[grade] = grade_counts.get(grade, 0) + 1
+        locations = {}
+        for meta, _idx in chunk_metas:
+            if not isinstance(meta, dict) or meta.get("record_format") != "incomplete":
+                continue
+            pos = meta.get("record_start")
+            if not isinstance(pos, int) or pos in locations:
+                continue
+            fields = meta.get("record_fields") or {}
+            context = next((f"{k}={str(v)[:64]}" for k, v in fields.items()
+                            if isinstance(v, (str, int)) and str(v).strip()), "") if isinstance(fields, dict) else ""
+            locations[pos] = " · ".join(filter(None, [
+                str(meta.get("sheet") or "")[:80], context, str(meta.get("record_column") or "")[:80]
+            ])) or f"文本位置 {pos}"
+            if len(locations) >= 5:
+                break
         parse_docs.append({
+            "incomplete_locations": list(locations.values()),
             "document_id": doc.id, "filename": doc.filename,
             "parse_status": doc.parse_status, "backend": doc.parse_backend,
             "grade": grade,
+            "incomplete_records": int(q.get("incomplete_records") or 0),
+            "incomplete_offsets": sorted({m["record_start"] for m, _ in chunk_metas
+                                          if isinstance(m, dict) and m.get("record_format") == "incomplete"
+                                          and isinstance(m.get("record_start"), int)})[:5],
             "chars": int(q.get("chars") or 0),
             "lines": int(q.get("lines") or 0),
             "chunks": int(q.get("chunks") or len(chunk_metas)),
@@ -701,12 +732,38 @@ def build_summary_endpoint(
     from types import SimpleNamespace
 
     axioms = list_axioms(SimpleNamespace(graph_data={"schema": schema}))
+    fusion, semantic, shadow = db.query(
+        Project.graph_data["narrative_stats"]["fusion"],
+        Project.graph_data["reasoning_v2_discovery"]["semantic_review"],
+        Project.graph_data["reasoning_v2_discovery"]["shadow"]
+    ).filter(Project.id == project_id).one()
+    from app.services.axiom_store import observation_query
+    observation_count = observation_query(db, project_id).with_entities(ReviewItem.id).count()
+    pending_axioms = db.query(ReviewItem.id).filter(
+        ReviewItem.project_id == project_id, ReviewItem.item_type == "axiom_suggestion",
+        ReviewItem.status.in_(("pending", "claimed"))).count()
     _review_b, _review_tid = _review_scope_from(
         (get_task_progress(pipeline_last_task_id(project_id)).get("stats") or {})
         if pipeline_last_task_id(project_id) and get_task_progress(pipeline_last_task_id(project_id)) else None,
         None,
     )
     reviews = _reviews_summary(db, project_id, baseline_id=_review_b, task_id=_review_tid)
+    axiom_round = None
+    if _review_tid:
+        from sqlalchemy import func as sql_func
+        action = ReviewItem.result_ref["auto_rule"].as_string()
+        decisions = db.query(ReviewItem.status, action, sql_func.count(ReviewItem.id)).filter(
+            ReviewItem.project_id == project_id, ReviewItem.item_type == "axiom_suggestion",
+            ReviewItem.result_ref["build_task_id"].as_string() == _review_tid
+        ).group_by(ReviewItem.status, action).all()
+        if decisions:
+            axiom_round = {
+                "processed": sum(n for _, _, n in decisions),
+                "approved": sum(n for status, _, n in decisions if status in ("approved", "edited")),
+                "unconfirmed": sum(n for _, rule, n in decisions if rule == "axiom_unconfirmed"),
+                "observed": sum(n for _, rule, n in decisions if rule == "axiom_observe"),
+                "rejected": sum(n for _, rule, n in decisions if rule == "axiom_reject"),
+            }
 
     # ── 结果总览明细（2026-11 交互改版）：类属性/类间关系/实例清单/实例关系 ──
     # 类属性 = schema 类目 properties + 挂类的 datatype_properties；类间关系 = ops
@@ -792,7 +849,8 @@ def build_summary_endpoint(
         "relations_total": int(rel_total),
         "relation_stats": relation_stats,
         "parse_quality": parse_quality,
-        "axioms": {"total": len(axioms), "items": axioms[:100]},
+        "automation": {"fusion": fusion or {}, "semantic": semantic or {}, "shadow": shadow or {}},
+        "axioms": {"round": axiom_round, "total": len(axioms), "pending": pending_axioms, "observations": observation_count, "items": axioms[:100]},
         "reviews": reviews,
         "checks": checks.summary(),
         "pipeline": last_pipeline,
@@ -870,6 +928,34 @@ def build_summary_endpoint(
                                     "by_class": {}, "items": []}
         summary_out["instance_relations"] = []
         summary_out["axioms"]["items"] = []
+    from app.services.reasoning_v2.store import load_rules
+    from app.services.reasoning_v2.rules import build_schema_context, prepare_rules
+    executable, _ = prepare_rules(load_rules(db, project_id), build_schema_context(schema))
+    effective = []
+    for rule in executable:
+        meta = rule.meta or {}
+        hidden = bool(meta.get("composition") or meta.get("shared_target"))
+        group = ("隐性关系规则" if hidden else "数据约束" if rule.kind in
+                 {"functional", "inverse_functional", "cardinality", "disjoint"} else
+                 "类型继承" if rule.kind == "subclass" else "其他有效规则")
+        def atom(step):
+            def role(key):
+                var = step.get(key, "")
+                return str(rule.variables.get(var) or var) if isinstance(var, str) else str(var)
+            return f"{role('s')} → {step.get('p', '')} → {role('o')}"
+        basis = str(meta.get("review") or meta.get("rationale") or next(
+            (ev.get("quote") or ev.get("summary") for ev in rule.evidence
+             if isinstance(ev, dict) and (ev.get("quote") or ev.get("summary"))), "") or "")
+        name = str(meta.get("meaning") or rule.name or rule.id).replace("快照内", "当前数据中")
+        if hidden:
+            from app.services.reasoning_v2.rules import composition_description
+            name, _ = composition_description(rule)
+            basis = ("两个不同对象关联同一目标，只能推导共同关联。" if meta.get("shared_target")
+                     else "按条件中的方向逐步连接，只推导间接关联。")
+        effective.append(dict(id=rule.id, name=name, group=group, basis=basis[:900],
+                              premises=[atom(step) for step in rule.body if isinstance(step, dict)],
+                              conclusion=atom(rule.head) if isinstance(rule.head, dict) else ""))
+    summary_out["axioms"]["effective"] = effective
     return summary_out
 
 

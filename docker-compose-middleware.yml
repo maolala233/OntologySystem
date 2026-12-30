@@ -265,6 +265,7 @@ services:
     #   代价是失去细粒度性能诊断，开发阶段不需要）；max-connections 500→200。
     command:
       - --character-set-server=utf8mb4
+      - --max-allowed-packet=512M
       - --collation-server=utf8mb4_unicode_ci
       - --default-time-zone=+08:00
       - --max-connections=${MYSQL_MAX_CONNECTIONS:-200}

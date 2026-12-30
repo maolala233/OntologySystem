@@ -212,6 +212,7 @@ services:
     #   --default-time-zone 让 created_at 用东八区，避免前端显示差 8 小时。
     command:
       - --character-set-server=utf8mb4
+      - --max-allowed-packet=512M
       - --collation-server=utf8mb4_unicode_ci
       - --default-time-zone=+08:00
       - --max-connections=500

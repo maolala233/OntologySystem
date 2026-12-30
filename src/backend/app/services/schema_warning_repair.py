@@ -408,10 +408,10 @@ def run_warning_repair(project_id: int, db: Session, *,
               "rejected": 0, "skipped_low_confidence": 0,
               "high_risk": 0, "rolled_back": False, "actions": []}
     db.expire_all()
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    proj = db.query(Project.graph_data["schema"], Project.graph_version).filter(Project.id == project_id).first()
     if proj is None:
         return {**result, "skipped": "project_not_found"}
-    gd = copy.deepcopy(proj.graph_data) if isinstance(proj.graph_data, dict) else {}
+    gd = {"schema": proj[0]}
     schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else None
     if schema is None:
         return {**result, "skipped": "no_schema"}
@@ -446,6 +446,10 @@ def run_warning_repair(project_id: int, db: Session, *,
         return {**result, "skipped": "nothing_to_apply"}
 
     snapshot = copy.deepcopy(schema)
+    from app.services.graph_metadata import patch_metadata
+    current = db.query(Project.graph_version).filter_by(id=project_id).with_for_update().scalar()
+    if current != proj[1]:
+        raise RuntimeError("建议项处理期间图谱已变更，停止覆盖")
     applied = apply_warning_actions(schema, planned, counts, table_subjects)
     after = run_schema_checks(schema)
     if after.error_count > before_errors:
@@ -455,8 +459,7 @@ def run_warning_repair(project_id: int, db: Session, *,
         _stamp(gd["schema"], [
             {**a, "applied": False, "skipped_reason": "回滚：落地后出现硬伤问题"}
             for a in applied if a.get("applied")])
-        db.execute(update(Project).where(Project.id == project_id)
-                   .values(graph_data=gd))
+        patch_metadata(db, project_id, existing_object=True, schema=gd["schema"])
         from app.services.graph_revision import bump_graph_version
         bump_graph_version(db, project_id)
         db.commit()
@@ -466,10 +469,15 @@ def run_warning_repair(project_id: int, db: Session, *,
 
     ok = [a for a in applied if a.get("applied")]
     _stamp(schema, ok)
-    _sync_canvas(gd, ok)
-    gd["schema"] = schema
-    db.execute(update(Project).where(Project.id == project_id)
-               .values(graph_data=gd))
+    changes = {"schema": schema}
+    if ok:
+        canvas = db.query(Project.graph_data).filter_by(id=project_id).scalar() or {}
+        gd.update(nodes=copy.deepcopy(canvas.get("nodes", [])), edges=copy.deepcopy(canvas.get("edges", [])))
+        _sync_canvas(gd, ok)
+        for field in ("nodes", "edges"):
+            if gd[field] != canvas.get(field, []):
+                changes[field] = gd[field]
+    patch_metadata(db, project_id, existing_object=True, **changes)
     from app.services.graph_revision import bump_graph_version
     bump_graph_version(db, project_id)
     db.commit()

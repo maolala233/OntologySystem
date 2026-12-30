@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
@@ -27,7 +27,25 @@ from app.core.logging import logger
 router = APIRouter(prefix="/api/model-configs", tags=["model-configs"])
 
 
-class ModelConfigIn(BaseModel):
+class _ModelSettings(BaseModel):
+    @field_validator("params", check_fields=False)
+    @classmethod
+    def validate_budget(cls, params):
+        if params is not None:
+            width = params.get("parallelism")
+            if width is not None and (type(width) is not int or not 1 <= width <= 64):
+                raise ValueError("并行度应为 1 到 64 的整数")
+            interval = params.get("request_interval")
+            if interval is not None and (type(interval) not in (float, int) or not 0 <= interval <= 60):
+                raise ValueError("请求间隔应在 0 到 60 秒之间")
+            for key, upper in (("llm_timeout", 1800), ("qa_total_timeout", 7200)):
+                value = params.get(key)
+                if value is not None and (type(value) is not int or not 1 <= value <= upper):
+                    raise ValueError(f"{key} 应为 1 到 {upper} 的整数秒数")
+        return params
+
+
+class ModelConfigIn(_ModelSettings):
     scope: str = "global"
     project_id: Optional[int] = None
     purpose: ModelPurpose
@@ -41,7 +59,7 @@ class ModelConfigIn(BaseModel):
     is_default: bool = False
 
 
-class ModelConfigPatch(BaseModel):
+class ModelConfigPatch(_ModelSettings):
     name: Optional[str] = None
     provider: Optional[str] = None
     base_url: Optional[str] = None

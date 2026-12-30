@@ -114,13 +114,15 @@ def clean_sequence_instances(entities: list) -> tuple[list, dict]:
         rename_candidates.setdefault(label, set()).add(name)
         stats["renamed"] += 1
 
-    # ② 改名后去重：同 (label, class) 合并属性，保留首条
-    by_key: dict[tuple[str, str], Any] = {}
+    # 仅清理同一切片的重复输出，跨来源身份留给同义收敛。
+    import json
+    by_key: dict[tuple, Any] = {}
     deduped: list = []
     for e in entities:
         label = _txt(_get(e, "label"))
         cls = _txt(_get(e, "class_label"))
-        key = (label.casefold(), cls.casefold())
+        key = (label, cls, _get(e, "chunk_index"),
+               json.dumps(_get(e, "props"), sort_keys=True, default=str))
         hit = by_key.get(key)
         if hit is None:
             by_key[key] = e

@@ -192,15 +192,28 @@ class AxiomBody(BaseModel):
 
 @router.get("/reasoning/axioms", dependencies=[Depends(require_module("resolution"))])
 def list_axioms_endpoint(project_id: int, current_user: User = Depends(get_current_user),
-                         db: Session = Depends(get_db)):
-    """已声明公理列表（来自画布 graph_data，审核批准/手工新增同源）。
-
-    附带 schema 类/谓词清单（前端公理表单下拉用）。
-    """
-    proj = _load_project_or_404(project_id, db)
+                         db: Session = Depends(get_db), observation_page: int = Query(0, ge=0)):
+    from types import SimpleNamespace
+    from app.infrastructure.database import ReviewItem
+    from app.services.axiom_store import observation_query
     require_project_role(project_id, "viewer", current_user, db)
-    schema = (proj.graph_data or {}).get("schema") or {}
+    row = db.query(Project.graph_data["schema"], Project.graph_data["data"]["axiom_records"]).filter(Project.id == project_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    schema = row[0] or {}
+    proj = SimpleNamespace(graph_data={"schema": schema, "data": {"axiom_records": row[1] or {}}})
+    extra = {}
+    if observation_page:
+        q = observation_query(db, project_id)
+        rows = (q.with_entities(ReviewItem.id, ReviewItem.payload, ReviewItem.result_ref)
+                .order_by(ReviewItem.id.desc()).offset((observation_page - 1) * 20).limit(20))
+        extra = {"observation_total": q.with_entities(ReviewItem.id).count(), "observations": [
+            {"id": key, "kind": (p or {}).get("kind"), "summary": str((p or {}).get("summary")
+              or (p or {}).get("predicate") or "未记录说明")[:600],
+             "note": str((ref or {}).get("note") or "未确认适用范围，仅展示发现依据。")[:360]}
+            for key, p, ref in rows]}
     return {
+        **extra,
         "items": list_axioms(proj),
         "kinds": list(AXIOM_KINDS),
         "class_labels": sorted({str(c.get("label")) for c in schema.get("classes") or []
@@ -236,3 +249,90 @@ def remove_axiom_endpoint(project_id: int, key: str = Query(..., min_length=3),
         raise HTTPException(status_code=400, detail=result["skipped"])
     db.commit()
     return result
+
+
+class RuleStateBody(BaseModel):
+    state: str
+    reason: str = ""
+    snapshot: str = ""
+
+
+@router.get("/reasoning/rules-v2")
+def list_rules_v2(project_id: int, current_user: User = Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    """Unified versioned rules: legacy rules, schema axioms/subclasses, stored v2 candidates."""
+    require_project_role(project_id, "viewer", current_user, db)
+    _load_project_or_404(project_id, db)
+    from app.services.topology_query import snapshot_id
+    from app.services.reasoning_v2.rules import rule_text
+    from app.services.reasoning_v2.store import load_rules, rule_digest
+    snap = snapshot_id(db, project_id)
+    rules = load_rules(db, project_id, snapshot=snap)
+    items = []
+    for r in rules:
+        level = (r.meta or {}).get("evidence_level") or ""
+        items.append({
+            "id": r.id, "revision": r.revision, "kind": r.kind,
+            "origin": r.origin, "state": r.state, "name": r.name,
+            "version": r.schema_version,
+            "when": rule_text(r),
+            "scope": r.scope,
+            "applicable_scope": ("仅当前项目快照" if r.kind != "implication"
+                                 else "当前项目推理与问答"),
+            "evidence": r.evidence or [],
+            "evidence_level": level,
+            "reason": r.reason or "",
+            "executable": r.state == "active",
+            "fingerprint": r.fingerprint(),
+        })
+    return {"items": items, "digest": rule_digest(rules), "snapshot": snap,
+            "counts": {state: sum(1 for x in rules if x.state == state)
+                       for state in sorted({x.state for x in rules})}}
+
+
+@router.put("/reasoning/rules-v2/{rule_id}/state")
+def update_rule_v2_state(project_id: int, rule_id: str, body: RuleStateBody,
+                         current_user: User = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    require_project_role(project_id, "editor", current_user, db)
+    _load_project_or_404(project_id, db)
+    from app.services.graph_revision import bump_graph_version
+    from app.services.reasoning_v2.store import set_rule_state
+    if body.state not in ("active", "disabled", "candidate", "rejected"):
+        raise HTTPException(status_code=400, detail="状态仅支持 active/disabled/candidate/rejected")
+    note = body.reason.strip() or (
+        "人工授权启用" if body.state == "active" else "人工停用/拒绝")
+    result = set_rule_state(db, project_id, rule_id, body.state,
+                            reason=note, snapshot=body.snapshot or None)
+    if "skipped" in result:
+        raise HTTPException(status_code=404, detail=result["skipped"])
+    try:
+        bump_graph_version(db, project_id)
+    except Exception:  # noqa: BLE001 —— 兼容旧库
+        pass
+    db.commit()
+    return result
+
+
+@router.get("/reasoning/discovery")
+def latest_discovery(project_id: int, current_user: User = Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    require_project_role(project_id, "viewer", current_user, db)
+    proj = _load_project_or_404(project_id, db)
+    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+    stored = gd.get("reasoning_v2_discovery")
+    if isinstance(stored, dict):
+        return stored
+    return {"schema_version": "discovery.v1", "status": "not_run",
+            "reason": "该构建早于四通道统一发现版本，或尚未执行新流程",
+            "channels": {}}
+
+
+@router.get("/reasoning/inference-report")
+def reasoning_report(project_id: int, snapshot: str = "", category: str = "", term: str = "",
+                     offset: int = 0, limit: int = 10, target: int | None = None,
+                     export: bool = False, direct_only: bool = False, report_id: str = "",
+                     user: User = Depends(require_module("resolution")), db: Session = Depends(get_db)):
+    from app.api.qa import _report_response
+    require_project_role(project_id, "viewer", user, db)
+    return _report_response(db, project_id, snapshot, category, term, offset, limit, target, export, direct_only, report_id)

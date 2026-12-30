@@ -586,6 +586,10 @@ def _approve_axiom_suggestion(item, user, payload: dict, db: Session) -> dict:
         db.query(Project).filter(Project.id == item.project_id).first())
     if proj is None:
         return {"skipped": "项目不存在"}
+    # 人工批准（非 system:auto）留下 human_approved 标记，供统一规则引擎授权使用。
+    if getattr(user, "username", "") != "system:auto" and getattr(user, "id", None) is not None:
+        payload = {**payload, "human_approved": True}
+        item.payload = payload
     return declare_axiom(db, proj, payload)
 
 

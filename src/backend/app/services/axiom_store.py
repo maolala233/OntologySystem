@@ -78,6 +78,10 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
     from sqlalchemy.orm.attributes import flag_modified
 
     kind = str(payload.get("kind") or "").strip()
+    evidence = payload.get("evidence")
+    # 模型确认的声明交给运行时推理，避免重建时将推断边混入下一轮原始样本。
+    runtime_only = (isinstance(evidence, dict) and evidence.get("shadow_passed") is True
+                    and bool(evidence.get("model_review")))
     gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
     schema = gd.setdefault("schema", {})
     ops_by_label = {str(op_.get("label") or ""): op_
@@ -98,7 +102,16 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
                 n += 1
         return n
 
-    if kind == "functional":
+    if runtime_only and evidence.get("tier") == "snapshot":
+        label = str(payload.get("predicate") or "").strip()
+        op_ = ops_by_label.get(label)
+        if (kind not in ("functional", "inverse_functional") or not op_ or op_.get(kind)
+                or not evidence.get("relation_snapshot")):
+            return {"skipped": "快照约束无效或已有全局声明"}
+        # Separate namespace: OWL consumers must never infer sameAs from a sample.
+        op_.setdefault("snapshot_constraints", {})[kind] = evidence["relation_snapshot"]
+        edges_marked = 0
+    elif kind == "functional":
         label = str(payload.get("predicate") or "").strip()
         op_ = ops_by_label.get(label)
         if op_ is None:
@@ -243,7 +256,7 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
             return {"skipped": f"「{label}」已声明传递性"}
         op_["transitive"] = True
         edges_marked = _mark_edges(label, lambda ax: ax.update(transitive=True))
-        inferred = _materialize_transitive_closure(gd, label)
+        inferred = 0 if runtime_only else _materialize_transitive_closure(gd, label)
         edges_marked += inferred
     elif kind == "symmetric":
         # 对称关系（相邻/互为对接）：声明 + **镜像边落图**（A—X→B ⇒ B—X→A，
@@ -258,7 +271,7 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
             return {"skipped": f"「{label}」已声明对称性"}
         op_["symmetric"] = True
         edges_marked = _mark_edges(label, lambda ax: ax.update(symmetric=True))
-        edges_marked += _materialize_symmetric_closure(gd, label)
+        edges_marked += 0 if runtime_only else _materialize_symmetric_closure(gd, label)
     elif kind == "inverse_functional":
         # 反函数性（客体唯一确定主体，如 账号→账户）：声明即生效（消解/QA 信号）
         label = str(payload.get("predicate") or "").strip()
@@ -289,7 +302,7 @@ def declare_axiom(db: Session, proj: Project, payload: dict) -> dict:
 
     # ── 派生公理：从已有公理逻辑蕴含的新公理（sound 推导，自动落库留痕）──
     # 单层推导不递归：派生公理的再派生在下次申报时补全
-    derived_n = _derive_implied_axioms(gd)
+    derived_n = 0 if runtime_only else _derive_implied_axioms(gd)
     if derived_n or kind in ("functional", "inverse_functional"):
         retire_conflicting_estimates(gd)
 
@@ -437,19 +450,26 @@ def _record_axiom(gd: dict, payload: dict) -> None:
     if not key:
         return
     src = str(payload.get("source") or "").strip()
-    if src in ("llm", "both"):
+    if (payload.get("evidence") or {}).get("tier") in ("concept", "snapshot"):
+        origin = "model"
+    elif src in ("llm", "both"):
         origin = "document"
     elif src == "statistical":
         origin = "statistical"
     else:
         origin = "manual"
     records = gd.setdefault("data", {}).setdefault("axiom_records", {})
-    records[key] = {
+    rec = {
         "origin": origin,
         "evidence": payload.get("evidence") or {},
         "summary": payload.get("summary") or "",
         "declared_at": datetime.utcnow().isoformat(timespec="seconds"),
     }
+    if payload.get("human_approved") is True:
+        rec["human_approved"] = True
+    if payload.get("authorized") is True:
+        rec["authorized"] = True
+    records[key] = rec
 
 
 def _existing_axiom_keys(gd: dict) -> set[str]:
@@ -614,6 +634,16 @@ def _derive_implied_axioms(gd: dict) -> int:
     return added
 
 
+def observation_query(db, project_id):
+    """历史未裁决项和自动归档的观察项，只读展示，不进入声明集。"""
+    from app.infrastructure.database import ReviewItem
+    return db.query(ReviewItem).filter(
+        ReviewItem.project_id == project_id, ReviewItem.item_type == "axiom_suggestion",
+        ReviewItem.status.in_(("pending", "claimed")) |
+        ((ReviewItem.status == "rejected") &
+         ReviewItem.result_ref["auto_rule"].as_string().in_(("axiom_observe", "axiom_unconfirmed", "axiom_reject"))))
+
+
 def list_axioms(proj: Project) -> list[dict]:
     """从 graph_data 解析已声明公理（domain_fix/range_fix 与原生 domain/range
     无法区分，不单列；它们作为属性特征随 op 自身展示）。key 为删除/编辑锚点。"""
@@ -676,6 +706,15 @@ def list_axioms(proj: Project) -> list[dict]:
         for parent in c.get("parent_classes") or []:
             items.append({"key": f"subclass_of:{label}|{parent}",
                           "kind": "subclass_of", "classes": [label, str(parent)]})
+
+    for op in schema.get("object_properties") or []:
+        if not isinstance(op, dict):
+            continue
+        for flag in ("functional", "inverse_functional"):
+            if not op.get(flag) and (op.get("snapshot_constraints") or {}).get(flag):
+                label = op.get("label")
+                items.append({"key": f"{flag}:{label}", "kind": flag, "predicate": label,
+                              "scope": "snapshot"})
 
     # ── 申报留痕合并：来源（document/statistical/derived/manual）+ 证据 + 派生依据 ──
     # 无留痕的键：subclass_of（画布原生层次）= 抽取声明；其余 = 早期人工申报
@@ -825,6 +864,9 @@ def remove_axiom(db: Session, proj: Project, key: str) -> dict:
                                          ax.pop("max_cardinality", None)))
     else:
         return {"skipped": f"未知公理 key: {key}"}
+
+    if kind in ("functional", "inverse_functional") and rest in ops_by_label:
+        (ops_by_label[rest].get("snapshot_constraints") or {}).pop(kind, None)
 
     # ── 留痕清理：无序对类 key 两种顺序的留痕一并清（防陈旧记录残留）──
     kind_pair_variants = {key}

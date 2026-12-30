@@ -378,6 +378,8 @@ def build_topology_result(result: Any, *, question: str | None = None,
         if isinstance(_claims, dict) and _claims.get("partial"):
             partial = True
         topo = _v(src, "topology", None)
+        if isinstance(topo, dict) and topo.get("context_only"):
+            continue
         if not isinstance(topo, dict):
             # Pair/direct evidence may carry path_details without a Topology
             # payload; project those verified rows into contract routes too.
@@ -440,6 +442,11 @@ def build_topology_result(result: Any, *, question: str | None = None,
         for route in topo.get("routes") or []:
             if not isinstance(route, dict):
                 continue
+            if topo.get("evidence_only") and route.get("nodes"):
+                origin = route["nodes"][0]
+                if str(origin) not in anchor_ids:
+                    anchors.append(_node_name(nodes, origin))
+                    anchor_ids.append(str(origin))
             item = _route_contract(topo, route, idx, nodes)
             route_groups.append((item, topo, idx, route.get("target")))
     mode = _spec_mode(spec)
@@ -607,6 +614,12 @@ def build_topology_result(result: Any, *, question: str | None = None,
             total = max(targets_total, target_count)
         else:
             total = target_count if narrowed else (targets_total or target_count)
+    aggregates = [(_v(src, "verified_claims") or {}) for src in sources
+                  if (_v(src, "verified_claims") or {}).get("operation") == "aggregate"]
+    if aggregates:
+        targets = [item["heading"] for item in aggregates if item.get("heading")]
+        target_ids = [str(item["group_ids"][0]) for item in aggregates if item.get("group_ids")]
+        total = target_count = len(targets)
     routes_complete = not routes_truncated and len(routes) >= target_count
     complete = (
         not partial and not routes_truncated and target_count >= total
@@ -696,7 +709,7 @@ def build_topology_result(result: Any, *, question: str | None = None,
         "schema_version": CONTRACT_VERSION,
         "snapshot_id": str(snapshot),
         "status": inferred_status,
-        "intent": _intent(trace, sources, question, spec),
+        "intent": "aggregate" if aggregates else _intent(trace, sources, question, spec),
         "scope": scope,
         "targets": targets,
         "target_ids": target_ids,

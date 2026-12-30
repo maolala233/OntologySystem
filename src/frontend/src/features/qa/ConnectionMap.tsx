@@ -35,7 +35,7 @@ function NodeBox({ n, x, y, primary, width, onClick }: {
     </g>;
 }
 
-export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource }: { data: QaTopology; onQuery: (value: string) => void; focusNode?: string; onLocateSource?: () => void }) {
+export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource }: { data: QaTopology; onQuery?: (value: string) => void; focusNode?: string; onLocateSource?: (ref?: number) => void }) {
     const svg = useRef<SVGSVGElement>(null);
     const marker = 'arrow' + useId().replace(/:/g, '');
     const nodes = useMemo(() => new Map(data.nodes.map(n => [n.id, n])), [data]);
@@ -72,9 +72,13 @@ export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource
             }
         }
     }, [focusNode, data, nodes, byTarget]);
-    const anchor = nodes.get(data.anchor)!;
+    const independent = data.routes.some(r => r.nodes[0] !== data.anchor);
     const routes = selected == null ? [] : byTarget.get(selected) ?? [];
     const route = routes[routeIndex];
+    const anchor = nodes.get(route?.nodes[0] ?? data.anchor)!;
+    useEffect(() => {
+        if (route) setFrom(route.nodes[0]);
+    }, [route]);
     const visible = targets.slice((page - 1) * pageSize, page * pageSize);
     const w = 820;
     const columns = route && [2, 4].includes(route.nodes.length) ? 2 : 3;
@@ -104,20 +108,22 @@ export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <strong className="text-sm text-[#183970]"><NodeIndexOutlined className="mr-1.5" />连接拓扑</strong>
             <span>{data.partial ? '已找到 ' : ''}{data.targets_total} 个对端 · {data.routes.length} 条代表路线</span>
-            <Button className="ml-auto" type="text" size="small" icon={<SwapOutlined />} onClick={() => setPicking(!picking)}>查询两点</Button>
+            {onQuery && !data.schema_only && <Button className="ml-auto" type="text" size="small" icon={<SwapOutlined />} onClick={() => setPicking(!picking)}>查询两点</Button>}
             <Button size="small" type="text" icon={<DownloadOutlined />} onClick={download}>导出当前图</Button>
         </div>
         <div className="mt-2 flex flex-wrap gap-2">
-            <Button size="small" onClick={() => onQuery(`请逐项介绍「${anchor.name}」(#${anchor.id}) 的这些关联路径，说明每个对端的依据。`)}>逐项介绍</Button>
-            {targets.length > 1 && <Button size="small" onClick={() => onQuery(`请比较「${anchor.name}」(#${anchor.id}) 的这些对端路径，说明异同。`)}>比较路径</Button>}
-            {route && <Button size="small" onClick={() => onQuery(`请展开「${anchor.name}」(#${anchor.id}) 到「${nodes.get(route.target)!.name}」(#${route.target}) 的这条路径，逐跳说明。`)}>展开两点路径</Button>}
-            {route && onLocateSource && <Button size="small" type="link" onClick={onLocateSource}>定位到溯源</Button>}
+            {onQuery && !independent && !data.schema_only && <Button size="small" onClick={() => onQuery(`请逐项介绍「${anchor.name}」(#${anchor.id}) 的这些关联路径，说明每个对端的依据。`)}>逐项介绍</Button>}
+            {onQuery && !independent && !data.schema_only && targets.length > 1 && <Button size="small" onClick={() => onQuery(`请比较「${anchor.name}」(#${anchor.id}) 的这些对端路径，说明异同。`)}>比较路径</Button>}
+            {onQuery && route && !data.schema_only && <Button size="small" onClick={() => onQuery(`请展开「${anchor.name}」(#${anchor.id}) 到「${nodes.get(route.target)!.name}」(#${route.target}) 的这条路径，逐跳说明。`)}>展开两点路径</Button>}
+            {route && onLocateSource && <Button size="small" type="link" onClick={() => onLocateSource(route.evidenceRef)}>定位到溯源</Button>}
         </div>
-        {data.historical && <p className="mt-1 text-xs text-[#506784]">根据历史引用中保存的双侧路径还原，原回答保持不变。</p>}
+        {data.context_only && <p className="mt-2 text-xs text-[#506784]">展示所查对象的相邻关系（最多 24 条），仅供了解上下文。</p>}
+        {data.restored && <p className="mt-1 text-xs text-[#506784]">已按相同版本的图谱补充路线，原回答未改动。</p>}
+        {data.historical && <p className="mt-1 text-xs text-[#506784]">根据历史引用中保存的路径还原，原回答保持不变。</p>}
         {(data.partial || data.truncated) && <p className="mt-1 text-xs text-amber-700">
             {data.partial ? '仅展示本次已核实的路线。' : '路线较多，仅展示部分代表路线。'} 当前图涵盖 {targets.length} 个对端。
         </p>}
-        {picking && <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg bg-slate-50 p-2">
+        {onQuery && picking && <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg bg-slate-50 p-2">
             <Select aria-label="起点" className="min-w-[150px] flex-1" showSearch optionFilterProp="label"
                 value={from} onChange={setFrom} options={options} />
             <span>到</span>
@@ -152,7 +158,7 @@ export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource
                 <rect width={w} height={height} rx="12" fill="#f5f8ff" />
                 <text x="14" y="19" textAnchor="start" fontSize="12" fill="#506784">
                     {route ? `${title}${route.kind === 'scope' ? '' : ' · 箭头为原始方向'}${route.basis ? ' · ' + route.basis : ''}` :
-                        '关联总览 · 连线汇总两端路径，不表示直接关系 · 虚线为记录匹配'}
+                        independent ? '各行对应独立记录 · 点击右侧对象查看逐跳关系' : '关联总览 · 连线汇总两端路径，不表示直接关系 · 虚线为记录匹配'}
                 </text>
                 {!route ? <>
                     {visible.map((id, k) => {
@@ -162,14 +168,15 @@ export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource
                         const candidate = r.kind === 'candidate';
                         const color = candidate ? amber : blue;
                         return <g key={id}>
-                            <path d={`M243 ${height/2+10} C312 ${height/2+10} 270 ${y} 346 ${y} H548`}
+                            {independent && <NodeBox n={nodes.get(r.nodes[0])!} x={129} y={y} width={228} primary />}
+                            <path d={`M243 ${independent ? y : height/2+10} C312 ${independent ? y : height/2+10} 270 ${y} 346 ${y} H548`}
                                 fill="none" stroke={color} strokeDasharray={candidate ? '5 4' : undefined} strokeWidth="1.6" />
                             <rect x="355" y={y-13} rx="12" width="150" height="26" fill={candidate ? '#fff1df' : '#e4eeff'} />
-                            <text x="430" y={y+4} fill={color} fontSize="12.5">{kinds[r.kind]} · {list.length} 条</text>
+                            <text x="430" y={y+4} fill={color} fontSize="12.5">{kinds[r.kind]} · {list.length === 1 ? r.edges.length + ' 跳' : list.length + ' 条'}</text>
                             <NodeBox n={nodes.get(id)!} x={675} y={y} width={254} onClick={() => select(id)} />
                         </g>;
                     })}
-                    <NodeBox n={anchor} x={129} y={height/2+10} width={228} primary />
+                    {!independent && <NodeBox n={anchor} x={129} y={height/2+10} width={228} primary />}
                 </> : <>
                     {route.edges.map((idx, i) => {
                         const a = point(i), b = point(i + 1);
@@ -206,7 +213,7 @@ export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource
                 虚线表示两条记录的字段匹配，不代表原文连接或物理身份已确认。</p>}
             {route.kind === 'scope' ? <p className="mt-2 text-xs text-[#617390]">
                 当前查询范围内未找到符合条件的已核验关系，仅展示相关节点；这不等同于图中不存在该类关系。</p> : <details className="mt-2 text-xs leading-6">
-                <summary className="cursor-pointer text-[#2859b6]">逐跳依据 · {route.edges.filter(i => i != null).length} 条原文关系</summary>
+                <summary className="cursor-pointer text-[#2859b6]">逐跳依据 · {route.edges.filter(i => i != null).length} 条关系</summary>
                 {route.edges.map((index, k) => {
                     if (index == null) return <div key={k} className="text-amber-800">
                         {nodes.get(route.nodes[k])!.name} ⋯ {nodes.get(route.nodes[k+1])!.name} · {route.basis}
@@ -214,7 +221,7 @@ export default function ConnectionMap({ data, onQuery, focusNode, onLocateSource
                     const edge = data.edges[index];
                     return <div key={k} className="my-1 rounded-lg bg-slate-50 px-2 py-1 [overflow-wrap:anywhere]">
                         <b>{nodes.get(edge.src)!.name} —{edge.predicate}→ {nodes.get(edge.dst)!.name}</b>
-                        <div>{edge.file} · 切片 {[...new Set([edge.chunk, ...edge.parts])].join('、')}</div>
+                        <div>{edge.file}{edge.chunk != null && ' · 切片 ' + [...new Set([edge.chunk, ...edge.parts])].join('、')}</div>
                         {edge.quote && <blockquote>{edge.quote}</blockquote>}
                     </div>;
                 })}
@@ -227,25 +234,44 @@ export function ConnectionMaps({sources, cited, onQuery, focusRef, focusNode, on
     sources: QaSource[]; cited?: Set<number>; onQuery: (q: string) => void;
     focusRef?: number; focusNode?: string; onLocateSource?: (ref: number) => void;
 }) {
-    const items = sources.flatMap((s, index) => s.topology?.routes?.length && (!cited || cited.has(index + 1)) ? [{index, data: s.topology}] : []);
+    const items = useMemo(() => {
+        const all = sources.flatMap((s, index) => s.topology?.routes?.length && (!cited || cited.has(index + 1)) ? [{index, data: s.topology}] : []);
+        const records = all.filter(t => sources[t.index].predicate === '记录归属字段');
+        if (records.length < 2) return all;
+        // Preserve every original node ID. Grouping the view must not fuse records.
+        const data: QaTopology = { ...records[0].data, edges: [], nodes: [], routes: [] };
+        for (const row of records) {
+            const offset = data.edges.length;
+            data.nodes.push(...row.data.nodes);
+            data.edges.push(...row.data.edges);
+            data.routes.push(...row.data.routes.map(r => ({ ...r, evidenceRef: row.index + 1,
+                edges: r.edges.map(id => id == null ? null : offset + id) })));
+        }
+        data.nodes = Array.from(new Map(data.nodes.map(n => [n.id, n])).values());
+        data.targets_total = new Set(data.routes.map(r => r.target)).size;
+        return [{index: records[0].index, data}, ...all.filter(t => !records.includes(t))];
+    }, [sources, cited]);
     const [choice, setChoice] = useState<number | null>(null);
     useEffect(() => {
-        if (focusRef != null && items.some(t => t.index === focusRef - 1)) setChoice(focusRef - 1);
-    }, [focusRef, items.length]);
-    const item = items.find(t => t.index === choice) ?? items[items.length - 1];
+        const hit = items.find(t => t.index + 1 === focusRef || (focusRef != null && t.data.routes.some(r => r.evidenceRef === focusRef)))
+            ?? items.find(t => focusNode && t.data.nodes.some(n => n.name === focusNode));
+        if (hit) setChoice(hit.index);
+    }, [focusRef, focusNode, items]);
+    const item = items.find(t => t.index === choice) ?? items.find(t => sources[t.index].predicate === '关联分组') ?? [...items].reverse().find(t => !t.data.evidence_only) ?? items[0];
     if (!item) return null;
+    const focused = focusRef == null ? undefined : item.data.routes.find(r => r.evidenceRef === focusRef);
     const proofs = sources.filter(s => {
         const c = s.verified_claims;
         return c?.operation === 'rule_proof' && item.data.edges.some(e =>
             e.src === c.src && e.dst === c.dst && e.predicate === c.premise);
     });
     return <div className="min-w-0">
-        {items.length > 1 && <Select className="mt-2 w-full" size="small" value={item.index}
+        {items.length > 1 && <Select showSearch optionFilterProp="label" className="mt-2 w-full" size="small" value={item.index}
             onChange={setChoice} aria-label="切换检索结果" options={items.map(t => ({
-                value: t.index, label: `证据 [${t.index + 1}] · ${sources[t.index].subject} · ${t.data.targets_total} 个对端`,
+                value: t.index, label: `证据 [${t.index + 1}] · ${sources[t.index].verified_claims?.heading || sources[t.index].subject || sources[t.index].predicate} · ${t.data.targets_total} 个对端`,
             }))} />}
-        <ConnectionMap key={item.index} data={item.data} onQuery={onQuery} focusNode={focusNode}
-            onLocateSource={onLocateSource ? () => onLocateSource(item.index + 1) : undefined} />
+        <ConnectionMap key={item.index} data={item.data} onQuery={onQuery} focusNode={focusNode ?? item.data.nodes.find(n => n.id === focused?.target)?.name}
+            onLocateSource={onLocateSource ? ref => onLocateSource(ref ?? item.index + 1) : undefined} />
         {proofs.length > 0 && <div className="mt-2 rounded-lg bg-[#f4f1ff] p-2 text-xs leading-6 text-[#5d448e]">
             <strong>图中原文关系触发的规则</strong>
             {proofs.map((s,i) => <p key={i}>{s.quote}</p>)}

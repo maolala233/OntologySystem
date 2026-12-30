@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 
-#: 总开关（system_configs 可覆盖；环境变量优先）。
+#: 总开关（环境变量优先，其次本地 .env）。
 ENABLED_KEY = "data_ontology_enabled"
 #: 预留的结合开关，当前不实现任何对齐逻辑。
 ALIGNMENT_KEY = "data_ontology_alignment_enabled"
@@ -38,11 +38,12 @@ def store_dir() -> str:
 
 
 def is_enabled() -> bool:
-    """总开关：环境变量优先，其次系统配置表（由 api 层注入）。"""
+    """总开关：环境变量优先，其次本地 .env。"""
     raw = os.environ.get("DATA_ONTOLOGY_ENABLED")
     if raw is not None:
         return raw.strip().lower() in {"1", "true", "yes", "on"}
-    return False
+    from app.core.config import settings
+    return settings.DATA_ONTOLOGY_ENABLED
 
 
 def is_alignment_enabled() -> bool:

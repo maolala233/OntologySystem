@@ -109,10 +109,12 @@ class _LLMConcurrencyLimiter:
                 logger.warning(f"[LLM] Redis 并发闸不可用，回落进程内信号量：{e}")
         return self._redis
 
-    def _acquire_redis(self, client, token: str) -> bool:
+    def _acquire_redis(self, client, token: str, check=None) -> bool:
         lease_ms = _LLM_SLOT_LEASE_SECONDS * 1000
         last_log = 0.0
         while True:
+            if check:
+                check()
             now_ms = int(time.time() * 1000)
             try:
                 ok = client.eval(_LLM_SLOT_ACQUIRE_LUA, 1, _LLM_SLOT_REDIS_KEY,
@@ -127,11 +129,13 @@ class _LLMConcurrencyLimiter:
                 last_log = time.monotonic()
             time.sleep(0.15 + 0.15 * random.random())
 
-    def _wait_rate_redis(self, client, token: str) -> bool:
+    def _wait_rate_redis(self, client, token: str, check=None) -> bool:
         """Redis 滑动窗口取速率令牌；返回 False 表示 Redis 不可用（回落本地）。"""
         window_ms = _LLM_RATE_WINDOW_SECONDS * 1000
         last_log = 0.0
         while True:
+            if check:
+                check()
             now_ms = int(time.time() * 1000)
             try:
                 ok = client.eval(_LLM_RATE_ACQUIRE_LUA, 1, _LLM_RATE_REDIS_KEY,
@@ -146,9 +150,11 @@ class _LLMConcurrencyLimiter:
                 last_log = time.monotonic()
             time.sleep(0.5 + 0.5 * random.random())
 
-    def _wait_rate_local(self) -> None:
+    def _wait_rate_local(self, check=None) -> None:
         """进程内滑动窗口兜底（Redis 不可用）：按单调时钟记发起时刻。"""
         while True:
+            if check:
+                check()
             with self._rate_lock:
                 now = time.monotonic()
                 while self._rate_q and \
@@ -160,19 +166,19 @@ class _LLMConcurrencyLimiter:
                 wait = self._rate_q[0] + _LLM_RATE_WINDOW_SECONDS - now
             time.sleep(max(0.2, min(wait, 1.0)))
 
-    def _wait_rate(self, client, token: str) -> None:
+    def _wait_rate(self, client, token: str, check=None) -> None:
         if self._rpm <= 0:
             return
         started = time.monotonic()
-        if client is None or not self._wait_rate_redis(client, token):
-            self._wait_rate_local()
+        if client is None or not self._wait_rate_redis(client, token, check):
+            self._wait_rate_local(check)
         waited = time.monotonic() - started
         if waited >= 2:
             logger.info(f"[LLM] 速率闸等待 {waited:.1f}s 后获得令牌"
                         f"（limit={self._rpm}/60s）")
 
     @contextlib.contextmanager
-    def slot(self):
+    def slot(self, check=None):
         depth = getattr(self._tls, "depth", 0)
         if depth:  # 同线程嵌套：续写等不再额外占并发槽；速率仍按真实请求计
             self._tls.depth = depth + 1
@@ -180,7 +186,7 @@ class _LLMConcurrencyLimiter:
                 if self._rpm > 0:
                     tok = (f"{os.getpid()}:{threading.get_ident()}:"
                            f"nested:{uuid.uuid4().hex}")
-                    self._wait_rate(self._client(), tok)
+                    self._wait_rate(self._client(), tok, check)
                 yield
             finally:
                 self._tls.depth = depth
@@ -191,25 +197,28 @@ class _LLMConcurrencyLimiter:
         token = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
         mode = "local"
         if client is not None:
-            if self._acquire_redis(client, token):
+            if self._acquire_redis(client, token, check):
                 mode = "redis"
             else:
                 client = None
         if mode == "local":
-            self._local.acquire()
+            if check:
+                while not self._local.acquire(timeout=.25):
+                    check()
+            else:
+                self._local.acquire()
 
         # 并发槽拿到后再取速率令牌：放行即发请求，不会先领令牌再排队，
         # 避免「令牌已计入窗口、请求还没发出去」导致窗口内实际 RPM 失真。
-        self._wait_rate(client if mode == "redis" else None, token)
-
-        waited = time.monotonic() - started
-        if waited >= 2:
-            logger.info(f"[LLM] 限流等待 {waited:.1f}s 后放行"
-                        f"（并发 {self._limit}"
-                        + (f"，速率 {self._rpm}/60s" if self._rpm else "") + "）")
-
         self._tls.depth = 1
         try:
+            self._wait_rate(client if mode == "redis" else None, token, check)
+
+            waited = time.monotonic() - started
+            if waited >= 2:
+                logger.info(f"[LLM] 限流等待 {waited:.1f}s 后放行"
+                            f"（并发 {self._limit}"
+                            + (f"，速率 {self._rpm}/60s" if self._rpm else "") + "）")
             yield
         finally:
             self._tls.depth = 0
@@ -239,7 +248,24 @@ def _limit_llm_concurrency(func):
 
     @functools.wraps(func)
     def _wrapper(self, *args, **kwargs):
-        with _LLM_LIMITER.slot():
+        # A QA deadline includes time spent in concurrency and rate queues.
+        if not (getattr(self, "qa_timeout", None) or getattr(self, "batch_params", None)) or not kwargs.get("timeout"):
+            with _LLM_LIMITER.slot():
+                return func(self, *args, **kwargs)
+        end = time.monotonic() + float(kwargs["timeout"])
+
+        def checkpoint():
+            from app.services.qa_cancel import QueryCancelled
+            event = getattr(self, "qa_cancel_event", None)
+            if event is not None and event.is_set():
+                raise QueryCancelled("client disconnected")
+            if time.monotonic() >= end:
+                raise TimeoutError("模型排队超时")
+
+        checkpoint()
+        with _LLM_LIMITER.slot(checkpoint):
+            checkpoint()
+            kwargs["timeout"] = max(.001, end - time.monotonic())
             return func(self, *args, **kwargs)
     return _wrapper
 
@@ -340,7 +366,8 @@ class LLMClient:
     def __init__(self, api_key: str = None, base_url: str = None, model: str = None,
                  think_mode: str = None, default_timeout: float = None,
                  default_max_retries: int = None,
-                 streaming_enabled: bool = None, interactive: bool = False):
+                 streaming_enabled: bool = None, interactive: bool = False, batch_params=None):
+        self.batch_params = {k: (batch_params or {}).get(k) for k in ("parallelism", "request_interval")} if batch_params else {}
         from app.core.config import settings as _settings
 
         self.api_key = api_key if api_key is not None else _settings.LLM_API_KEY
@@ -692,7 +719,17 @@ class LLMClient:
 
         th = threading.Thread(target=_run, daemon=True, name="llm-hardgate")
         th.start()
-        th.join(hard)
+        if getattr(self, "qa_timeout", None):
+            end = time.monotonic() + budget
+            while th.is_alive() and time.monotonic() < end:
+                event = getattr(self, "qa_cancel_event", None)
+                if event is not None and event.is_set():
+                    from app.services.qa_cancel import QueryCancelled
+                    raise QueryCancelled("client disconnected")
+                th.join(max(0, min(.25, end - time.monotonic())))
+            hard = budget
+        else:
+            th.join(hard)
         if "r" in box:
             return box["r"]
         if "e" in box:
@@ -1726,6 +1763,9 @@ class LLMClient:
                         pass
                 raise
             except Exception as e:
+                from app.services.qa_cancel import QueryCancelled
+                if isinstance(e, QueryCancelled):
+                    raise
                 if response and hasattr(response, 'close'):
                     try:
                         response.close()
@@ -1746,7 +1786,7 @@ class LLMClient:
                     self._json_schema_supported = False
                     logger.warning(f"[LLM] 当前模型不支持 json_schema 约束输出，本次会话降级为 json_object 模式重试: {e}")
                     continue
-                if "429" in err_msg or "rate limit" in err_msg:
+                if ("429" in err_msg or "rate limit" in err_msg) and attempt < max_retries - 1:
                     wait_time = (attempt + 1) * 10
                     logger.warning(f"触发 API 限流，正在进行第 {attempt+1} 次重试，等待 {wait_time} 秒...")
                     note_llm_retry_wait(wait_time)

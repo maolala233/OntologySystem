@@ -790,6 +790,25 @@ const ProjectOverviewPage: React.FC = () => {
                                 挂了只会在构建结束那一秒和终态刷新撞车，白拉一次 summary（2026-11-19）。
                                 onUploaded 不再跳转：2026-12-09 起任何流程都不自动跳专家模式，
                                 解析与构建进度就在本页进度面板看（此前上传完跳骨架编辑=专家页）。 */}
+                            {!building && summary?.parse_quality?.documents.filter(d => d.incomplete_records).map(d =>
+                                <div role="status" key={d.document_id} className="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                                    <strong>{d.filename} · {d.incomplete_records} 条记录不完整</strong>
+                                    <div className="mt-1 text-xs leading-5">
+                                        {d.incomplete_locations?.map((loc, i) =>
+                                            <div key={i} className="break-all font-medium">{loc}</div>)}
+                                        {summary?.automation?.fusion?.recovered?.filter(x => x.document_id === d.document_id).map(x =>
+                                            <div key={x.offset} className="text-teal-800">部分恢复 · 位置 {x.offset}，识别 {x.nodes} 个完整对象和 {x.edges} 条端点明确的关系（合并前）</div>)}
+                                        <div>记录内容未完整闭合，相关对象和关系可能缺失。请从原始数据重新导出完整记录，替换文件后再构建。</div>
+                                        {!!d.incomplete_offsets?.length && <details><summary className="cursor-pointer">查看解析位置</summary>
+                                            文本字符偏移（最多 5 处） {d.incomplete_offsets.join('、')}</details>}
+                                    </div>
+                                </div>)}
+                            {!building && !!summary?.reviews?.pending_total &&
+                                <div className="mb-2 flex flex-wrap gap-x-4 gap-y-1 rounded-lg bg-slate-50 px-4 py-2 text-xs text-slate-600">
+                                    {summary.reviews.current && <strong>本轮待复核 {summary.reviews.current.pending_total} 项</strong>}
+                                    <span>项目累计待复核 {summary.reviews.pending_total} 项</span>
+                                    <span>其中高优先级 {summary.reviews.need_human} 项</span>
+                                </div>}
                             <ProjectDocsCard projectId={pid} pipelineStage={pipeStage}
                                              locked={docsLocked}
                                              hasSchema={(summary?.schema.classes_total ?? 0) > 0}

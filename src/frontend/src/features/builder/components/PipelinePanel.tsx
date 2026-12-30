@@ -14,7 +14,7 @@
  * - 完成后显示「还剩 N 个高优先级结果等你确认」并直跳审核 Tab。
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { message, confirmModal, notifyError } from '../../../shared/feedback';
+import { message, notifyError } from '../../../shared/feedback';
 import InlineNotice from '../../../components/InlineNotice';
 import DecoConstellation from '../../../components/DecoConstellation';
 import { Button, Card, Popconfirm, Space, Tag } from 'antd';
@@ -233,11 +233,18 @@ const tsOf = (iso?: string | null): number | null => {
 };
 
 /** 子进度 stats → 统计胶囊（R30 内容优化：只留用户看得懂的处理进度，
- *  批次/缓存/缝合等实现计数不再露出；ETA 不展示） */
+ *  身份分析期间仅展示剩余时间） */
 const statChips = (stats?: Record<string, any>): Array<[string, string]> => {
     if (!stats) return [];
     const num = (v: any): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const chips: Array<[string, string]> = [];
+    if (stats.phase === 'identity' && stats.identity_progress) {
+        const m = stats.identity_progress;
+        if (m.eta_seconds > 0) chips.push(['预计剩余', m.eta_seconds >= 60
+            ? '约 ' + Math.ceil(m.eta_seconds / 60) + ' 分钟' : '约 ' + Math.ceil(m.eta_seconds) + ' 秒']);
+        else if (m.groups > m.reviewed) chips.push(['预计剩余', '估算中…']);
+        return chips;
+    }
     const sameType = num(stats.same_type_predicates);
     if (sameType != null) chips.push(['同类对象间的关系类型', String(sameType)]);
     const done = num(stats.chunks_done);
@@ -744,13 +751,13 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
         return () => clearInterval(t);
     }, [runningNow]);
 
-    const start = async (restart = false) => {
+    const start = async () => {
         setStarting(true);
         try {
             // R30：撞到「停止中」的旧任务时等它退出后再自动发起（否则只回 already_running，
             // 用户以为新构建开始了，实际什么都没跑）
             const r = await pipelineApi.runWhenIdle(
-                projectId, restart ? { restart: true } : undefined,
+                projectId, undefined,
                 () => message.info('上次构建正在停止，停止后会自动开始新构建…'));
             if (!r.task_id && r.mode === 'scheduled') {
                 message.success('构建已定时，将在指定时间自动开始');
@@ -761,10 +768,8 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                 message.success('上次构建已停止，新的构建已开始');
             } else if (r.already_running) {
                 message.info('构建已在进行中，下方进度条实时更新');
-            } else if (restart) {
-                message.success('已重新开始，全部文档将重新解析并抽取');
             } else {
-                message.success('一键构建已启动，进度见下方');
+                message.success('构建已启动');
             }
             if (r.task_id) {
                 localStorage.setItem(lastTaskKey(projectId), r.task_id);
@@ -820,6 +825,23 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
             .finally(() => { if (alive) setAiLoading(false); });
         return () => { alive = false; };
     }, [projectId, status?.status, status?.task_id]);
+
+    // 回看时才补取缺失的阶段终帧，不轮询，也不让旧任务覆盖实时进度。
+    const replayTask = s?.task_id;
+    const replayKey = peekKey && runningNow && stages.some(st => st.key === peekKey && st.status === 'done')
+        && s?.stage_subs?.[peekKey]?.status !== 'done' ? peekKey : null;
+    useEffect(() => {
+        if (!replayKey || !replayTask) return;
+        let cancelled = false;
+        void pipelineApi.status(projectId, replayTask, { lean: true }).then(snapshot => {
+            if (cancelled || snapshot.task_id !== replayTask || statusRef.current?.task_id !== replayTask) return;
+            const sub = snapshot.stage_subs?.[replayKey];
+            if (!sub?.steps?.length) return;
+            setStatus(prev => prev?.task_id === replayTask
+                ? { ...prev, stage_subs: { ...prev.stage_subs, [replayKey]: sub } } : prev);
+        }).catch(() => { /* 保留本地回放 */ });
+        return () => { cancelled = true; };
+    }, [projectId, replayTask, replayKey]);
 
     if (!loaded) {        // 首屏骨架（2026-11-19）：原来直接 return null，数据回来时整块突然插入，
         // 下方文档段要往下蹿一大截，观感就是"好几个 loading 陆续冒出来"。
@@ -948,7 +970,9 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
         ].filter(Boolean).join(' · ')
         : '';
 
-    const fusionStats = stages.find(st => st.key === 'instances')?.identity_summary;
+    const fusionStats = stages.find(st => st.key === 'resolution')?.identity_summary
+        ?? stages.find(st => st.key === 'instances')?.identity_summary;
+    const unchecked = fusionStats?.unreviewed ?? 0;
     const chips = activeKey === s?.stage ? statChips(s?.sub?.stats) : [];
 
     // 明细区的第二行（2026-11-25）：只放「状态句子之外的补充信息」。
@@ -1007,13 +1031,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                     ))}
                     {!runningNow && (
                         <Button size="small" type="primary" loading={starting}
-                                icon={<RetweetOutlined />}
-                                onClick={() => (restartMode ? confirmModal({
-                                    title: '重新构建？',
-                                    content: '全部文档将重新解析，骨架与实例全部重新抽取。',
-                                    okText: '重新构建', cancelText: '取消',
-                                    onOk: () => start(true),
-                                }) : start(false))}>
+                                icon={<RetweetOutlined />} onClick={() => start()}>
                             {restartMode ? '重新构建' : '一键构建'}
                         </Button>
                     )}
@@ -1173,7 +1191,8 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                                             : (STATUS_ICON[shown] || STATUS_ICON.pending)}
                                     </span>
                                     <span className="pl-tl-label">{stageLabel(st)}</span>
-                                    <span className="pl-tl-state">{STAGE_STATUS_TEXT[shown] || '待开始'}</span>
+                                    <span className="pl-tl-state">{st.key === 'resolution' && unchecked && shown === 'done'
+                                        ? '部分完成' : STAGE_STATUS_TEXT[shown] || '待开始'}</span>
                                 </span>
                             </button>
                         );
@@ -1265,7 +1284,9 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                             const shown = activeStage.status === 'running'
                                 ? (stopping ? 'stopping' : (!runningNow ? 'cancelled' : 'running'))
                                 : activeStage.status;
-                            const pct = stagePercentOf(activeStage);
+                            const partial = activeStage.key === 'resolution' && unchecked > 0 && shown === 'done';
+                            const pct = activeStage.key === 'resolution' && unchecked > 0 ? Math.floor(100 * (fusionStats?.reviewed ?? 0) / Math.max(1, fusionStats?.groups ?? 0))
+                                : stagePercentOf(activeStage);
                             const live = stageDuration(activeStage);
                             const stageDetail = detailMessage(activeStage, shown);
                             // 子步骤只用后端数据（2026-11-16 用户要求前端不写死）：
@@ -1282,11 +1303,11 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                             const runStepIdx = visibleSteps.findIndex((s) => s.state === 'running');
                             const runStep = runStepIdx >= 0 ? visibleSteps[runStepIdx] : null;
                             const doneStepCount = visibleSteps.filter((s) => s.state === 'done').length;
-                            const ringColor = shown === 'failed' ? '#B42318'
+                            const ringColor = partial ? '#B8790F' : shown === 'failed' ? '#B42318'
                                 : shown === 'done' ? '#1B87AD'
                                     : (shown === 'cancelled' || shown === 'stopping') ? '#B8790F'
                                         : shown === 'running' ? '#5B8DEF' : '#C2C7CF';
-                            const ringLabel = STAGE_STATUS_TEXT[shown] || '—';
+                            const ringLabel = partial ? '部分完成' : STAGE_STATUS_TEXT[shown] || '—';
                             return (
                                 <>
                                     {/* 临时查看与实时进度不一致时给出说明：这只是看一眼，
@@ -1311,7 +1332,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                                         </span>
                                         <Tag style={{ ...STATUS_TAG_STYLE[shown], marginInlineEnd: 0 }}
                                              className="!text-[11.5px]">
-                                            {STAGE_STATUS_TEXT[shown] || '待开始'}
+                                            {partial ? '部分完成' : STAGE_STATUS_TEXT[shown] || '待开始'}
                                         </Tag>
                                         <span className="ml-auto flex items-center gap-2 whitespace-nowrap text-[11.5px] text-[#A3ADC2]">
                                             {/* 构建已结束（或正处于阶段切换的间隙）时，顶部没有那条
@@ -1395,7 +1416,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                                                     )
                                                 ) : (
                                                     <span className="text-[#A3ADC2]">
-                                                        {shown === 'done' ? '本阶段已完成'
+                                                        {partial ? '身份核对覆盖率' : shown === 'done' ? '本阶段已完成'
                                                             : shown === 'skipped' ? '本档位跳过该阶段'
                                                                 : shown === 'failed' ? '阶段失败'
                                                                     : shown === 'cancelled' ? '已中止'
@@ -1428,7 +1449,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                                                 </div>
                                             )}
 
-                                            {stageDetail && (
+                                            {stageDetail && !(shown === 'running' && activeKey === s?.stage && s?.sub?.stats?.phase === 'identity') && (
                                                 <div className="mt-1.5 flex items-start gap-1.5 text-[11.5px]"
                                                      style={{ color: shown === 'running' ? '#2A57C6'
                                                          : shown === 'failed' ? '#B42318'
@@ -1444,20 +1465,55 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                             );
                         })()
                     )}
+                    {activeStage?.owl_check && (
+                        <div className="mt-3 rounded-lg bg-indigo-50/60 px-3 py-2 text-xs leading-6 text-slate-700">
+                            <strong>公理约束与一致性校验</strong>
+                            {activeStage.owl_check.skipped || activeStage.owl_check.incomplete
+                                ? <span className="ml-2 text-amber-700">部分校验未完成</span>
+                                : <span className="ml-2">高风险检查 {activeStage.owl_check.checked ?? 0} 条 · 拦截 {activeStage.owl_check.rejected ?? 0} 条</span>}
+                            {activeStage.owl_check.seconds != null && <span className="ml-2">
+                                全图推理 {activeStage.owl_check.closures ?? 0} 次 · 复用 {activeStage.owl_check.cache_hits ?? 0} 次 · {activeStage.owl_check.seconds} 秒
+                            </span>}
+                        </div>
+                    )}
+                    {activeStage?.report_write && (
+                        <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700" role="status">
+                            {activeStage.report_write.state === 'running' ? '正在生成并保存构建报告…'
+                                : activeStage.report_write.state === 'failed' ? '本轮报告未保存，查看时请核对生成时间'
+                                : `构建报告已保存 · ${activeStage.report_write.seconds} 秒`}
+                        </div>
+                    )}
                     {activeStage?.same_type_predicates != null && (
                         <p className="mt-3 text-xs text-slate-600">同类对象间的关系类型 {activeStage.same_type_predicates} 种，实际关系以实例证据为准。</p>
                     )}
-                    {fusionStats && activeStage && ['instances', 'resolution', 'conflicts'].includes(activeStage.key) && (
-                        <section aria-label="实例抽取与身份判断" className="my-3 rounded-lg border border-indigo-100 bg-indigo-50/50 p-3">
-                            <strong className="text-sm text-slate-800">实例抽取与身份判断</strong>
+                    {fusionStats && activeStage && activeStage.key === 'resolution' && (
+                        <section aria-label="实体身份核对" className="my-3 rounded-lg border border-indigo-100 bg-indigo-50/50 p-3">
+                            <strong className="text-sm text-slate-800">实体身份核对</strong>
                             <div className="mt-2 flex flex-wrap gap-3 text-xs text-slate-700">
-                                <span>候选 {fusionStats.groups} 组</span>
+                                {fusionStats.delta && <div className="w-full space-y-2">
+                                    <div>融合与校验 {fusionStats.fusion_seconds} 秒 · 数据保存 {fusionStats.write_seconds} 秒
+                                        {fusionStats.arrays_reused && ' · 已复用原图节点和连线'}</div>
+                                    <div className="grid grid-cols-5 gap-y-1 rounded-lg bg-white p-2 text-right tabular-nums">
+                                        <span className="text-left">增量保存</span><span>保留</span><span>新增</span><span>更新</span><span>移除</span>
+                                        {Object.entries(fusionStats.delta).map(([key, row]) => (
+                                            <React.Fragment key={key}>
+                                                <span className="text-left">{key === 'entities' ? '实体' : key === 'relations' ? '关系' : '证据'}</span>
+                                                <span>{row.reused.toLocaleString()}</span><span>{row.inserted.toLocaleString()}</span>
+                                                <span>{row.updated.toLocaleString()}</span><span>{row.deleted.toLocaleString()}</span>
+                                            </React.Fragment>
+                                        ))}
+                                    </div>
+                                </div>}
+                                <span>已核对 {fusionStats.reviewed ?? (fusionStats.groups - unchecked)}/{fusionStats.groups} 组</span>
                                 {fusionStats.model_decisions != null && (
                                     <span className="font-medium text-blue-700">大模型已判断 {fusionStats.model_decisions} 组</span>
                                 )}
                                 <span>已合并 {fusionStats.merged_groups} 组</span>
-                                <span>不同对象 {fusionStats.different} 组</span><span>暂不合并 {fusionStats.pending} 组</span>
-                                <span>缺少证据 {fusionStats.missing_evidence} 条</span>
+                                <span>不同对象 {fusionStats.different} 组</span>
+                                <span>暂不合并 {Math.max(0, fusionStats.pending - unchecked)} 组</span>
+                                {unchecked > 0 && <span className="font-medium text-amber-700">未核对 {unchecked} 组</span>}
+                                {fusionStats.missing_evidence > 0 && <span>缺少证据 {fusionStats.missing_evidence} 条</span>}
+                                {unchecked > 0 && <span className="w-full text-amber-700">{fusionStats.stop_reason || '本轮未覆盖所有候选'}。未核对的记录保留独立。</span>}
                             </div>
                         </section>
                     )}
@@ -1496,7 +1552,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                         ? {
                             icon: <RetweetOutlined />,
                             title: '没有进行中的构建',
-                            hint: '点右上角「重新构建」，按现有文档重新解析、重新抽取。',
+                            hint: '点击「重新构建」，系统会自动复用有效结果。',
                         }
                         : {
                             icon: <NodeIndexOutlined />,
@@ -1538,7 +1594,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
             )}
             {s?.status === 'cancelled' && (
                 <InlineNotice tone="warning" className="mt-2">
-                    构建已停止，点击「重新构建」将全部重新解析与抽取
+                    构建已停止。再次构建时将自动复用有效结果。
                 </InlineNotice>
             )}
             {/* 待构建（定时）：把"什么时候开始"和"取消"放在一起（2026-11-16） */}

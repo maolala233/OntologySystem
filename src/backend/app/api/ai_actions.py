@@ -442,17 +442,26 @@ def build_step_details(project_id: int, stage: str, step: str,
     )
 
     require_project_role(project_id, "viewer", current_user, db)
-    proj = db.query(Project).filter(Project.id == project_id).first()
-    if proj is None:
+    if stage == "schema" and step == "extract":
+        # 只读框架，避免为类与关系详情传输整个实例图。
+        row = db.query(Project.graph_data["schema"]).filter(Project.id == project_id).first()
+    else:
+        row = db.query(Project).filter(Project.id == project_id).first()
+    if row is None:
         from fastapi import HTTPException
 
         raise HTTPException(status_code=404, detail="项目不存在")
-    gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-    schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+    if stage == "schema" and step == "extract":
+        schema = row[0] if isinstance(row[0], dict) else {}
+        cutoff = None
+    else:
+        proj = row
+        gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
+        schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+        cutoff = _build_started_at(proj)
     title = "明细"
     items: list[dict] = []
     total = 0
-    cutoff = _build_started_at(proj)
 
     def push(t: str, d: str = "", *, badge: str | None = None,
              table: dict | None = None, section: str | None = None):
@@ -940,31 +949,41 @@ def build_step_details(project_id: int, stage: str, step: str,
         approved = [r for r in rows if r.status in ("approved", "edited")]
         rejected = [r for r in rows if r.status == "rejected"]
         axioms = list_axioms(proj)
-        total = len(approved) + len(rejected)
-        title = (f"本轮公理规则检查结果（当前共 {len(axioms)} 条生效）"
-                 if axioms else "本轮公理规则检查结果")
+        pending = [r for r in rows if r.status in ("pending", "claimed")]
+        total = len(approved) + len(rejected) + len(pending)
+        title = (f"{'最近一次' if _reused else '本轮'}公理候选 {total} 条 · "
+                 f"待复核 {len(pending)} 条 · 已声明公理 {len(axioms)} 条")
+        for r in pending:
+            payload = r.payload or {}
+            kind = _kind_cn.get(payload.get("kind"), "规则")
+            evidence = payload.get("evidence") or {}
+            detail = evidence.get("llm_reason") if isinstance(evidence, dict) else ""
+            push(payload.get("summary") or kind,
+                 f"{kind}。{str(detail or '')[:300]} 当前仅为候选，需确认适用范围并批准后才能生效。",
+                 badge="复核中" if r.status == "claimed" else "待复核")
         for r in approved[:limit]:
             p = r.payload or {}
             kind = _kind_cn.get(str(p.get("kind") or ""), str(p.get("kind") or "公理"))
-            push(str(p.get("summary") or f"{kind}规则"), f"类型：{kind}",
-                 badge=("沿用上次" if _reused else "新增/调整"))
+            ev = p.get("evidence") or {}
+            ref = r.result_ref or {}
+            why = ref.get("rollback_reason") or ev.get("model_review") or ref.get("note") or ""
+            quote = ev.get("quote")
+            push(str(p.get("summary") or f"{kind}规则"),
+                 f"{kind} · {why}" + (f" 原文「{quote}」" if quote else ""),
+                 badge="已撤回" if ref.get("rolled_back") else "已跳过" if ref.get("auto_rule") == "axiom_skipped" else "模型确认" if ev.get("model_review") else "已采纳")
         for r in rejected[:max(0, limit - len(approved))]:
             p = r.payload or {}
             kind = _kind_cn.get(str(p.get("kind") or ""), str(p.get("kind") or "公理"))
             note = str((r.result_ref or {}).get("llm_reason")
                        or (r.result_ref or {}).get("note") or "证据不足，未采纳")
             push(str(p.get("summary") or f"{kind}规则"), note,
-                 badge=("沿用上次" if _reused else "未采纳"))
-    elif stage == "axioms" and step == "business_rules":
+                 badge="仅作观察" if (r.result_ref or {}).get("auto_rule") == "axiom_observe" else "未采纳")
+    elif stage == "axioms" and step == "data_rules":
         _data_rules = (db.query(DataRule)
                        .filter(DataRule.project_id == project_id)
                        .order_by(DataRule.id.desc()).all())
-        _q = db.query(OntologyRule).filter(OntologyRule.project_id == project_id)
-        rule_total = _q.count()
-        rules = (_q.order_by(OntologyRule.id.desc())
-                 .limit(max(0, limit - len(_data_rules))).all())
-        total = len(_data_rules) + rule_total
-        title = "数据规则校验结果"
+        total = len(_data_rules)
+        title = "列级数据规则校验结果"
         _type_cn = {"REQUIRED": "必填", "ENUM": "取值范围",
                     "RANGE": "数值范围", "FORMAT": "格式"}
         for r in _data_rules[:limit]:
@@ -973,10 +992,66 @@ def build_step_details(project_id: int, stage: str, step: str,
             push(f"{r.target_class or '数据表'} · {r.target_column}",
                  f"{_type_cn.get(str(r.rule_type), r.rule_type)}：{op.strip() + ' ' if op.strip() else ''}{val}",
                  badge="列级规则")
+    elif stage == "axioms" and step == "business_rules":
+        # 四通道统一发现审计 + 规则列表（含候选/隔离原因），旧构建回退到 ontology_rules。
         from app.services.rule_scope import rule_label
-        for r in rules[:max(0, limit - len(_data_rules))]:
+        audit = gd.get("reasoning_v2_discovery") if isinstance(gd.get("reasoning_v2_discovery"), dict) else {}
+        channels = audit.get("channels") if isinstance(audit.get("channels"), dict) else {}
+        _ch_cn = {"document_rules": "原文规则通道", "axioms": "公理通道",
+                  "structural_paths": "结构路径通道", "statistical_patterns": "统计规律通道"}
+        _status_cn = {"ok": "已执行", "no_result": "已执行无结果", "not_run": "未运行",
+                      "failed": "失败", "cached": "缓存命中"}
+        channel_items = 0
+        semantic = audit.get("semantic_review") or {}
+        if semantic:
+            push("模型复核原文条件", f"抽取 {semantic.get('scanned', 0)} 个原文片段，"
+                 f"模型选中 {semantic.get('selected', 0)} 条，成功转换 {semantic.get('compiled', 0)} 条。"
+                 "转换后还需通过证据校验和试算。", badge="部分未完成" if semantic.get("failed") or semantic.get("unavailable") else "已检查")
+            channel_items += 1
+        for key, ch in channels.items():
+            if not isinstance(ch, dict):
+                continue
+            rejected = ch.get("rejected") or []
+            reasons = "；".join(str(x.get("reason") if isinstance(x, dict) else x)
+                                for x in rejected[:4])
+            detail = (f"候选 {ch.get('candidates', 0)}，通过 {ch.get('accepted', 0)}，"
+                      f"去重 {ch.get('deduped', 0)}，拒绝 {len(rejected)}"
+                      + (f"；{ch.get('reason')}" if ch.get("reason") else "")
+                      + (f"；拒绝原因：{reasons}" if reasons else ""))
+            push(_ch_cn.get(key, key), detail,
+                 badge=_status_cn.get(str(ch.get("status")), str(ch.get("status") or "")),
+                 section="四通道发现")
+            channel_items += 1
+        for pat in (audit.get("patterns") or [])[:8]:
+            support = pat.get("support") or {}
+            chain = " → ".join(f"{s[0]}—{s[1]}→{s[2]}" for s in pat.get("path") or [] if len(s) == 3)
+            push(chain or "结构路径", f"{support.get('distinct_middles', 0)} 个中间实体支持，"
+                 f"主体 {support.get('distinct_subjects', 0)}，终点 {support.get('distinct_targets', 0)}；"
+                 f"{pat.get('semantics') or ''}", badge="结构候选", section="结构路径")
+            channel_items += 1
+        for lim in (audit.get("limits") or [])[:5]:
+            push("发现限制/缺损", str(lim), badge="需关注", section="缺损记录")
+            channel_items += 1
+        v2_rules = audit.get("rules") if isinstance(audit.get("rules"), list) else []
+        state_cn = {"active": "已启用", "candidate": "候选", "disabled": "已停用",
+                    "rejected": "已拒绝", "quarantined": "已隔离"}
+        for r in v2_rules[:max(0, limit - channel_items)]:
+            reason = r.get("reason") or ""
+            meta = r.get("meta") or {}
+            detail = (f"类型 {r.get('kind')} · 来源 {r.get('origin')} · "
+                      f"证据等级 {meta.get('evidence_level') or '未标注'}"
+                      + (f" · {reason}" if reason else ""))
+            push(str(r.get("name") or r.get("id")), detail,
+                 badge=state_cn.get(str(r.get("state")), str(r.get("state"))),
+                 section="统一规则")
+        _q = db.query(OntologyRule).filter(OntologyRule.project_id == project_id)
+        rules = _q.order_by(OntologyRule.id.desc()).limit(max(0, limit - channel_items - len(v2_rules))).all()
+        rule_total = _q.count()
+        total = channel_items + len(v2_rules) + rule_total
+        title = "业务规则生成结果（四通道统一发现）" if channels else "业务规则生成结果"
+        for r in rules:
             push(rule_label(r.name), f"若 {r.if_subject_class}—{r.if_predicate}→{r.if_object_class}"
-                                     f"，则 {r.then_predicate}", badge="业务规则")
+                                     f"，则 {r.then_predicate}", badge="旧版规则", section="兼容规则")
     elif stage == "adjudicate" and step == "cq_eval":
         ev = (db.query(CqEvaluation)
               .filter(CqEvaluation.project_id == project_id)

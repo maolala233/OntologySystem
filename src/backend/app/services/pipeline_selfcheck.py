@@ -294,7 +294,8 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
             _dead = [c for c in _cls0
                      if c.get("label") and c["label"] not in _inst_cls
                      and c["label"] not in _ref]
-            if _dead:
+            if _dead and apply_repairs and any(
+                    not c.get("isolated") or not c.get("zero_reference") for c in _dead):
                 # 2026-11-19 用户要求“构建结果与前端图谱不能丢类”：不再从
                 # TBox/画布删除零引用类，改为标记 isolated/zero_reference，
                 # 让它们继续在 schema、graph_data.nodes 中可见；前端可自行
@@ -321,7 +322,6 @@ def run_selfcheck_repair(project_id: int, db: Optional[Session] = None,
                             f"（{', '.join(sorted(_dead_labels)[:8])}…）")
         except Exception as e:
             logger.warning(f"[自检] 死类清理失败（跳过）: {e}")
-        proj = db.query(Project).filter(Project.id == project_id).first()
         if proj is None:
             return {"rounds": 0, "fixed": 0, "remaining": 0, "skipped": "project_not_found"}
         rounds = max(1, min(int(rounds or 1), MAX_ROUNDS_CAP))

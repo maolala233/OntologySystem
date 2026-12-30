@@ -37,9 +37,10 @@ export default function IdentityPanel({ report, nodes }: Props) {
                     </div>)}
             </div>
             <p className="my-3 text-xs leading-6 text-slate-600">
-                合并重复实例 {report.merged} 条 · 合并重复关系 {report.duplicate_edges} 条 · 复用 {report.reused} 批判断
+                合并重复实例 {report.merged} 条 · 合并重复关系 {report.duplicate_edges} 条
+                <br />已分析 {report.decisions.length} / {report.groups} 组 · 复用 {report.reused_groups ?? 0} 组 · 按模型身份规则匹配 {report.policy_groups ?? 0} 组
             </p>
-            {report.limited && <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-900">本次分析覆盖有限，未完成判断的记录保留原状。</p>}
+            {report.limited && <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-900">{report.stop_reason || '本次分析未全部完成'}，未处理 {Math.max(0, report.groups - report.decisions.length)} 组。未确认的记录保持独立。</p>}
             {!!Object.keys(report.policies).length && <details className="mb-4 text-sm">
                 <summary className="cursor-pointer">身份字段与作用域</summary>
                 {Object.entries(report.policies).map(([cls, policy]) => <div key={cls} className="mt-2 rounded-lg bg-slate-50 p-3 text-xs leading-6">
@@ -61,6 +62,8 @@ export default function IdentityPanel({ report, nodes }: Props) {
             {entries.slice((page - 1) * 10, page * 10).map(({ d, name, records }) =>
                 <article key={d.members.join('|')} className="border-b border-slate-100 py-4 text-sm [overflow-wrap:anywhere]">
                     <Tag color={d.canonical ? 'blue' : 'default'}>{d.canonical ? '已统一' : d.decision === 'DIFFERENT' ? '不同对象' : '保留待定'}</Tag>
+                    {d.reused && <Tag>复用已有判断</Tag>}
+                    {d.method === 'policy' && <Tag color="cyan">模型身份规则</Tag>}
                     <strong>{name}</strong>
                     <p className="my-2 leading-6 text-slate-600">{d.reason}</p>
                     {d.counterfactual && <p className="my-1 rounded-md bg-slate-50 px-2 py-1 text-xs leading-5 text-slate-600">{d.counterfactual}</p>}

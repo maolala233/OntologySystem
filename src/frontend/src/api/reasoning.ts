@@ -64,7 +64,12 @@ export interface RuleSuggestion {
 }
 
 /** 公理声明（O4 后扩展：规则与公理统一管理）。key 为编辑/删除锚点。 */
+export interface AxiomObservation { id: number; kind: string; summary: string; note: string }
+
 export interface DeclaredAxiom {
+    scope?: 'snapshot';
+    evidence?: { tier?: string; model_review?: string; sample_size?: number; quote?: string;
+        concept_context?: Record<string, { definition: string; boundary: string }> };
     key: string;
     kind: 'functional' | 'inverse_of' | 'disjoint_with' | 'subclass_of'
         | 'equivalent_classes' | 'cardinality' | 'transitive' | 'symmetric'
@@ -76,6 +81,23 @@ export interface DeclaredAxiom {
     value?: string | null;
     min?: number | null;
     max?: number | null;
+}
+
+export interface UnifiedRule {
+    id: string;
+    revision: number;
+    kind: string;
+    origin: string;
+    state: string;
+    name: string;
+    version: string;
+    when: string;
+    applicable_scope: string;
+    evidence: unknown[];
+    evidence_level: string;
+    reason: string;
+    executable: boolean;
+    fingerprint: string;
 }
 
 export interface AxiomBody {
@@ -125,11 +147,23 @@ export const reasoningApi = {
         return response.data;
     },
 
-    listAxioms: async (projectId: number): Promise<{
+    listUnifiedRules: async (projectId: number): Promise<{
+        items: UnifiedRule[]; digest: string; snapshot: string;
+        counts: Record<string, number>;
+    }> => {
+        const response = await apiClient.get(`/api/projects/${projectId}/reasoning/rules-v2`);
+        return response.data;
+    },
+    setUnifiedRuleState: async (projectId: number, ruleId: string, state: string, reason = ''): Promise<void> => {
+        await apiClient.put(`/api/projects/${projectId}/reasoning/rules-v2/${encodeURIComponent(ruleId)}/state`,
+            { state, reason });
+    },
+    listAxioms: async (projectId: number, page = 0): Promise<{
+        observations?: AxiomObservation[]; observation_total?: number;
         items: DeclaredAxiom[]; kinds: string[];
         class_labels: string[]; predicate_labels: string[];
     }> => {
-        const response = await apiClient.get(`/api/projects/${projectId}/reasoning/axioms`);
+        const response = await apiClient.get(`/api/projects/${projectId}/reasoning/axioms`, { params: { observation_page: page } });
         return response.data;
     },
     declareAxiom: async (projectId: number, body: AxiomBody): Promise<{ axiom_declared: string; edges_marked: number }> => {

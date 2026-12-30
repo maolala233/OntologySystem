@@ -48,7 +48,7 @@ export const documentsApi = {
             formData,
             {
                 headers: { 'Content-Type': 'multipart/form-data' },
-                // 后端单文件上限 200MB：上传不走 120s 默认超时
+                // 后端单文件上限 25MB：上传不走 120s 默认超时
                 timeout: 600_000,
             },
         );

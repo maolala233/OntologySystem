@@ -190,7 +190,8 @@ const ModelConfigsPage: React.FC = () => {
             ...row, api_key: '', scope: row.scope,
             chunk_size: p.chunk_size, chunk_overlap: p.chunk_overlap,
             request_interval: p.request_interval, parallelism: p.parallelism ?? 16,
-            llm_timeout: p.llm_timeout,
+            llm_timeout: p.llm_timeout ?? (row.purpose === "chat" ? 45 : 300),
+            qa_total_timeout: p.qa_total_timeout ?? null,
             disable_think: !!p.disable_think, streaming_enabled: !!p.streaming_enabled,
         });
         setProviderSel(row.provider);
@@ -221,11 +222,13 @@ const ModelConfigsPage: React.FC = () => {
             api_key: values.api_key || undefined,
             dims: values.purpose === 'embedding' ? values.dims : null,
             params: {
+                ...editing?.params,
                 chunk_size: values.chunk_size,
                 chunk_overlap: values.chunk_overlap,
                 request_interval: values.request_interval,
                 parallelism: values.parallelism,
                 llm_timeout: values.llm_timeout,
+                qa_total_timeout: values.qa_total_timeout ?? null,
                 disable_think: !!values.disable_think,
                 streaming_enabled: !!values.streaming_enabled,
             },
@@ -657,7 +660,7 @@ const ModelConfigsPage: React.FC = () => {
                                             <InputNumber min={0} max={50} style={{ width: '100%' }} />
                                         </Form.Item>
                                         <Form.Item name="parallelism" label="并行度" initialValue={16}
-                                                   tooltip="同时在途的切片抽取任务数（默认 16）：后端按滑动窗口调度，完成一个立即补一个。远端模型服务限速严格时可调小">
+                                                   tooltip="切片抽取、身份分析、实体复核、公理复核和规则发现的并行上限。实际并行量受平台全局限额、请求间隔、可独立处理的批次数影响。">
                                             <InputNumber min={1} max={64} style={{ width: '100%' }} />
                                         </Form.Item>
                                         <Form.Item name="request_interval" label="请求间隔(s)" initialValue={2}
@@ -667,9 +670,16 @@ const ModelConfigsPage: React.FC = () => {
                                     </div>
                                 )}
                                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                                    <Form.Item name="llm_timeout" label="超时(s)" initialValue={300}>
-                                        <InputNumber min={30} max={1800} style={{ width: '100%' }} />
+                                    <Form.Item name="llm_timeout" label="单次模型调用超时（秒）" initialValue={300}
+                                               tooltip="只对当前配置生效。智能体每次规划和作答均使用此上限，同时受整次问答剩余时间限制。">
+                                        <InputNumber precision={0} min={1} max={1800} style={{ width: '100%' }} />
                                     </Form.Item>
+                                    {(isChat || isExtract) && (
+                                        <Form.Item name="qa_total_timeout" label="智能体整次问答上限（秒）"
+                                            tooltip="留空按问题复杂度和模型超时自动分配。手动填写会限制所有规划、工具和作答的累计时间，并预留作答时间。">
+                                            <InputNumber precision={0} min={1} max={7200} placeholder="自动分配" style={{ width: '100%' }} />
+                                        </Form.Item>
+                                    )}
                                     <Form.Item name="disable_think" label="关闭思考" valuePropName="checked"
                                                tooltip="开启后抽取/QA 调用该模型时禁用思考模式（方舟 GLM 等模型关思考可显著提速、避免空回复）">
                                         <Switch />

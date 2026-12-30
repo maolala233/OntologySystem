@@ -198,6 +198,7 @@ def build_legacy_llm_config(db: Session, project_id: Optional[int] = None) -> di
         "chunk_size": params.get("chunk_size", 2000),
         "chunk_overlap": params.get("chunk_overlap", 15),
         "request_interval": params.get("request_interval", 2),
+        "parallelism": params.get("parallelism", 16),
         "llm_timeout": params.get("llm_timeout", 300),
         "max_retries": params.get("max_retries", 2),
         "disable_think": params.get("disable_think", False),

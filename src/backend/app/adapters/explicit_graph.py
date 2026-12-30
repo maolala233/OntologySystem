@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from bisect import bisect_right
@@ -39,36 +38,102 @@ def _members(raw, key, values):
     raise ValueError("无法定位原始数组")
 
 
-def _read_record(parts, *, layered=False):
-    meta = parts[0]["meta"]
-    offset = meta["fragment_start"]
-    starts = []
-    cursor = offset
+def _recover_prefix(parts):
+    """Join overlapping windows and decode complete members only, stopping at first error."""
+    parts = sorted(parts, key=lambda p: p["meta"]["fragment_start"])
+    start = parts[0]["meta"]["record_start"]
+    cursor = start
+    fragments = []
+    tail = ""
     for part in parts:
-        if part["meta"]["fragment_start"] != cursor:
-            raise ValueError("片段不连续")
-        starts.append(cursor)
-        cursor += len(part["text"])
-    if cursor != meta["record_end"]:
-        raise ValueError("缺少记录尾部")
-    if offset > meta["record_start"]:
-        raise ValueError("缺少记录开头")
-    start = meta["json_start"]
-    raw = "".join(p["text"] for p in parts)[start - offset : meta["json_end"] - offset]
-    obj = json.loads(raw)
-    keys = graph_keys(obj)
-    if not keys:
-        raise ValueError("缺少图数据")
-    nk, ek = keys
-    nodes, edges = obj[nk], obj[ek]
-    stats = obj.get("stats")
-    if isinstance(stats, dict):
-        if stats.get("nodeCount", len(nodes)) != len(nodes) or stats.get("edgeCount", len(edges)) != len(edges):
-            raise ValueError("节点或边数量与源统计不符")
-    if not nodes or not all(isinstance(i, dict) for i in (*nodes, *edges)):
-        raise ValueError("节点或边的结构不完整")
+        at = part["meta"]["fragment_start"]
+        overlap = cursor - at
+        text = part["text"]
+        if at < start:
+            text, overlap = text[start-at:], cursor-start
+        if overlap > len(text):
+            if overlap > len(tail) or tail[len(tail)-overlap:len(tail)-overlap+len(text)] != text:
+                break
+            continue
+        if overlap < 0 or (overlap and not tail.endswith(text[:overlap])):
+            break
+        fragments.append(text[overlap:])
+        cursor += len(text) - overlap
+        tail = text
+        if cursor-start >= 8_000_000:
+            break
+    row = "".join(fragments)
+    match = re.search(r'(?:^|\|)\s*(?P<graph>\{\s*"(?P<nodes>nodes|vertices|entities)"\s*:\s*\[)', row)
+    if not match:
+        raise ValueError("缺少可定位的节点数组")
+    decoder = json.JSONDecoder()
+    pos = match.end()
+    nodes, edges = [], []
+    spans = [[], []]
+    for phase, members in enumerate((nodes, edges)):
+        while pos < len(row) and len(members) < 50000:
+            pos = re.compile(r"\s*").match(row, pos).end()
+            if row[pos:pos+1] != "{":
+                break
+            try:
+                value, end = decoder.raw_decode(row, pos)
+            except (ValueError, RecursionError):
+                break
+            if not isinstance(value, dict):
+                break
+            members.append(value)
+            spans[phase].append((pos, end))
+            pos = re.compile(r"\s*").match(row, end).end()
+            if row[pos:pos+1] != ",":
+                break
+            pos += 1
+        if phase == 0:
+            boundary = re.compile(r'\]\s*,\s*"(?:edges|links|relationships)"\s*:\s*\[').match(row, pos)
+            if not boundary:
+                break
+            pos = boundary.end()
+    if not nodes:
+        raise ValueError("没有可验证的完整节点")
+    return row, start, nodes, edges, spans
+
+
+def _read_record(parts, *, layered=False, locators=True):
+    meta = parts[0]["meta"]
+    partial = meta["record_format"] == "incomplete"
+    parts = sorted(parts, key=lambda p: p["meta"]["fragment_start"])
+    starts = [part["meta"]["fragment_start"] for part in parts]
+    if partial:
+        raw, start, nodes, edges, (node_spans, edge_spans) = _recover_prefix(parts)
+    else:
+        offset = cursor = starts[0]
+        for part in parts:
+            if part["meta"]["fragment_start"] != cursor:
+                raise ValueError("片段不连续")
+            cursor += len(part["text"])
+        if cursor != meta["record_end"] or offset > meta["record_start"]:
+            raise ValueError("记录片段缺失")
+        start = meta["json_start"]
+        raw = "".join(p["text"] for p in parts)[start - offset : meta["json_end"] - offset]
+        obj = json.loads(raw)
+        keys = graph_keys(obj)
+        if not keys:
+            raise ValueError("缺少图数据")
+        nk, ek = keys
+        nodes, edges = obj[nk], obj[ek]
+        stats = obj.get("stats")
+        if isinstance(stats, dict):
+            if stats.get("nodeCount", len(nodes)) != len(nodes) or stats.get("edgeCount", len(edges)) != len(edges):
+                raise ValueError("节点或边数量与源统计不符")
+        if not nodes or not all(isinstance(i, dict) for i in (*nodes, *edges)):
+            raise ValueError("节点或边的结构不完整")
+        if locators:
+            node_spans, edge_spans = _members(raw, nk, nodes), _members(raw, ek, edges)
+        else:
+            node_spans,edge_spans=range(len(nodes)),range(len(edges))
 
     def anchor(span):
+        if not locators:
+            return None
         a, b = span
         idx = bisect_right(starts, start + a) - 1
         part = parts[idx]
@@ -76,12 +141,17 @@ def _read_record(parts, *, layered=False):
         return dict(
             chunk_index=part["index"],
             evidence=raw[a:stop],
-            locator={"kind": "json", "start": start + a, "end": start + b},
+            locator={"kind": "json", "start": start + a, "end": start + b, **({"recovered": True} if partial else {})},
         )
 
     vertices = {}
-    for item, span in zip(nodes, _members(raw, nk, nodes)):
+    ambiguous = set()
+    for item, span in zip(nodes, node_spans):
         uid = _field(item, "id", "key", "name")
+        if partial and (not uid or uid in vertices or uid in ambiguous):
+            ambiguous.add(uid)
+            vertices.pop(uid, None)
+            continue
         if not uid or uid in vertices:
             raise ValueError("节点标识缺失或重复")
         # In layered graphs "type" can be the platform shared by an entire
@@ -95,10 +165,14 @@ def _read_record(parts, *, layered=False):
         name = _field(item, "name", "label", default=uid)
         vertices[uid] = (cls, name, item, anchor(span))
     links = []
-    for edge, span in zip(edges, _members(raw, ek, edges)):
+    if not vertices:
+        raise ValueError("无唯一可定位的节点")
+    for edge, span in zip(edges, edge_spans):
         src = _field(edge, "from", "source", "subject", "source_name")
         dst = _field(edge, "to", "target", "object", "target_name")
         if src not in vertices or dst not in vertices:
+            if partial:
+                continue
             raise ValueError("存在未定义的边端点")
         pred = _field(edge, "predicate", "relation", "type", "label", default="连接")
         if layered and pred == "连接" and not _field(edge, "predicate", "relation", "type", "label"):
@@ -125,10 +199,12 @@ class ExplicitGraphs:
     handled: set = field(default_factory=set)
     warnings: list = field(default_factory=list)
     labels: set = field(default_factory=set)
+    label_counts: dict = field(default_factory=dict)
     node_count: int = 0
     edge_count: int = 0
     records: int = 0
     duplicates: int = 0
+    recovered: list = field(default_factory=list)
 
     def consume(self, chunks, *, tbox=None, cancel=None):
         from app.adapters.extraction import ExtractedEntity, ExtractedRelation
@@ -143,8 +219,6 @@ class ExplicitGraphs:
                 cancel()
             meta = parts[0]["meta"]
             try:
-                if meta["record_format"] == "incomplete":
-                    raise ValueError("源数据不完整")
                 nodes, links = _read_record(parts, layered=tbox is None or tbox.get("layered_graph", False))
             except (ValueError, RecursionError) as exc:
                 self.warnings.append(f"{doc} 字符 {offset}，跳过图记录：{exc}")
@@ -164,7 +238,12 @@ class ExplicitGraphs:
                     for src, p, dst, *_ in links
                 )
             ):
+                if meta["record_format"] == "incomplete":
+                    self.handled.update(p["index"] for p in parts)
+                    self.warnings.append(f"{doc} 字符 {offset}，残缺记录的已恢复片段与当前本体定义冲突，已跳过")
                 continue
+            if meta["record_format"] == "incomplete":
+                self.recovered.append(dict(document_id=doc_id, offset=offset, nodes=len(nodes), edges=len(links)))
             self.records += 1
             self.node_count += len(nodes)
             self.handled.update(p["index"] for p in parts)
@@ -195,12 +274,15 @@ class ExplicitGraphs:
                 # 画布按标签连边。同名实体、不同记录复用局部 ID 均不能串边。
                 label = name[:250]
                 if label.casefold() in self.labels:
-                    qualifier = next(iter(context.values()), uid)
-                    label = f"{name[:145]} [{qualifier[:96]}]"
-                if label.casefold() in self.labels:
-                    scope = json.dumps([doc_id, doc, offset, uid], ensure_ascii=False)
-                    key = hashlib.sha256(scope.encode()).hexdigest()[:12]
-                    label = f"{name[:235]} [{key}]"
+                    qualifier = next((str(v).strip() for v in context.values()
+                                      if isinstance(v, (str, int)) and str(v).strip()), str(uid))
+                    base = f"{name[:140]} [{qualifier[:85]}]"
+                    label = base
+                    n = self.label_counts.get(base.casefold(), 1)
+                    while label.casefold() in self.labels:
+                        n += 1
+                        label = f"{base} · 记录 {n}"
+                    self.label_counts[base.casefold()] = n
                 self.labels.add(label.casefold())
                 labels[uid] = label
                 self.entities.append(
@@ -285,7 +367,7 @@ class ExplicitGraphs:
     def stats(self):
         return {
             "records": self.records,
-            "invalid": len(self.warnings),
+            "invalid": len(self.warnings), "recovered": self.recovered[:20],
             "duplicates": self.duplicates,
             "nodes": self.node_count,
             "edges": self.edge_count,

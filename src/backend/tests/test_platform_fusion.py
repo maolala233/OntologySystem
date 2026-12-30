@@ -171,10 +171,8 @@ def test_reupload_reanchors_incremental_schema_to_new_document():
     assert diff["removal_candidates"] == []
 
 
-def test_answer_missing_heuristic_ignores_other_resources_negative():
-    from app.services.graph_agent import _MISSING
+def test_answer_status_no_longer_uses_missing_keyword_heuristic():
+    """R5：生成状态由真实执行结果决定，不再按答案中的“未说明/未找到”等关键词判定 partial。"""
+    from app.services import graph_agent
 
-    assert _MISSING.search("未找到岗位和系统。")
-    assert _MISSING.search("无法确认该系统的宿主机。")
-    assert not _MISSING.search("未发现其他类型的共同资源，共同资源为两台交换机。")
-    assert not _MISSING.search("未发现额外共同设备。")
+    assert not hasattr(graph_agent, "_MISSING")

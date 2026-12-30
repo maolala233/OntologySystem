@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from contextvars import ContextVar
 import time
 from typing import Any, Optional
 
@@ -143,6 +144,9 @@ def _review_standalone(task_id, stats, baseline, model_config_id=None):
     set_task_progress(task_id, "extracting", 99, "模型正在复核本轮结果", stats, queue="extract")
     stats["adjudication"] = run_auto_adjudication(
         stats["project_id"], level="llm", min_review_id=baseline,
+        reconfirmed_axiom_ids=stats.get("reconfirmed_axiom_ids"),
+        reconfirmed_merge_ids=stats.get("reconfirmed_merge_ids"),
+        build_task_id=task_id if "reconfirmed_axiom_ids" in stats else None,
         include_high=True, model_config_id=model_config_id)
 
 
@@ -398,7 +402,7 @@ def run_schema_extraction(self, project_id: int,
                     {"phase": "stitch", "stitch_segment": si,
                      "stitch_segments": segs, **(extra or {})})
 
-            result = extract_schema(ordinary, base_uri=f"urn:onto:{project_id}",
+            result = extract_schema(ordinary, project_id=project_id, base_uri=f"urn:onto:{project_id}",
                                     request_interval=request_interval,
                                     progress_cb=_progress, cancel_cb=_cancel_check,
                                     guidance=guidance,
@@ -611,6 +615,7 @@ def run_schema_extraction(self, project_id: int,
                 except Exception as _carry_err:  # noqa: BLE001 —— 保留失败不阻断抽取
                     from app.core.logging import logger
                     logger.warning(f"[extract] 保留公理失败 project={project_id}: {_carry_err}")
+            gd.pop("raw_extraction", None)
             gd["schema"] = _new_schema
             proj.graph_data = gd
             db.info["require_graph_rows"] = True
@@ -871,6 +876,7 @@ def run_instance_extraction(self, project_id: int,
     try:
         db = SessionLocal()
         try:
+            raw_sources = _source_versions(db, project_id)
             rows = _load_chunks(db, project_id, document_ids)
             if not rows:
                 finish_task_progress(task_id, "failed", "项目没有可用的已解析切片",
@@ -984,13 +990,13 @@ def run_instance_extraction(self, project_id: int,
 
             questions = repair_questions(db, project_id) if prose(ordinary) else []
             result = extract_instances(
-                ordinary, tbox, base_uri=f"urn:onto:{project_id}",
+                ordinary, tbox, project_id=project_id, base_uri=f"urn:onto:{project_id}",
                 strict_gate=strict_gate, promote_policy=promote_policy,
                 request_interval=request_interval,
                 progress_cb=_progress, cancel_cb=_cancel_check,
                 phase_cb=_phase_progress,
                 model_config_id=model_config_id,
-                coref_enabled=bool(app_settings.COREF_ENABLED),
+                coref_enabled=False,  # 原文指代随抽取处理，简称与身份仅在同义收敛判断
                 pattern_enabled=bool(app_settings.PATTERN_LAYER_ENABLED),
                 structure_maps=_maps_pre, questions=questions)
 
@@ -1073,7 +1079,7 @@ def run_instance_extraction(self, project_id: int,
                         _doc = chunks[idx].get("doc") if 0 <= idx < len(chunks) else ""
                         _r = extract_instances(
                             [{"index": idx, "text": chunk_text, "doc": _doc}], tbox,
-                            base_uri=f"urn:onto:{project_id}", strict_gate=strict_gate,
+                            project_id=project_id, base_uri=f"urn:onto:{project_id}", strict_gate=strict_gate,
                             promote_policy=promote_policy,
                             model_config_id=model_config_id)
                         return ([e.model_dump() for e in _r.entities]
@@ -1164,7 +1170,7 @@ def run_instance_extraction(self, project_id: int,
             # ABox 节点/边并入画布（幂等：实例节点全量替换，类节点保留）
             # 落库前把最终统计补进进度键：抽取小步（80%）和整理归属小步（85%）
             # 到这里就都完成了，灰色结论可以直接展示（2026-12-07）
-            _report("writing", 85, "写入画布与行表",
+            _report("extracting", 85, "整理抽取结果与来源",
                     {"instances": len(result.entities),
                      "relations": len(result.relations),
                      "expansion": expansion_stats})
@@ -1172,20 +1178,6 @@ def run_instance_extraction(self, project_id: int,
             edge_stats = {}
             inst_edges = _build_instance_edges(result.relations, by_label, chunks,
                                                 [r[0] for r in rows], stats=edge_stats)
-            from app.core.logging import logger
-            from app.services.identity_discovery import discover, project_fusion
-
-            _report("extracting", 88, "正在分析跨来源身份及有向关系…", {"phase": "identity"})
-
-            try:
-                discovery = discover(db, project_id, model_config_id, inst_nodes, inst_edges,
-                                     source_schema, gd.get("identity_discovery") or {}, _cancel_check)
-            except _TaskCancelled:
-                raise
-            except Exception as exc:
-                db.rollback()
-                logger.warning("身份分析未完成 %s", type(exc).__name__)
-                discovery = dict(groups=0, calls=0, reused=0, decisions=[], paths=[], policies={}, limited=True)
             _cancel_check()
             proj = db.query(Project).filter(Project.id == project_id).first()
             if proj is None:
@@ -1219,71 +1211,40 @@ def run_instance_extraction(self, project_id: int,
             # steward 优先：人工编辑/新增的实例与关系、已批准的合并决策不因重抽丢失
             inst_nodes, inst_edges = _preserve_human_decisions(
                 db, project_id, old_nodes, all_old_edges, inst_nodes, inst_edges,
-                by_label, label_ids, class_nodes)
-            from app.adapters.shared_paths import identity_snapshot
-
-            inst_nodes, inst_edges = project_fusion(inst_nodes, inst_edges, discovery)
-            _report("extracting", 92, f"统一重复实例 {discovery['merged']} 条，整理关系与来源…",
-                    {"phase": "identity", "identity_merged": discovery["merged"]})
-            label_ids = {(n["data"]["label"], n["data"]["class_label"]): n["id"] for n in inst_nodes
-                         if n.get("data", {}).get("class_label")}
-            gd["identity_discovery"] = discovery
-            summary = {k: discovery.get(k, 0) for k in ("groups", "calls", "reused", "merged", "duplicate_edges")}
-            summary["pending"] = discovery["groups"] - sum(
-                bool(d.get("canonical")) or d["decision"] == "DIFFERENT" for d in discovery["decisions"])
-            summary["merged_groups"] = sum(bool(d.get("canonical")) for d in discovery["decisions"])
-            summary["model_decisions"] = sum(bool((d.get("evidence") or {}).get("model_verdict"))
-                                             for d in discovery["decisions"])
-            summary["different"] = sum(d["decision"] == "DIFFERENT" for d in discovery["decisions"])
-            summary["paths"] = len(discovery["paths"])
-            summary["limited"] = bool(discovery.get("limited"))
-            gd["identity_candidates"] = identity_snapshot(inst_nodes)
-            gd["narrative_stats"] = {**(result.narrative_stats or {}), "fusion": summary,
-                                     "identity_groups": len(gd["identity_candidates"]["groups"])}
-            gd["nodes"] = class_nodes + inst_nodes
-            gd["edges"] = old_edges + inst_edges + _build_type_edges(label_ids, class_nodes)
+                by_label, label_ids, class_nodes, restore_merges=False)
+            from uuid import uuid4
+            raw_key = "原始抽取-" + uuid4().hex
+            gd.pop("identity_candidates", None)
+            gd.pop("identity_discovery", None)
             if isinstance(source_schema, dict):
-                gd["schema"] = source_schema  # 收敛后的 TBox（含 collapsed_classes 留痕）
-            from app.services.fact_audit import project_audit
-            from app.services.axiom_store import retire_conflicting_estimates
-            retired = retire_conflicting_estimates(gd)
-            gd["fact_audit"] = project_audit(db, project_id, gd)
-            gd["retired_estimates"] = retired
-            gd["fact_audit"]["missing_endpoints"] += edge_stats["missing_endpoints"]
-            _compact_graph_payload(gd)
-            try:
-                import json as _json
-                from app.core.logging import logger as _glog
-                _dumps = lambda v: _json.dumps(v, ensure_ascii=False, default=str)
-                _sizes = {}
-                for k, v in gd.items():
-                    try:
-                        _sizes[k] = len(_dumps(v))
-                    except Exception as exc:  # noqa: BLE001
-                        _sizes[k] = -1
-                _big_n = max((len(_dumps(n)) for n in gd.get("nodes") or []), default=0)
-                _big_e = max((len(_dumps(e)) for e in gd.get("edges") or []), default=0)
-                _big_n_key = {}
-                if gd.get("nodes"):
-                    _n0 = max(gd["nodes"], key=lambda n: len(_dumps(n)))
-                    _big_n_key = {k: len(_dumps(v)) for k, v in ((_n0.get("data") or {})).items()}
-                _big_e_key = {}
-                if gd.get("edges"):
-                    _e0 = max(gd["edges"], key=lambda e: len(_dumps(e)))
-                    _big_e_key = {k: len(_dumps(v)) for k, v in ((_e0.get("data") or {})).items()}
-                _glog.info("[graph-size] project=%s total_chars=%d nodes_chars=%d edges_chars=%d "
-                            "max_node=%d max_edge=%d keys=%s nkeys=%s ekeys=%s",
-                            project_id, sum(v for v in _sizes.values() if v > 0),
-                            _sizes.get("nodes", 0), _sizes.get("edges", 0),
-                            _big_n, _big_e,
-                            {k: v for k, v in sorted(_sizes.items(), key=lambda kv: -kv[1])[:8]},
-                            _big_n_key, _big_e_key)
-            except Exception as exc:  # noqa: BLE001
+                gd["schema"] = source_schema
+            signature = None
+            if strict_gate and promote_policy == "review" and schema_version_no is None:
                 try:
-                    from app.core.logging import logger as _glog2
-                    _glog2.warning("[graph-size] log failed: %r", exc)
-                except Exception:
-                    pass
+                    signature = _extraction_signature(db, proj, gd, model_config_id)
+                except Exception as exc:
+                    from app.core.logging import logger
+                    logger.warning("抽取复用标识未生成 project=%s reason=%s", project_id, type(exc).__name__)
+            gd["raw_extraction"] = {
+                "signature": signature,
+                "key": raw_key, "sources": raw_sources, "partial": bool(document_ids),
+                "missing": edge_stats.get("missing_endpoints", 0),
+                "missing_evidence": result.missing_evidence_count,
+                "failed_chunks": result.failed_chunks,
+                "recovered": graphs.recovered[:50], "recovered_count": len(graphs.recovered),
+                "state": "raw",
+                "approved": [[*key, *target] for key, target in _prior_merge_map(db, project_id).items()],
+            }
+            gd["narrative_stats"] = dict(result.narrative_stats or {})
+            gd["nodes"] = class_nodes + inst_nodes
+            gd["edges"] = old_edges + inst_edges + _build_type_edges(
+                {(n["id"], n["data"]["class_label"]): n["id"] for n in inst_nodes
+                 if (n.get("data") or {}).get("class_label")}, class_nodes)
+            gd.pop("fact_audit", None)
+            gd.pop("retired_estimates", None)
+            _compact_graph_payload(gd)
+            _cancel_check()
+            _report("writing", 97, "保存原始实体、关系和来源快照…", {"phase": "write"})
             proj.graph_data = gd
             db.info["require_graph_rows"] = True
             flag_modified(proj, "graph_data")
@@ -1294,7 +1255,9 @@ def run_instance_extraction(self, project_id: int,
                 existing_classes=list((tbox.get("classes") or {}).keys()),
                 existing_predicates=list((tbox.get("object_properties") or {}).keys()))
             db.commit()  # 触发 graph-rows 监听器 → entities/relations 双写
-            version_no = _auto_version(db, project_id, "full", "实例抽取")
+            version_no = _auto_version(db, project_id, "full", raw_key)
+            if version_no is None:
+                result.warnings.append("原始版本快照保存失败，融合后无法从快照重跑")
 
             # O3-B13/B12 收尾钩子（全部非阻塞）：漂移物化审核项 + CQ 自动评测
             drift_count = 0
@@ -1310,7 +1273,7 @@ def run_instance_extraction(self, project_id: int,
                 cq_rows = db.query(CompetencyQuestion).filter(
                     CompetencyQuestion.project_id == project_id,
                     CompetencyQuestion.enabled.is_(True)).all()
-                if cq_rows:
+                if cq_rows and not task_id.endswith(":instances"):
                     _eval = evaluate_cqs(db, project_id, trigger="auto_post_extract",
                                          created_by=None)
                     cq_eval_id = _eval.id if _eval is not None else None
@@ -1322,7 +1285,7 @@ def run_instance_extraction(self, project_id: int,
 
             stats = {"project_id": project_id,
                      "instances": len(inst_nodes),
-                     "identity_fusion": summary,
+                     "raw_snapshot_saved": version_no is not None,
                      "relations": len(inst_edges),
                      "discarded_count": result.discarded_count,
                      "promote_count": result.promote_count,
@@ -1376,7 +1339,8 @@ def run_instance_extraction(self, project_id: int,
             # O5-B27：重抽/首抽完成均追加首轮诊断（后台线程，不阻塞任务返回）
             try:
                 from app.services.copilot_diagnosis import schedule_first_diagnosis
-                schedule_first_diagnosis(project_id, trigger="instance_extract")
+                if not task_id.endswith(":instances"):
+                    schedule_first_diagnosis(project_id, trigger="instance_extract")
             except Exception:  # noqa: BLE001 —— 诊断调度失败不影响抽取结果
                 pass
             return {"status": "completed", **stats}
@@ -1610,8 +1574,7 @@ def _compact_graph_payload(gd: dict) -> None:
     """Keep graph_data under MySQL packet limits for 15k-node long-cell projects.
 
     Rich JSON row locators repeat long record hashes on every node/edge; the
-    table-row/prose locators used by the UI stay intact. Duplicate source refs
-    are bounded to two compact entries.
+    table-row/prose locators used by the UI stay intact. Preserve every secondary source.
     """
     for coll in ("nodes", "edges"):
         for item in gd.get(coll) or []:
@@ -1625,9 +1588,6 @@ def _compact_graph_payload(gd: dict) -> None:
                 # table_row/prose locators are untouched.
                 keep = ("kind", "start", "end", "record_id", "record_fields", "original_label")
                 d["locator"] = {k: loc[k] for k in keep if k in loc}
-            refs = d.get("additional_sources")
-            if isinstance(refs, list) and len(refs) > 2:
-                d["additional_sources"] = refs[:2]
 
 
 def _sanitize_locator(loc):
@@ -1668,7 +1628,7 @@ def _build_instance_nodes(entities: list, chunks: list,
     """实体 → ABox 画布节点（type=owl:NamedIndividual；溯源字段供 graph_rows 拆行）。
 
     节点 id 确定性：inst_{md5(label|class)[:16]}（04 §4.1），重跑幂等。
-    返回 (nodes, label_ids[(label,class)→id], by_label[label→id 首见])。
+    返回节点、类型映射及按证据、切片、全局逐级消歧的端点索引。
     """
     import hashlib
 
@@ -1677,15 +1637,27 @@ def _build_instance_nodes(entities: list, chunks: list,
     doc_by_idx = {c["index"]: c.get("doc") or "" for c in chunks}
     nodes = []
     label_ids: dict[tuple, str] = {}
-    by_label: dict[str, str] = {}
+    by_label = {}
+    from collections import Counter
+    occurrence = Counter()
+    reserved = {e.label for e in entities}
     for i, e in enumerate(entities):
         key = (e.label, e.class_label)
-        if key in label_ids:
-            continue
-        node_id = f"inst_{hashlib.md5(f'{e.label}|{e.class_label}'.encode()).hexdigest()[:16]}"
-        label_ids[key] = node_id
-        by_label.setdefault(e.label, node_id)
-        data = {"label": e.label, "type": "owl:NamedIndividual",
+        occurrence[key] += 1
+        label = e.label
+        if occurrence[key] > 1:
+            seq = occurrence[key]
+            label = f"{e.label[:220]} [{seq}]"
+            while label in reserved:
+                seq += 1
+                label = f"{e.label[:220]} [{seq}]"
+            occurrence[key] = seq
+            reserved.add(label)
+        node_id = f"inst_{hashlib.md5(f'{label}|{e.class_label}'.encode()).hexdigest()[:16]}"
+        label_ids[label, e.class_label] = node_id
+        for lookup in (e.label, (e.chunk_index, e.label), (e.chunk_index, e.label, e.evidence)):
+            by_label[lookup] = None if lookup in by_label else node_id
+        data = {"label": label, "type": "owl:NamedIndividual",
                 "class_label": e.class_label, "properties": _cap_props(e.props or {}, 512),
                 "confidence": e.confidence,
                 "source_document": doc_by_idx.get(e.chunk_index, ""),
@@ -1698,6 +1670,9 @@ def _build_instance_nodes(entities: list, chunks: list,
             _orig = str((_loc or {}).get("original_label") or "").strip()
             if _orig and _orig != e.label:
                 data["aliases"] = [_orig]
+        if label != e.label:
+            data.setdefault("locator", {}).setdefault("original_label", e.label)
+            data["aliases"] = list(dict.fromkeys([e.label, *data.get("aliases", [])]))
         # 证据字符定位 + 库内定位键（多文档下 source_chunk_index 是全量序号，与库内 chunk_index 不同）
         _row = chunk_rows[e.chunk_index] if (chunk_rows and isinstance(e.chunk_index, int)
                                              and 0 <= e.chunk_index < len(chunk_rows)) else None
@@ -1716,7 +1691,7 @@ def _build_instance_nodes(entities: list, chunks: list,
     return nodes, label_ids, by_label
 
 
-def _build_instance_edges(relations: list, by_label: dict[str, str],
+def _build_instance_edges(relations: list, by_label: dict,
                           chunks: Optional[list] = None,
                           chunk_rows: Optional[list] = None, *, stats: Optional[dict] = None) -> list[dict]:
     """实例关系 → 画布边（端点缺失跳过计数；同 (s,p,o) 去重）。
@@ -1731,8 +1706,11 @@ def _build_instance_edges(relations: list, by_label: dict[str, str],
     skipped = 0
     doc_by_idx = {c["index"]: c.get("doc") or "" for c in (chunks or [])}
     for r in relations:
-        s = by_label.get(r.subject_label)
-        o = by_label.get(r.object_label)
+        def endpoint(label):
+            return by_label.get((r.chunk_index, label, r.evidence),
+                                by_label.get((r.chunk_index, label), by_label.get(label)))
+        s = endpoint(r.subject_label)
+        o = endpoint(r.object_label)
         if s is None or o is None:
             skipped += 1
             continue
@@ -1907,28 +1885,10 @@ def _materialize_gate_reviews(db, project_id: int, result,
     return created
 
 
-def _preserve_human_decisions(db, project_id: int, old_nodes: list, old_edges: list,
-                              inst_nodes: list, inst_edges: list, by_label: dict,
-                              label_ids: dict, class_nodes: list) -> tuple[list, list]:
-    """steward 优先（coa 模式）：实例重抽为全量替换，人工成果在此合并回去。
-
-    1. 人工编辑/新增的实例（data.human_edited）：与重抽结果按节点 id 或
-       (归一化 label, 类) 匹配——命中则人工 label/别名/属性优先、AI 只补证据与置信；
-       未命中（AI 本轮没抽到）则原样保留节点。
-    2. 人工批准合并的标签（entities 行 status=merged，行尚未随本次 commit 重建）：
-       重抽不再把已合并标签拆回独立实例——丢弃该节点并把 label 重映射到规范节点。
-    3. 人工编辑/新增的关系边（data.human_edited）：两端节点仍在时保留，去重并入。
-    返回 (最终实例节点, 最终实例边)；by_label/label_ids 就地修正。
-    """
-    import hashlib
-
-    from app.adapters.resolution import normalize_label
+def _prior_merge_map(db, project_id):
     from app.infrastructure.database import Entity
-
-    new_by_id = {str(n.get("id")): n for n in inst_nodes}
-
     # ── 2) 已批准合并：label → 规范实体 ──
-    merged_map: dict[tuple[str, str], str] = {}  # (norm_label, class_label) → canonical label
+    merged_map = {}
     try:
         merged_rows = (db.query(Entity)
                        .filter(Entity.project_id == project_id,
@@ -1945,6 +1905,34 @@ def _preserve_human_decisions(db, project_id: int, old_nodes: list, old_edges: l
     except Exception:  # noqa: BLE001 —— 行表读取失败不阻断重抽
         merged_map = {}
 
+    return merged_map
+
+
+def _preserve_human_decisions(db, project_id: int, old_nodes: list, old_edges: list,
+                              inst_nodes: list, inst_edges: list, by_label: dict,
+                              label_ids: dict, class_nodes: list, restore_merges=True, saved_merges=None) -> tuple[list, list]:
+    """steward 优先（coa 模式）：实例重抽为全量替换，人工成果在此合并回去。
+
+    1. 人工编辑/新增的实例（data.human_edited）：与重抽结果按节点 id 或
+       (归一化 label, 类) 匹配——命中则人工 label/别名/属性优先、AI 只补证据与置信；
+       未命中（AI 本轮没抽到）则原样保留节点。
+    2. 人工批准合并的标签（entities 行 status=merged，行尚未随本次 commit 重建）：
+       重抽不再把已合并标签拆回独立实例——丢弃该节点并把 label 重映射到规范节点。
+    3. 人工编辑/新增的关系边（data.human_edited）：两端节点仍在时保留，去重并入。
+    返回 (最终实例节点, 最终实例边)；by_label/label_ids 就地修正。
+    """
+    from app.adapters.resolution import normalize_label
+
+    merged_map = _prior_merge_map(db, project_id) if restore_merges else {}
+    if saved_merges:
+        merged_map.update({(label, cls): (target, target_cls)
+                           for label, cls, target, target_cls in saved_merges})
+    canonical = {}
+    for node in inst_nodes:
+        data = node.get("data") or {}
+        k = (data.get("label"), data.get("class_label"))
+        canonical[k] = None if k in canonical else node
+    redirects = {}
     final_nodes: list[dict] = []
     dropped_label_to: dict[str, str] = {}  # 被合并丢弃的 label → 规范节点 id
     for n in inst_nodes:
@@ -1953,9 +1941,10 @@ def _preserve_human_decisions(db, project_id: int, old_nodes: list, old_edges: l
         m = merged_map.get((normalize_label(label), str(data.get("class_label") or "")))
         if m is not None:
             canon_label, _cc = m
-            canon_node = next((x for x in inst_nodes
-                               if str((x.get("data") or {}).get("label") or "") == canon_label), None)
-            if canon_node is not None:
+            canon_node = canonical.get((canon_label, _cc))
+            if (canon_node is not None and canon_node is not n and not data.get("human_edited")
+                    and (normalize_label(canon_label), _cc) not in merged_map):
+                redirects[n["id"]] = canon_node["id"]
                 dropped_label_to[label] = str(canon_node.get("id"))
                 cd = canon_node.get("data") or {}
                 aliases = list(cd.get("aliases") or [])
@@ -1966,11 +1955,16 @@ def _preserve_human_decisions(db, project_id: int, old_nodes: list, old_edges: l
                 continue  # 丢弃：人工已裁定它是规范实体的同一事物
         final_nodes.append(n)
 
+    if redirects:
+        for edge in inst_edges:
+            for endpoint in ("source", "target"):
+                if edge[endpoint] in redirects:
+                    edge[endpoint] = redirects[edge[endpoint]]
+
     # ── 1) 人工节点：命中合并（人工字段优先），未命中保留 ──
     human_nodes = [n for n in old_nodes
                    if (n.get("data") or {}).get("type") not in ("owl:Class", "Class")
                    and (n.get("data") or {}).get("human_edited")]
-    kept_ids = {str(n.get("id")) for n in final_nodes}
     final_ids = {str(n.get("id")) for n in final_nodes}
     for h in human_nodes:
         hd = h.get("data") or {}
@@ -2159,11 +2153,267 @@ def _build_edges(object_properties: list[dict], id_by_class: dict[str, str],
     return edges
 
 
+def _source_versions(db, project_id):
+    from sqlalchemy import func
+    from app.infrastructure.database import UploadedDocument as Doc, DocumentChunk as Chunk
+    rows = db.query(Doc.id, Doc.sha256, Doc.parse_status, Doc.updated_at,
+                    func.count(Chunk.id), func.max(Chunk.id)).outerjoin(
+        Chunk, Chunk.document_id == Doc.id).filter(
+        Doc.project_id == project_id, Doc.deleted_at.is_(None)).group_by(
+        Doc.id, Doc.sha256, Doc.parse_status, Doc.updated_at).order_by(Doc.id)
+    return [[i, sha, status, str(updated), size, last] for i, sha, status, updated, size, last in rows]
+
+
+# Pipeline uses task.apply in the same context. Do not serialize large snapshots
+# into Celery arguments or read the same MinIO object twice on an automatic hit.
+_preloaded_raw = ContextVar("preloaded_raw", default=None)
+
+
+def _extraction_signature(db, project, gd, config_id):
+    from app.adapters.provider import ModelPurpose, resolve_provider
+    from app.adapters.versioning import compute_checksum
+    from app.adapters.extraction import INSTANCE_SYSTEM_PROMPT, SYSTEM_PROMPT
+    from app.core.config import settings
+    from app.infrastructure.database import CompetencyQuestion as CQ
+
+    provider = resolve_provider(ModelPurpose.EXTRACT, project.id, db=db, config_id=config_id)
+    params = {k: v for k, v in (provider.params or {}).items()
+              if k not in ("parallelism", "request_interval", "llm_timeout", "max_retries")}
+    questions = db.query(CQ.question, CQ.answer_criteria).filter(
+        CQ.project_id == project.id, CQ.enabled.is_(True)).order_by(CQ.id)
+    schema = gd.get("schema") or {}
+    return compute_checksum([
+        "raw-v2", SYSTEM_PROMPT, INSTANCE_SYSTEM_PROMPT, settings.PATTERN_LAYER_ENABLED,
+        config_id, provider.model_name, provider.base_url, params,
+        project.name, project.description, project.domains, project.skeleton_id,
+        project.schema_locked, _tbox_from_graph(gd), schema.get("structure_maps"),
+        [[q, criteria] for q, criteria in questions],
+    ])
+
+
+def _read_raw_snapshot(db, project_id, meta):
+    from app.infrastructure.database import OntologyVersion
+    from app.adapters.versioning import get_snapshot_json, compute_checksum
+    version = db.query(OntologyVersion).filter_by(
+        project_id=project_id, label=meta["key"], kind="full").first()
+    storage = version.full_snapshot_key if version else None
+    checksum = version.checksum if version else None
+    db.commit()
+    payload = get_snapshot_json(storage) if storage else None
+    raw = (payload or {}).get("graph_data") or {}
+    if (not payload or payload.get("project_id") != project_id
+            or (raw.get("raw_extraction") or {}).get("key") != meta["key"]
+            or compute_checksum(raw) != checksum):
+        raise ValueError("原始抽取快照不可用或校验失败，请重新构建")
+    return raw
+
+
+def reusable_extraction(db, project, config_id):
+    gd = project.graph_data or {}
+    meta = gd.get("raw_extraction") or {}
+    if not meta.get("signature") or meta.get("partial") or meta.get("failed_chunks"):
+        return None
+    if any(v.get("failed_chunks") for v in (meta.get("health") or {}).values()):
+        return None
+    validate_resolution_source(db, project.id, gd)
+    if meta["signature"] != _extraction_signature(db, project, gd, config_id):
+        return None
+    pid, revision = project.id, project.graph_version
+    raw = _read_raw_snapshot(db, pid, meta) if meta.get("state") != "raw" else None
+    if raw is not None and (raw.get("raw_extraction") or {}).get("signature") != meta["signature"]:
+        return None
+    return {"pid": pid, "revision": revision, "meta": meta, "raw": raw}
+
+
+def validate_resolution_source(db, project_id, gd):
+    meta = gd.get("raw_extraction") or {}
+    if not meta.get("key") or meta.get("partial"):
+        raise ValueError("没有完整的原始抽取快照，请先重新构建一次")
+    if meta.get("sources") != _source_versions(db, project_id):
+        raise ValueError("文档或解析版本已变化，请重新构建")
+    return meta
+
+
+def _resolve_raw(project_id, task_id, model_config_id, report, replay=False, health=None):
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.infrastructure.database import Project, SessionLocal
+    from app.services.graph_rows import CLASS_TYPES
+    from app.services.identity_discovery import discover, project_fusion
+    from app.services.rule_scope import supported_paths
+    from app.adapters.shared_paths import identity_snapshot
+    from app.services.fact_audit import project_audit
+    from app.services.axiom_store import retire_conflicting_estimates
+
+    def cancel():
+        if is_cancelled(task_id):
+            raise _TaskCancelled()
+
+    def progress(metrics):
+        done, total = metrics["reviewed"], metrics["groups"]
+        report(5 + min(53, int(54 * done / max(1, total))),
+               f"身份核对 {done}/{total} 组，剩余 {max(0, total-done)} 组",
+               {"phase": "identity", "identity_progress": metrics})
+
+    with SessionLocal() as db:
+        project = db.query(Project).filter_by(id=project_id).one()
+        gd = project.graph_data or {}
+        base_version = project.graph_version
+        meta = validate_resolution_source(db, project_id, gd)
+        # Compare complete ordered arrays including human edits, source locators,
+        # secondary references and type edges. Never infer equality from counts.
+        def topology_digest():
+            import hashlib
+            import json
+            checksum = hashlib.sha256()
+            for name in ("nodes", "edges"):
+                checksum.update(name.encode())
+                for item in gd[name]:
+                    checksum.update(json.dumps(item, sort_keys=True, ensure_ascii=False,
+                                               separators=(",", ":")).encode())
+                    checksum.update(b"\n")
+            return checksum.digest()
+
+        large_replay = (db.get_bind().dialect.name == "mysql" and meta.get("state") != "raw"
+                        and len(gd["nodes"]) + len(gd["edges"]) >= 1000)
+        previous_digest = topology_digest() if large_replay else None
+        previous_mapping = gd.get("identity_map") if large_replay else None
+        raw = gd
+        if meta.get("state") != "raw":
+            if not replay:
+                raise ValueError("原始抽取已处理，请从同义收敛重新执行")
+            prepared = _preloaded_raw.get()
+            if prepared is not None:
+                if (prepared["pid"] != project_id or prepared["meta"] != meta
+                        or prepared["revision"] != base_version):
+                    raise ValueError("构建期间项目内容发生变化，请重新构建")
+                raw = prepared.pop("raw")
+            else:
+                raw = _read_raw_snapshot(db, project_id, meta)
+        source_schema = dict(raw.get("schema") or {})
+        if raw is not gd:
+            from app.adapters.object_identity import policies
+            live_schema = gd.get("schema") or {}
+            if (policies(source_schema) != policies(live_schema)
+                    or {c.get("label") for c in source_schema.get("classes", [])}
+                    - {c.get("label") for c in live_schema.get("classes", [])}):
+                raise ValueError("类定义或身份键已变化，请重新构建")
+        classes = [n for n in gd["nodes"] if (n.get("data") or {}).get("type") in CLASS_TYPES]
+        class_ids = {n["id"] for n in classes}
+        class_edges = [e for e in gd["edges"] if e["source"] in class_ids and e["target"] in class_ids]
+        inst_nodes = [n for n in raw["nodes"] if (n.get("data") or {}).get("type") not in CLASS_TYPES]
+        inst_ids = {n["id"] for n in inst_nodes}
+        inst_edges = [e for e in raw["edges"] if e["source"] in inst_ids and e["target"] in inst_ids
+                      or ((e.get("data") or {}).get("human_edited") and
+                          (e["source"] in inst_ids or e["target"] in inst_ids))]
+        if raw is not gd or meta.get("approved"):
+            inst_nodes, inst_edges = _preserve_human_decisions(
+                db, project_id, gd["nodes"] if raw is not gd else [],
+                gd["edges"] if raw is not gd else [], inst_nodes, inst_edges,
+                {}, {}, classes, restore_merges=False, saved_merges=meta.get("approved"))
+        if raw is not gd:
+            del raw
+        db.commit()
+        cancel()
+        report(5, "核对身份标识、来源与作用域", {"phase": "identity"})
+        discovery = discover(db, project_id, model_config_id, inst_nodes, inst_edges,
+                             source_schema, gd.get("identity_discovery") or {},
+                             cancel, telemetry=progress)
+        cancel()
+        total = int(discovery.get("groups") or 0)
+        done = len(discovery.get("decisions") or [])
+        if done != total or (total and not discovery.get("coverage_complete")):
+            reason = discovery.get("stop_reason") or "未取得全部有效判断"
+            return {"status": "failed", "reason": f"身份核对未完成，已核对 {done}/{total} 组。{reason}，已停止融合。",
+                    "identity_fusion": dict(groups=total, reviewed=done, pending=total,
+                                            stop_reason=reason, coverage_complete=False)}
+        report(59, "合并已确认的对象并整理关系", {"phase": "fusion"})
+        fusion_start = time.monotonic()
+        inst_nodes, inst_edges = project_fusion(inst_nodes, inst_edges, discovery)
+        cancel()
+        report(60, "核对合并后的关系路径与来源", {"phase": "fusion"})
+        discovery["paths"], discovery["path_audit"] = supported_paths(
+            inst_nodes, inst_edges, discovery.get("paths") or [])
+        summary = {k: discovery.get(k, 0) for k in ("groups", "screened_groups", "choice_groups", "calls", "reused", "reused_groups", "policy_groups", "merged", "duplicate_edges")}
+        summary.update({key: discovery[key] for key in ("parallel_limit","parallel_peak","avg_seconds","learned","resumed_groups","rule_samples")
+                        if key in discovery})
+        summary.update(reviewed=done, coverage_complete=True)
+        summary["pending"] = discovery["groups"] - sum(
+            bool(d.get("canonical")) or d["decision"] == "DIFFERENT" for d in discovery["decisions"])
+        summary["merged_groups"] = sum(bool(d.get("canonical")) for d in discovery["decisions"])
+        summary["model_decisions"] = sum(bool((d.get("evidence") or {}).get("model_verdict"))
+                                         for d in discovery["decisions"])
+        summary["different"] = sum(d["decision"] == "DIFFERENT" for d in discovery["decisions"])
+        summary["paths"] = len(discovery["paths"])
+        summary["limited"] = bool(discovery.get("limited"))
+        summary["stop_reason"] = discovery.get("stop_reason")
+        summary["continuations"] = discovery.get("continuations", 0)
+        summary.update(recovered=meta["recovered"], recovered_count=meta["recovered_count"])
+        gd["identity_discovery"] = discovery
+        gd["identity_candidates"] = identity_snapshot(inst_nodes)
+        gd["narrative_stats"] = {**(gd.get("narrative_stats") or {}), "fusion": summary,
+                                 "identity_groups": len(gd["identity_candidates"]["groups"])}
+        gd["nodes"] = classes + inst_nodes
+        types = {(n["id"], n["data"]["class_label"]): n["id"] for n in inst_nodes
+                 if (n.get("data") or {}).get("class_label")}
+        gd["edges"] = class_edges + inst_edges + _build_type_edges(types, classes)
+        gd["retired_estimates"] = retire_conflicting_estimates(gd)
+        report(61, "检查实体归属、关系端点与证据", {"phase": "fusion"})
+        gd["fact_audit"] = project_audit(db, project_id, gd)
+        gd["fact_audit"]["missing_endpoints"] += meta["missing"]
+        _compact_graph_payload(gd)
+        db.commit()
+        cancel()
+        unchanged = large_replay and topology_digest() == previous_digest
+        summary["fusion_seconds"] = round(time.monotonic() - fusion_start, 2)
+        write_start = time.monotonic()
+        report(62, "正在核对并保存实体、关系与来源证据", {"phase": "fusion"})
+        current = db.query(Project.graph_version).filter(
+            Project.id == project_id).with_for_update().scalar()
+        if current != base_version:
+            raise ValueError("抽取结果已更新，请重新发起同义收敛")
+        validate_resolution_source(db, project_id, gd)
+        gd["raw_extraction"] = {**meta, "state": "resolved", "run": task_id, "health": health}
+        if unchanged:
+            from app.adapters.object_identity import identity_map
+            mapping = identity_map(gd["nodes"], gd.get("schema"), project_id)
+            if not (mapping["objects"] or mapping["conflicts"] or mapping["missing"]):
+                mapping = None
+            unchanged = mapping == previous_mapping
+        if unchanged and not gd["retired_estimates"]:
+            from app.infrastructure.database import OutboxEvent
+            from app.services.graph_metadata import patch_metadata
+            from app.services.graph_revision import bump_graph_version
+            from app.services.graph_rows import sync_project_rows
+            # Even if the arrays are identical, reconcile against the live row
+            # tables in case a prior projection was interrupted.
+            projection = sync_project_rows(db, project_id, gd)
+            db.info["projection_delta"] = projection["delta"]
+            patch_metadata(db, project_id, existing_object=True, **{
+                name: gd[name] for name in ("identity_discovery", "identity_candidates",
+                    "narrative_stats", "retired_estimates", "fact_audit", "raw_extraction")})
+            bump_graph_version(db, project_id)
+            db.add(OutboxEvent(aggregate_type="project", aggregate_id=project_id,
+                               event_type="project.graph_rebuilt", payload={"project_id": project_id}))
+            summary["arrays_reused"] = True
+        else:
+            project.graph_data = gd
+            flag_modified(project, "graph_data")
+            db.info["require_graph_rows"] = True
+            db.flush()
+        cancel()
+        db.commit()
+        summary["write_seconds"] = round(time.monotonic() - write_start, 2)
+        summary["delta"] = db.info.get("projection_delta")
+        report(64, "已保存实体、关系与溯源记录", {"phase": "fusion", "identity_fusion": summary})
+        return {"identity_fusion": summary, "missing_evidence_count": meta["missing_evidence"]}
+
+
 @celery_app.task(name="app.tasks.extract_tasks.run_resolution_task",
                  bind=True, max_retries=0, acks_late=True)
 def run_resolution_task(self, project_id: int, scope: str = "all",
                         thresholds: Optional[dict] = None,
-                        blocking: str = "pinyin", review_baseline: Optional[int] = None) -> dict:
+                        blocking: str = "pinyin", review_baseline: Optional[int] = None,
+                        resolve_raw: bool = False, replay: bool = False, model_config_id=None, extraction_health=None) -> dict:
     """三层实体消解（04 §5）：自动合并 + 待审聚类物化 review_items(entity_merge)。"""
     task_id = self.request.id
     set_task_progress(task_id, "queued", 1, "消解任务已入队", {"project_id": project_id},
@@ -2181,17 +2431,39 @@ def run_resolution_task(self, project_id: int, scope: str = "all",
 
         def _phase(phase: str, payload: dict) -> None:
             if phase == "load":
-                _report(20, "已收集对象与属性", payload)
+                _report(70, "已收集剩余对象与属性", payload)
             elif phase == "detect":
-                _report(70, "已判断相似叫法", payload)
+                _report(88, "已判断相似叫法", payload)
             else:
                 _report(100, "合并重复叫法完成", payload)
 
-        _report(20, "三层流水线执行中")
+        _report(2, "读取原始抽取结果")
+        fusion = {}
+        if not resolve_raw and scope == "all":
+            from app.infrastructure.database import Project, SessionLocal
+            with SessionLocal() as db:
+                source = db.query(Project.graph_data["raw_extraction"]).filter_by(id=project_id).scalar()
+                resolve_raw = bool(isinstance(source, dict) and source.get("state") == "raw" and not source.get("partial"))
+        if resolve_raw:
+            fusion = _resolve_raw(project_id, task_id, model_config_id, _report, replay, extraction_health)
+            if fusion.get("status") == "failed":
+                _acc.update(fusion)
+                finish_task_progress(task_id, "failed", fusion["reason"], stats=dict(_acc))
+                return dict(_acc)
+        if is_cancelled(task_id):
+            raise _TaskCancelled()
+        _report(65, "检查剩余对象的同义称呼", {"phase": "synonyms", **fusion})
         from app.services.resolution_service import run_resolution
 
         stats = run_resolution(project_id, scope=scope, thresholds=thresholds,
                                blocking=blocking, progress_cb=_phase)
+        stats.update(fusion)
+        if resolve_raw:
+            try:
+                from app.services.copilot_diagnosis import schedule_first_diagnosis
+                schedule_first_diagnosis(project_id, trigger="instance_extract")
+            except Exception:
+                pass
         stats["project_id"] = project_id
         # "待审"字样已去掉（2026-11-08 用户反馈）：简单模式低风险项随后由 AI 自动初审，
         # 中途报"X 待审"只会让用户以为要自己一条条处理；需人工的数量由完成消息统一说

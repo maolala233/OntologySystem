@@ -308,7 +308,7 @@ export default function BuildTraceTree({ projectId, taskId, visible, stages, ste
                                     })()}
                                 >
                                     <button type="button" className={LINK_CLS}>
-                                        详情
+                                        {stage.key === 'schema' && sp.key === 'extract' ? '查看类与关系' : '详情'}
                                     </button>
                                 </Popover>
                             )}

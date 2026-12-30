@@ -204,6 +204,21 @@ from fastapi.responses import JSONResponse  # noqa: E402
 from app.core.exceptions import APIError  # noqa: E402
 
 
+from sqlalchemy.exc import OperationalError as DatabaseOperationalError
+
+
+@app.exception_handler(DatabaseOperationalError)
+async def database_error_handler(request, exc):
+    code = (getattr(exc.orig, "args", ()) or (None,))[0]
+    if not exc.connection_invalidated and code not in (1040, 1053, 2002, 2003, 2006, 2013):
+        raise exc
+    import logging
+    logging.getLogger(__name__).warning("Database unavailable %s %s code=%s",
+                                        request.method, request.url.path, code)
+    return JSONResponse(status_code=503, headers={"Retry-After": "2"},
+                        content={"code": "DATABASE_UNAVAILABLE", "detail": "数据库暂时不可用，请稍后重试"})
+
+
 @app.exception_handler(APIError)
 async def api_error_handler(request, exc: APIError):
     return JSONResponse(

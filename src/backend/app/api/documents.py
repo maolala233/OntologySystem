@@ -26,7 +26,7 @@ router = APIRouter(prefix="/api/projects/{project_id}/documents", tags=["documen
 
 # M3-1 可接收的格式（与 04 §2.1 矩阵一致；解析执行在 M3-2）
 ALLOWED_EXTS = {"txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "html", "json"}
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200MB
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25MB
 
 
 def _ext_of(filename: str) -> str:
@@ -136,7 +136,7 @@ async def upload_documents(
                 while chunk := await f.read(1024 * 1024):
                     size += len(chunk)
                     if size > MAX_UPLOAD_BYTES:
-                        raise APIError(f"文件超过大小上限 200MB: {f.filename}", code="FILE_TOO_LARGE", http_status=413)
+                        raise APIError(f"文件超过大小上限 25MB: {f.filename}", code="FILE_TOO_LARGE", http_status=413)
                     buf.write(chunk)
                     sha.update(chunk)
             staged.append({"tmp": tmp_path, "filename": f.filename, "ext": ext,
@@ -455,7 +455,7 @@ def download_document(
     拿到的是容器内网名（minio-business:9000），其他计算机访问直接
     ERR_NAME_NOT_RESOLVED；同域反代方案也依赖部署侧 nginx 的 /minio 段与 Host
     回传配置。流式代理同源直出：无 CORS、无 DNS 依赖、任何客户端可下载；
-    文件上限 200MB，单机部署代理成本与 nginx /minio 反代相同。"""
+    文件上限 25MB，单机部署代理成本与 nginx /minio 反代相同。"""
     require_project_role(project_id, "viewer", current_user, db)
     doc = _load_doc_or_404(project_id, doc_id, db)
     if not doc.storage_key:

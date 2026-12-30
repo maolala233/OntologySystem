@@ -75,6 +75,7 @@ export interface ProjectGraphData {
     graph_version?: number;
     total_groups?: number;
     identity_discovery?: {
+        reused_groups?: number; policy_groups?: number; stop_reason?: string;
         groups: number; merged: number; duplicate_edges: number; reused: number; limited?: boolean;
         policies: Record<string, {keys: string[]; scope: string[]; context: string[]; guards: string[]}>;
         paths: string[][][];
@@ -82,7 +83,7 @@ export interface ProjectGraphData {
         candidate_stats?: { field_groups?: number; alias_span_candidates?: number; nodes_with_span?: number; signature_catalog?: number };
         decisions: {
             members: string[]; canonical?: string; type: string; decision: string; reason: string; conflicts: string[];
-            method?: string; counterfactual?: string;
+            method?: string; counterfactual?: string; reused?: boolean;
             evidence?: {
                 model_verdict?: string; final_verdict?: string; method?: string;
                 shared_fields?: string[]; conflicting_fields?: string[];
@@ -101,10 +102,14 @@ export interface ProjectGraphData {
 export const projectsApi = {
     // 获取我的项目列表
     /** 当前账号可访问的项目：自有 + 被授权成员（问答等页面按权限选择）。 */
+    getAccessibleOptions: () => sharedGet<Pick<ProjectData, 'id' | 'name'>[]>('/api/projects/accessible/options'),
     getAccessibleProjects: async (): Promise<ProjectData[]> => {
         const resp = await apiClient.get('/api/projects/accessible');
         return resp.data ?? [];
     },
+    getMyProjectCounts: (scope?: 'mine' | 'all') =>
+        sharedGet<Record<'draft' | 'scheduled' | 'building' | 'ready' | 'published' | 'total', number>>(
+            '/api/projects/my/counts', { params: scope === 'all' ? { scope } : {} }),
     getMyProjects: async (scope?: 'mine' | 'all'): Promise<ProjectData[]> => {
         // scope=all 仅超级管理员（username=admin）可用，返回全部项目（含归属人 owner）
         return sharedGet<ProjectData[]>('/api/projects/my', {
@@ -245,7 +250,7 @@ export const projectsApi = {
         sort_by?: 'id' | 'name' | 'created_at' | 'updated_at';
         order?: 'asc' | 'desc';
     } = {}): Promise<{
-        items: ProjectData[]; total: number; page: number; page_size: number;
+        structured_enabled?: boolean; structured_counts?: Record<number, number>; items: ProjectData[]; total: number; page: number; page_size: number;
         pages: number; has_next: boolean; has_prev: boolean;
     }> => {
         return sharedGet('/api/projects/my/paged', {

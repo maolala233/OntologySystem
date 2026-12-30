@@ -46,8 +46,10 @@ import dataOntologyApi, {
     type StructuredStatus,
 } from '../api/dataOntology';
 import type { ProjectData } from '../types/ontology';
+import RecordInventory from '../features/qa/RecordInventory';
 import MarkdownAnswer from '../features/qa/MarkdownAnswer';
 import SourceCard from '../features/qa/SourceCard';
+import InferenceReport from '../features/qa/InferenceReport';
 import { ConnectionMaps } from '../features/qa/ConnectionMap';
 import StructuredAnswerCard from '../features/qa/StructuredAnswerCard';
 import StructuredWait from '../features/qa/StructuredWait';
@@ -69,6 +71,7 @@ interface QaTurn {
     stopped?: boolean;
     /** 溯源引用整块是否展开：只有「全部折叠 / 全部展开」两态（默认折叠） */
     sourcesOpen?: boolean;
+    mapOpen?: boolean;
     /** 结构化数据本体的问答结果（有值时不走文档 RAG 的渲染） */
     structured?: QaAnswer;
     /** 结构化问答进行中的实时进度（步骤 + 已耗时） */
@@ -77,6 +80,44 @@ interface QaTurn {
     startedAt?: number;
     /** 历史回放时保存快照与当前快照不同：明确标注历史版本 */
     historicalSnapshot?: { saved?: string | null; current?: string | null } | null;
+}
+
+function AggregateDetails({ sources, onCite }: { sources: QaSource[]; onCite: (n: number) => void }) {
+    const rows = sources.map((source, i) => ({ data: source.verified_claims, ref: i + 1 }))
+        .filter(({ data }) => data?.operation === 'aggregate' && data.members);
+    if (!rows.length) return null;
+    return <details className="mt-3 rounded-xl border border-slate-200 bg-slate-50 text-sm">
+        <summary className="cursor-pointer px-3 py-2 font-medium text-slate-700">关联统计明细 · {rows.length} 组</summary>
+        <div className="max-h-80 overflow-auto border-t border-slate-200">
+            <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-slate-100 text-slate-600">
+                    <tr><th className="p-2">分组对象</th><th className="whitespace-nowrap p-2">去重数</th><th className="p-2">关联成员与路径长度</th></tr>
+                </thead>
+                <tbody>{rows.map(({ data, ref }) => <tr key={ref} className="border-t border-slate-200 align-top">
+                    <td className="break-all p-2"><button className="text-left text-blue-700 hover:underline" onClick={() => onCite(ref)}>{data?.heading} [{ref}]</button></td>
+                    <td className="p-2 font-semibold tabular-nums">{data?.count}</td>
+                    <td className="break-all p-2 leading-5">
+                        {data?.members?.map(x => x.name + '（' + x.hops + '跳）').join('、') || '—'}
+                        {(data?.count ?? 0) > (data?.members?.length ?? 0) && '…（部分展示）'}
+                    </td>
+                </tr>)}</tbody>
+            </table>
+        </div>
+    </details>;
+}
+
+function AgentClock({ startedAt, trace }: { startedAt: number; trace?: QaTraceStep[] }) {
+    const [now, setNow] = useState(Date.now);
+    useEffect(() => {
+        const tick = window.setInterval(() => setNow(Date.now()), 1000);
+        return () => window.clearInterval(tick);
+    }, []);
+    const elapsed = Math.max(0, Math.floor((now - startedAt) / 1000));
+    const round = trace?.slice().reverse().find(t => /^第 \d+ 轮/.test(t.what))?.what.match(/^第 \d+ 轮/)?.[0];
+    return <span aria-live="off" className="inline-flex flex-wrap items-center gap-2 tabular-nums">
+        {round && <span className="rounded bg-blue-50 px-1.5 py-0.5 text-blue-700">{round}</span>}
+        <span>已用 {elapsed} 秒</span>
+    </span>;
 }
 
 /** 答案卡「涉及实体」：从图谱引用里确定性地收业务实体（不让模型编），
@@ -160,7 +201,7 @@ let convCache: Record<number, QaConversationItem[]> = {};
 
 export default function QaPage() {
     const navigate = useNavigate();
-    const [projects, setProjects] = useState<ProjectData[]>([]);
+    const [projects, setProjects] = useState<Pick<ProjectData, 'id' | 'name'>[]>([]);
     // 项目列表未回来前不展示「还没有可用项目」，否则空状态先错后对、整体跳一下
     const [projectsLoading, setProjectsLoading] = useState(true);
     const [projectId, setProjectId] = useState<number | null>(null);
@@ -276,7 +317,7 @@ export default function QaPage() {
                 // 问答读取项目内的图谱/对话数据，后端按项目成员权限校验（require_project_role viewer），
                 // 公共资产只读、非成员访问会 403「无该项目访问权限」——因此这里只列自己的项目，
                 // 不再把已发布公共体混进选项（选了也进不去）。2026-11-11
-                const list = await projectsApi.getAccessibleProjects();
+                const list = await projectsApi.getAccessibleOptions();
                 setProjects(list);
                 // ?projectId= 直达（项目详情页「去问答」带参）> localStorage 记忆 > 第一个
                 const fromUrl = Number(new URLSearchParams(location.search).get('projectId'));
@@ -838,7 +879,16 @@ export default function QaPage() {
     const welcomeProjectName = activeProjectName && activeProjectName.length > 20
         ? `${activeProjectName.slice(0, 20)}…`
         : activeProjectName;
-    const activeStatusMeta = activeProject ? projectStatusMeta(activeProject) : null;
+    const [statusProject, setStatusProject] = useState<ProjectData | null>(null);
+    useEffect(() => {
+        if (projectId == null) return;
+        let current = true;
+        projectsApi.getProject(projectId, { lean: true })
+            .then(p => { if (current) setStatusProject(p); })
+            .catch(() => { if (current) setStatusProject(null); });
+        return () => { current = false; };
+    }, [projectId]);
+    const activeStatusMeta = statusProject && statusProject.id === projectId ? projectStatusMeta(statusProject) : null;
     // 列表加载中留白（不画骨架、不判「暂无」）；确定没有任何可用项目、或列表已就绪时才下结论。
     // 还要求归属项目一致：切项目后的首帧不能拿旧项目的列表充数（2026-11-20）
     const convsReadyForUi = (convsReady && convProjectId === projectId)
@@ -1167,7 +1217,9 @@ export default function QaPage() {
                                             setConvCount(conversations.length);
                                             setProjectId(v);
                                         }}
-                                        placeholder="选择项目"
+                                        loading={projectsLoading}
+                                        notFoundContent={projectsLoading ? '正在加载项目…' : '没有匹配的项目'}
+                                        placeholder={projectsLoading ? '正在加载项目…' : '选择项目'}
                                         showSearch
                                         optionFilterProp="label"
                                         /* 项目列表还在加载时不要挂警告色（2026-11-17）：
@@ -1328,7 +1380,9 @@ export default function QaPage() {
                                 const entityChips = collectEntityChips(displayed);
                                 const breakdown = sourceBreakdown(turn.sources);
                                 const currentStep = turn.trace?.[turn.trace.length - 1];
-                                const hasTopology = displayed.some(s => s.topology?.routes?.length);
+                                const report = turn.sources[0]?.verified_claims?.report;
+                                const mapOpen = turn.mapOpen ?? (i === turns.length - 1);
+                                const mapCount = turn.sources.reduce((n, s) => n + (s.topology?.routes?.length ?? 0), 0);
                                 const preview = displayed.find(s => s.ref_type === 'graph_edge' && s.object_count && s.subject);
                                 return (
                                 <div key={i} className="pt-4">
@@ -1381,13 +1435,13 @@ export default function QaPage() {
                                                                 如需当前结论，请重新提问。
                                                             </div>
                                                         )}
-                                                        {meta?.quality === 'fallback' && <div className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                                                        {meta?.quality === 'fallback' && meta.result?.status !== 'unavailable' && <div className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
                                                             证据摘要 · 请结合原始引用查看。
                                                         </div>}
                                                         {meta?.result && meta.result.status !== 'ok' && (
                                                             <div className={`mb-2 rounded-md px-3 py-2 text-xs ${meta.result.status === 'partial' ? 'bg-amber-50 text-amber-900' : 'bg-slate-50 text-slate-700'}`}>
                                                                 {meta.result.status === 'partial'
-                                                                    ? `部分结果：已见 ${meta.result.targets?.length ?? 0} / 共 ${meta.result.total ?? '未知'} 项${meta.result.truncated_reason ? `（${meta.result.truncated_reason}）` : ''}，检索在预算内未覆盖全部范围。`
+                                                                    ? report ? report.limits.join('，') || '报告范围见下方明细。' : turn.sources.some(s => s.verified_claims?.incomplete_scan) ? '仅统计了部分路径，当前计数为下界，无法确定全局排名。' : turn.sources.some(s => s.verified_claims?.operation === 'aggregate') ? '部分分组或成员未完整展示。' : turn.sources.some(s => s.verified_claims?.operation === 'type_derivation') ? '仅展示部分类型推导示例，示例数不代表实例总数。' : (meta.result.total ?? 0) > (meta.result.targets?.length ?? 0) ? `已展示 ${meta.result.targets?.length ?? 0} 项，共 ${meta.result.total} 项。` : '本次检索仅覆盖部分证据，请结合引用查看已核实的范围。'
                                                                     : meta.result.status === 'ambiguous'
                                                                         ? '对象存在多个候选，当前回答仅基于可确认范围；请补充作用域或选择具体对象后重试。'
                                                                         : meta.result.status === 'object_not_found'
@@ -1395,7 +1449,7 @@ export default function QaPage() {
                                                                             : meta.result.status === 'no_match_in_scope'
                                                                                 ? '已在当前范围内完成检索，未找到符合条件的匹配。'
                                                                                 : meta.result.status === 'unavailable'
-                                                                                    ? '模型服务暂不可用，以下仅展示已核验的检索证据。'
+                                                                                    ? `${(turn.trace?.[0] ?? meta.retrieval_trace?.[0])?.diagnostics?.reason || '本轮未生成完整答案'}。${turn.sources.length ? '以下为已取得的证据。' : ''}`
                                                                                     : meta.result.status === 'forbidden'
                                                                                         ? '无该范围访问权限。'
                                                                                         : `结果状态：${meta.result.status}`}
@@ -1433,6 +1487,9 @@ export default function QaPage() {
                                                                         onCite={n => handleCite(i, n)}
                                                                     />
                                                                 )}
+                                                                {!turn.streaming && turn.sources[0]?.verified_claims?.inventory &&
+                                                                    <RecordInventory data={turn.sources[0].verified_claims.inventory} />}
+                                                                {!turn.streaming && <AggregateDetails sources={turn.sources} onCite={n => handleCite(i, n)} />}
                                                                 {!turn.streaming && !turn.answer && (
                                                                     <div className="text-sm text-[#8A94AB]">（模型未返回内容）</div>
                                                                 )}
@@ -1466,10 +1523,11 @@ export default function QaPage() {
                                                     <div
                                                         role="status"
                                                         aria-live="polite"
-                                                        className={`flex items-center gap-2 px-4 pb-3 text-xs text-[#8A94AB] ${turn.answer ? 'pt-2.5' : ''}`}
+                                                        className={`flex flex-wrap items-center gap-2 px-4 pb-3 text-xs text-[#64748B] ${turn.answer ? 'pt-2.5' : ''}`}
                                                     >
                                                         <LoadingOutlined className="text-[#5B8DEF]" />
                                                         <span>{turn.answer ? '正在生成…' : (currentStep?.state === 'running' ? currentStep.stage + '…' : turn.trace?.length ? '正在综合检索结果…' : '正在检索本体图谱…')}</span>
+                                                        {turn.startedAt && <AgentClock startedAt={turn.startedAt} trace={turn.trace} />}
                                                     </div>
                                                 )}
                                                 {/* 元信息收进卡片底部：模型 / 延迟是这条回答自身的属性，
@@ -1484,6 +1542,29 @@ export default function QaPage() {
                                                     </div>
                                                 )}
                                             </div>
+                                        )}
+                                        {projectId && report && !turn.streaming && <InferenceReport key={turn.id}
+                                            projectId={projectId} initial={report} historical={!!turn.historicalSnapshot}
+                                            onQuery={value => { setQuestion(value); inputRef.current?.focus(); }} />}
+                                        {mapCount > 0 && !turn.streaming && (
+                                            <details id={'qa-map-' + turn.id} className="mt-3 rounded-xl border border-blue-100 bg-[#f5f8ff] p-3"
+                                                open={mapOpen}
+                                                onToggle={event => {
+                                                    const open = event.currentTarget.open;
+                                                    if (open !== mapOpen) setTurns(prev => prev.map(t => t.id === turn.id ? { ...t, mapOpen: open } : t));
+                                                }}>
+                                                <summary className="cursor-pointer text-xs font-medium text-[#2A57C6]">
+                                                    关联拓扑 · {mapCount} 条路线
+                                                </summary>
+                                                {mapOpen && <ConnectionMaps sources={turn.sources}
+                                                    focusRef={highlightSource?.turn === i ? highlightSource.n : undefined}
+                                                    focusNode={nodeFocus?.turn === i ? nodeFocus.name : undefined}
+                                                    onLocateSource={ref => handleCite(i, ref)}
+                                                    onQuery={value => {
+                                                        setQuestion(value);
+                                                        requestAnimationFrame(() => inputRef.current?.focus());
+                                                    }} />}
+                                            </details>
                                         )}
                                         {turn.sources.length > 0 && (
                                             /* 溯源证据区：把「引用」和「答案正文」分成两层。
@@ -1502,7 +1583,7 @@ export default function QaPage() {
                                                     className="group flex w-full items-center gap-2 rounded-[7px] text-left text-[11.5px] text-[#66738F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[rgba(91,141,239,0.35)]"
                                                 >
                                                     <span className="tk-mark" aria-hidden />
-                                                    <span className="font-medium text-[#3B4A63]">{hasTopology ? '溯源引用与链路图' : '溯源引用'}</span>
+                                                    <span className="font-medium text-[#3B4A63]">溯源引用</span>
                                                     <span className="tk-mono text-[10.5px] text-[#8A94AB]">
                                                         {scopeDocument ? `${citedSources.length} 条引用 · ${turn.sources.length} 条检索证据` : `${turn.sources.length} 条引用`}
                                                     </span>
@@ -1528,16 +1609,6 @@ export default function QaPage() {
                                                 )}
                                                 {turn.sourcesOpen && (
                                                 <div className="mt-3 space-y-3 rounded-xl bg-slate-50 p-2">
-                                        {hasTopology && (
-                                            <ConnectionMaps sources={turn.sources} cited={scopeDocument ? cited : undefined}
-                                                focusRef={highlightSource?.turn === i ? highlightSource.n : undefined}
-                                                focusNode={nodeFocus?.turn === i ? nodeFocus.name : undefined}
-                                                onLocateSource={(ref) => handleCite(i, ref)}
-                                                onQuery={value => {
-                                                setQuestion(value);
-                                                requestAnimationFrame(() => inputRef.current?.focus());
-                                            }} />
-                                        )}
                                                     {turn.sources.map((s, k) => (
                                                         <div key={k} id={`qa-source-${i}-${k}`}>
                                                             <SourceCard
@@ -1545,7 +1616,11 @@ export default function QaPage() {
                                                                 source={s}
                                                                 projectId={projectId ?? undefined}
                                                                 highlighted={highlightSource?.turn === i && highlightSource.n === k + 1}
-                                                                onLocateNode={(name) => setNodeFocus({ turn: i, name })}
+                                                                onLocateNode={(name) => {
+                                                                    setNodeFocus({ turn: i, name });
+                                                                    setTurns(prev => prev.map(t => t.id === turn.id ? { ...t, mapOpen: true } : t));
+                                                                    document.getElementById('qa-map-' + turn.id)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                                                }}
                                                             />
                                                         </div>
                                                     ))}

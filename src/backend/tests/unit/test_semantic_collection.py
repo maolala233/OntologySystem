@@ -64,12 +64,18 @@ def test_rule_mining_consumes_doc_rules(db, project, monkeypatch):
     from app.infrastructure.database import OntologyRule, Project
     from app.tasks.pipeline_tasks import _mine_business_rules
 
+    from app.infrastructure.database import DocumentChunk, UploadedDocument
+    quote = "若质押合同关联保证金账户，则须签署。"
+    doc = UploadedDocument(project_id=project.id, filename="规则.txt", file_path="/tmp/r.txt",
+                           parse_status="parsed")
+    db.add(doc); db.flush()
+    db.add(DocumentChunk(document_id=doc.id, chunk_index=0, text=quote, char_start=0,
+                         char_end=len(quote)))
     project.graph_data = {"schema": {
         "classes": [{"label": "质押合同"}, {"label": "保证金账户"}],
         "object_properties": [{"label": "关联", "domain": "质押合同", "range": "保证金账户"}],
         "business_rules": [
-            {"statement": "保证金质押必须签署承诺函", "kind": "约束",
-             "evidence": "合同签订!D15"},
+            {"statement": quote, "kind": "约束", "evidence": quote},
             {"kind": "约束", "evidence": "缺 statement 的脏行"},
         ],
     }}
@@ -87,7 +93,7 @@ def test_rule_mining_consumes_doc_rules(db, project, monkeypatch):
                         fake_llm_rule_suggestions)
     res = _mine_business_rules(db, project.id)
     assert res["doc_rules"] == 1                     # 脏行被过滤
-    assert captured["doc_rules"][0]["evidence"] == "合同签订!D15"
+    assert captured["doc_rules"][0]["evidence"] == quote
     rows = db.query(OntologyRule).filter(OntologyRule.project_id == project.id).all()
     assert len(rows) == 1 and rows[0].then_predicate == "须签署"
 

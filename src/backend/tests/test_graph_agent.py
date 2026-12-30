@@ -115,7 +115,10 @@ def test_react_observations_drive_actions_and_stream_before_answer():
     assert result.sources[-1].verified_claims["rule_id"] == 10
     assert model.prompts[1]["observations"][0]["rows"] == ["#3 天文中心（实验室）"]
     assert "授权访问" in model.prompts[2]["evidence"]["2"]
-    assert [e for e, _ in events if e != "trace"] == ["sources", "sources", "token", "done"]
+    emitted = [e for e, _ in events if e != "trace"]
+    # 工具结果与生成后证据拓扑挂接都可能追加 sources；token/done 的流式契约不变。
+    assert [e for e in emitted if e != "sources"] == ["token", "done"]
+    assert emitted.count("sources") >= 2 and emitted[-1] == "done"
     assert [s["tool"] for s in result.retrieval_trace if s["tool"]] == ["neighbors", "apply_rules"]
     assert all(s["state"] == "done" for s in result.retrieval_trace)
 
@@ -386,7 +389,8 @@ def test_content_is_not_a_path_or_rule_premise_and_limits_are_visible(monkeypatc
         final("已核对的原文未说明观测时间 [1][2]。"),
     )
     response = agent.run_agent(query("天文中心何时观测？"), DB(), model)
-    assert not response.failed and response.retrieval_trace[-1]["state"] == "partial"
+    # R5：生成状态只反映真实执行结果，不再按答案中的“未说明”等词判定 partial。
+    assert not response.failed and response.retrieval_trace[-1]["state"] == "done"
 
 
 def test_reverse_walk_does_not_multiply_the_same_evidence():
@@ -418,7 +422,8 @@ def test_disclosed_gap_is_marked_partial_without_auditing(monkeypatch):
         final("《科研规范》的天文中心章节未列出开放时段 [1][2]。"),
     )
     result = agent.run_agent(query("天文中心的开放时段？"), DB(), model)
-    assert not result.failed and result.retrieval_trace[-1]["state"] == "partial"
+    # R5：正常生成即显示完成，缺损/范围说明由报告与证据承载，不再靠文本关键词判状态。
+    assert not result.failed and result.retrieval_trace[-1]["state"] == "done"
 
 
 def test_ask_recovers_json_action_from_surrounding_prose(monkeypatch):

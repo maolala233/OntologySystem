@@ -15,6 +15,7 @@ import { CqCoverageReport, CqEvaluationRow, CqRow, cqApi } from '../../../api/cq
 import EllipsisTip from '../../../shared/EllipsisTip';
 
 const SOURCE_META: Record<string, { color: string; text: string }> = {
+    auto: { color: 'cyan', text: '自动生成' },
     manual: { color: 'blue', text: '人工' },
     evolution: { color: 'purple', text: '进化生成' },
 };
@@ -191,7 +192,12 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
         setEvaluating(true);
         try {
             const ev = await cqApi.evaluate(projectId);
-            message.success(`评测完成：${ev.answerable_count}/${ev.total_cq} 可回答，覆盖率 ${(ev.coverage_rate * 100).toFixed(0)}%`);
+            const pending = ev.results.filter(r => r.judged === false).length;
+            if (pending) message.warning(`已确认 ${ev.answerable_count} 项可回答，另有 ${pending} 项待复核`);
+            else {
+                const gaps = ev.results.filter(r => r.assessment === 'source_missing').length;
+                message.success(`评测完成，严格通过 ${ev.answerable_count}/${ev.total_cq}${gaps ? `，其中未通过的题目有 ${gaps} 题原文缺值` : ''}`);
+            }
             const evals = await cqApi.evaluations(projectId, 10);
             setEvaluations(evals.items || []);
             setActiveEvalId(ev.id);
@@ -227,7 +233,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                 row.answer_criteria
                     ? (
                         <Tooltip title={`判定标准：${row.answer_criteria}`}>
-                            <span>{q}</span>
+                            <span>{row.standard && <Tag>{row.standard}</Tag>}{q}</span>
                         </Tooltip>
                     )
                     : <EllipsisTip text={q} />
@@ -276,13 +282,23 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
             ellipsis: true,
         },
         {
-            title: '可回答',
+            title: '判定标准',
+            dataIndex: 'standard',
+            width: 100,
+            render: (v?: string) => v ? <Tag color={v === '语义推导' ? 'purple' : 'blue'}>{v}</Tag> : '—',
+        },
+        {
+            title: '评测结果',
             dataIndex: 'answerable',
-            width: 88,
-            render: (v: boolean, row: any) => (
-                <Tooltip title={v ? `检索到 ${row.source_count} 条引用` : '未检索到任何证据来源'}>
+            width: 108,
+            render: (v: boolean, row: any) => row.judged === false
+                ? <Tooltip title={row.missing || '模型尚未完成复核'}><Tag color="gold">待复核</Tag></Tooltip>
+                : row.assessment === 'partial' ? <Tag color="orange">范围不全</Tag>
+                : row.assessment === 'source_missing' ? <Tag color="gold">原文缺值</Tag>
+                : (
+                <Tooltip title={v ? `检索到 ${row.source_count} 条引用` : row.missing || '已检索证据未满足问题要求'}>
                     <Tag icon={v ? <CheckCircleOutlined /> : <CloseCircleOutlined />}
-                         color={v ? 'success' : 'error'}>{v ? '可回答' : '失败'}</Tag>
+                         color={v ? 'success' : row.inventory?.empty ? 'gold' : 'error'}>{v ? '可回答' : row.inventory?.empty ? '原文缺值' : '未通过'}</Tag>
                 </Tooltip>
             ),
         },
@@ -304,8 +320,8 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                 message="评测问题（Competency Questions）是「用户会拿这套知识图谱问什么」"
                 description={(
                     <div className="text-sm space-y-1">
-                        <p>写下你最关心的 3~10 个业务问题（例如「某公司投资了哪些机构？」）。系统会：</p>
-                        <p>① 抽取前把它们注入 AI 抽取范围，减少无关噪声；② 每次抽取后自动试答并生成评测报告；③ 发布新版本时作为「发布门控」的评分依据——新版本答得不如旧版，发布会被拒绝。</p>
+                        <p>想看例子可直接写“请举例”。询问“有哪些”时，系统会核对全部成员与所问字段。</p>
+                        <p>展开评测结果可查看原文缺值、未覆盖的范围，或语义推导使用的前提和规则。</p>
                     </div>
                 )}
             />
@@ -327,7 +343,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                                 }))}
                             />
                         )}
-                        <Tooltip title={canEdit ? '检索式试答每条启用的 CQ，生成跑通率/证据覆盖率' : ''}>
+                        <Tooltip title={canEdit ? '评估检索证据能否支持回答。覆盖率不代表答案准确率' : ''}>
                             <Button size="small" type="primary" icon={<ThunderboltOutlined />}
                                     loading={evaluating}
                                     disabled={items.filter((r) => r.enabled).length === 0}
@@ -343,9 +359,16 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                         <Space wrap>
                             <Tag color="geekblue">{TRIGGER_META[activeEval.trigger] || activeEval.trigger}</Tag>
                             <span className="text-sm">
-                                可回答 <b>{activeEval.answerable_count}</b> / {activeEval.total_cq}
+                                严格通过 <b>{activeEval.answerable_count}</b> / {activeEval.total_cq}
                             </span>
-                            <span className="text-sm">证据覆盖率 <b>{(activeEval.coverage_rate * 100).toFixed(0)}%</b></span>
+                            <span className="text-sm">检索命中 <b>{(activeEval.results ?? []).filter(r => r.retrieved ?? (r.source_count > 0)).length}</b> / {activeEval.total_cq}</span>
+                            {activeEval.results?.some(r => r.assessment === 'source_missing') &&
+                                <Tooltip title="已核对原文，所问字段存在空值。保留原始记录，不计入严格通过。">
+                                    <Tag color="gold">原文缺值 {activeEval.results.filter(r => r.assessment === 'source_missing').length} 题</Tag>
+                                </Tooltip>}
+                            {activeEval.results?.some(r => r.judged === false) &&
+                                <Tag color="gold">{activeEval.results.filter(r => r.judged === false).length} 项待复核，暂按 0 计入覆盖率</Tag>}
+                            <span className="text-sm" title="反映问题所需证据的覆盖程度，不能替代答案正确率">证据覆盖率 <b>{(activeEval.coverage_rate * 100).toFixed(0)}%</b></span>
                             <span className="text-xs text-gray-500">
                                 {activeEval.created_at ? String(activeEval.created_at).slice(0, 19).replace('T', ' ') : ''}
                             </span>
@@ -359,15 +382,26 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                             expandable={{
                                 expandedRowRender: (r: any) => (
                                     <div className="space-y-1 text-xs text-gray-600">
-                                        <div>检索到 <b>{r.source_count ?? 0}</b> 条引用，证据覆盖率 <b>{((r.coverage ?? 0) * 100).toFixed(0)}%</b>
+                                        {r.criteria && !r.spec_kind && <div><b>判定依据</b>　{r.criteria}</div>}
+                                        {r.reference_note && <div className="text-slate-500">{r.reference_note}</div>}
+                                        {r.source_gap && <div>原文说明「{r.source_gap}」</div>}
+                                        {r.scope_quote && <div>{r.standard === '样例回答' ? '样例出处' : '范围依据'}「{r.scope_quote}」</div>}
+                                        {r.derivation && <div className="rounded-lg bg-purple-50 p-3 leading-6">
+                                            <div><b>事实前提</b>　{r.derivation.premise}</div>
+                                            <div><b>适用规则</b>　{r.derivation.rule}</div>
+                                            <div><b>判断依据</b>　{r.derivation.reasoning}</div>
+                                        </div>}
+                                        {r.inventory ? <div className="rounded-lg bg-indigo-50 px-3 py-2">
+                                            原文清单核对 · 匹配 {r.inventory.matched}/{r.inventory.total} 项 · 原文缺值 {r.inventory.empty} 项 · 漏项 {r.inventory.missing} · 多余或不符 {r.inventory.extra}
+                                        </div> : <div>检索到 <b>{r.source_count ?? 0}</b> 条结果{r.attribute_sample && '，已补充实例属性样本'}，证据覆盖率 <b>{((r.coverage ?? 0) * 100).toFixed(0)}%</b>
                                             {r.judged
-                                                ? (r.answerable ? '（答对且答全）' : '（证据不足或答案不完整）')
-                                                : (r.answerable ? '（达到引用阈值，尚未做答对答全复核）' : '（引用不足）')}</div>
+                                                ? (r.answerable ? '（模型判断现有证据可回答）' : '（证据不足或答案不完整）')
+                                                : (r.retrieved ? '（已检索到相关内容，尚未完成复核）' : r.answerable ? '（达到引用阈值，尚未复核）' : '（引用不足）')}</div>}
                                         {r.answer && (
                                             <div>答案：<span className="text-gray-800">{r.answer}</span></div>
                                         )}
                                         {r.missing && (
-                                            <div>还缺：<span className="text-amber-700">{r.missing}</span></div>
+                                            <div>{r.judged === false ? '复核状态' : '还缺'}：<span className="text-amber-700">{r.missing}</span></div>
                                         )}
                                         {r.gap && (
                                             <div className="flex flex-wrap items-center gap-2">
@@ -460,7 +494,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                                         {r.spec_kind === 'shared' && (
                                             <div>验收方式：共享关系（双分支交点 + 身份等价记录）</div>
                                         )}
-                                        {r.criteria && (
+                                        {r.criteria && r.spec_kind && (
                                             <div>答案要点：{r.criteria}</div>
                                         )}
                                     </div>
@@ -482,7 +516,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
             <div className="border rounded p-3">
                 <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
                     <span className="font-medium">目标覆盖</span>
-                    <Tooltip title="每个能力问题（建模目标）应至少被一个类或关系支撑；未挂目标的元素说明模型里存在与业务目标无关的抽取">
+                    <Tooltip title="统计能匹配到本体类、关系或已知实例所属类的能力问题。">
                         <QuestionCircleOutlined className="text-gray-400" />
                     </Tooltip>
                 </div>
@@ -494,7 +528,7 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                         <div className="space-y-2">
                             <Space wrap>
                                 <Tag color="geekblue">
-                                    覆盖 {coverage.covered_cq}/{coverage.total_cq}
+                                    已关联本体元素 {coverage.covered_cq}/{coverage.total_cq}
                                 </Tag>
                                 <span className="text-sm">
                                     类挂接 <b>{coverage.class_linked}</b>/{coverage.class_total}
@@ -503,12 +537,13 @@ const CqPanel: React.FC<Props> = ({ projectId, open }) => {
                                     关系挂接 <b>{coverage.relation_linked}</b>/{coverage.relation_total}
                                 </span>
                                 <span className="text-sm text-gray-500">
-                                    CQ 覆盖率 <b>{(coverage.coverage_rate * 100).toFixed(0)}%</b>
+                                    问题映射率 <b>{(coverage.coverage_rate * 100).toFixed(0)}%</b>
                                 </span>
                             </Space>
+                            <p className="text-xs text-slate-500">问题能关联到类、关系或明确实例所属的类，即计入映射。答案是否正确完整，请查看 CQ 评测结果。</p>
                             {coverage.uncovered_cq.length > 0 && (
                                 <Alert type="warning" showIcon
-                                       message={`${coverage.uncovered_cq.length} 条目标没有任何元素支撑`}
+                                       message={`${coverage.uncovered_cq.length} 个问题尚未匹配到本体元素`}
                                        description={coverage.uncovered_cq.slice(0, 5).map((x) => x.question).join('；')} />
                             )}
                             <Table

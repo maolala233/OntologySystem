@@ -1010,16 +1010,33 @@ def _t_query_graph(ctx: McpContext, db: Session, args: dict) -> dict:
     # 语义推理产物不得冒充事实，供调用方在答案中显式区分来源
     if args.get("include_inferred"):
         try:
-            from app.api.reports import _inference_origin, _inference_rows
-
-            inferred_rows = _inference_rows(db, ctx.project.id)
-            out["inferred"] = [
-                {"subject": r.subject_label, "predicate": r.predicate_label,
-                 "object": r.object_label, "origin": _inference_origin(r)}
-                for r in inferred_rows[:50]
-            ]
-            out["inferred_count"] = len(inferred_rows)
+            out.update(inferred=[], inferred_count=0, inferred_truncated=True)
             out["inference_note"] = "inferred 为语义推理产物（本体公理/规则推导），非原始事实记载"
+            # Unified rule.v2 report summary (same counts as QA/build inference-report).
+            try:
+                from app.adapters.retrieval import RetrievalQuery
+                from app.services.inference_report import get_report
+                from app.services.topology_query import snapshot_id
+                snap = snapshot_id(db, ctx.project.id)
+                rep = get_report(db, RetrievalQuery(project_id=ctx.project.id,
+                                                    question="项目推理分析",
+                                                    retrieval_snapshot=snap))
+                out["inference_report"] = {
+                    k: rep.summary.get(k) for k in
+                    ("snapshot", "engine_version", "rule_digest", "facts", "rules_declared",
+                     "rules_executable", "rules_executed", "rules_hit", "quarantined_rules",
+                     "skipped_rules", "templates", "derived", "types", "constraints",
+                     "counts", "complete", "limits")
+                }
+                # Use the same effective plan as QA, never mix old materialised rows with v2.
+                page = rep.page(category="rule", limit=50, paths=False)
+                out["inferred"] = [{"subject": e["subject"], "predicate": e["predicate"],
+                                    "object": e["object"], "origin": e["reason"],
+                                    "rule_id": e.get("rule_id")} for e in page["items"]]
+                out["inferred_count"] = page["total"]
+                out["inferred_truncated"] = not rep.summary["complete"] or page["total"] > len(page["items"])
+            except Exception as rep_err:  # noqa: BLE001
+                logger.warning(f"[mcp] 统一推理报告附带失败，忽略：{rep_err}")
         except Exception as e:
             logger.warning(f"[mcp] 推理三元组附带失败，忽略：{e}")
     return _text_content(out)

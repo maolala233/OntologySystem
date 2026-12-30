@@ -318,6 +318,7 @@ services:
   mysql:
     command:
       - --character-set-server=utf8mb4
+      - --max-allowed-packet=512M
       - --collation-server=utf8mb4_unicode_ci
       - --default-time-zone=+08:00
       - --max-connections=200

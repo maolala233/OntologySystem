@@ -74,13 +74,14 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersi
   // 与资产详情 / 图谱页左栏的「类 / 实例 / 关系 / 属性」同一套：标签前荧光圆点、
   // 等宽彩色数字，四项共用一个浅面，不再在卡里再切四块小卡。
   // 右角给一枚同色淡底图标块（与「我的项目」统计卡同一件装饰），把右侧那片空白填掉
+  const effective = summary.axioms.effective;
   const statCards = [
     { title: '类', value: summary.schema.classes_total, c: '#6D3FD8', t: 'rgba(139,92,246,0.16)', icon: <AppstoreOutlined /> },
     // 「关系」与骨架/项目列表同口径：关系类型数（object properties）。此前取 total_edges，
     // 把 instance_of/subclass_of 等类型与层级边也算进来，上百个关系类型会显示成几百条边。
     { title: '关系类型', value: summary.relation_stats?.relation_types ?? summary.schema?.object_properties_total ?? 0, c: '#1B87AD', t: 'rgba(27,135,173,0.14)', icon: <PartitionOutlined /> },
     { title: '实例', value: summary.instances.total, c: '#2F62D8', t: 'rgba(91,141,239,0.16)', icon: <ClusterOutlined /> },
-    { title: '公理', value: summary.axioms.total, c: '#B8790F', t: 'rgba(242,185,80,0.24)', icon: <SafetyCertificateOutlined /> },
+    { title: '有效规则与公理', value: effective?.length ?? '—', c: '#B8790F', t: 'rgba(242,185,80,0.24)', icon: <SafetyCertificateOutlined /> },
   ];
   // R27：映射模板命中 / 机器诊断（有数据才展示这一行）
   const showQualityStrip = !!summary.mapping_template_hits;
@@ -103,7 +104,7 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersi
               )}
               <Button size="small" type="primary" ghost icon={<ReadOutlined />}
                       onClick={() => setAxiomOpen(true)}>
-                公理查看
+                查看公理与发现
               </Button>
               <Button size="small" type="primary" ghost icon={<NodeIndexOutlined />}
                       onClick={() => navigate(`/projects/${projectId}/result?tab=graph`)}>
@@ -173,7 +174,7 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersi
                   {st.title}
                 </div>
                 <div className="tk-mono mt-1.5 text-[23px] font-semibold leading-none" style={{ color: st.c }}>
-                  {Number(st.value ?? 0).toLocaleString('zh-CN')}
+                  {st.value === '—' ? st.value : Number(st.value ?? 0).toLocaleString('zh-CN')}
                 </div>
               </div>
               {/* 右角图标块：同色淡底 + 深一档图标色（与「我的项目」统计卡同一件装饰） */}
@@ -185,7 +186,6 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersi
           ))}
         </div>
       </div>
-      {/* R27：目标覆盖 / 列规则 / 模板命中 / 机器诊断（一行细指标，不抢主统计带） */}
       {showQualityStrip && (
         <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#8A94AB]">
           {summary.mapping_template_hits ? <span>映射模板命中 <b style={{ color: '#6D3FD8' }}>{summary.mapping_template_hits}</b>（零 LLM 复用）</span> : null}
@@ -220,8 +220,7 @@ const BuildResultsPanel: React.FC<Props> = ({ projectId, summary, publishedVersi
           </div>
         );
       })()}
-      <AxiomDrawer projectId={projectId} open={axiomOpen}
-                   onClose={() => setAxiomOpen(false)} />
+      <AxiomDrawer rules={effective} open={axiomOpen} onClose={() => setAxiomOpen(false)} />
       <style>{`
         /* 取消发布：中性描边 + 灰字（压过页面的次要按钮配色），hover 才转冷调红（2026-11-17） */
         .br-unpublish.ant-btn:not(:disabled) { color: #8A94AB !important; }

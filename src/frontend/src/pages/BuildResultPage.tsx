@@ -28,6 +28,7 @@ import dataOntologyApi from '../api/dataOntology';
 import StructuredResultPage from '../features/data-ontology/StructuredResultPage';
 import { PROJECT_STATUS } from '../shared/projectStatus';
 import { findTreeKeysByNodeId, makeInstanceTreeKey, treeNodeId } from '../shared/treeKey';
+import { useTreeViewport } from '../shared/useTreeViewport';
 import { useImeSafeSearch } from '../shared/useImeSafeSearch';
 import { useBuilderStore } from '../features/builder/store';
 import { spacingLabel } from '../components/OntologyGraph/graphLabels';
@@ -116,6 +117,7 @@ const DocBuildResultPage: React.FC = () => {
         query: treeSearchQuery,
         inputProps: treeSearchInputProps,
     } = useImeSafeSearch(200);
+    const treeViewport = useTreeViewport();
     const [manualExpandedKeys, setManualExpandedKeys] = useState<Set<string>>(new Set());
     // 节点间距（0–100）：控件摆在工具条里，值由页面持有再传给画布（受控模式）
     const [nodeSpacing, setNodeSpacing] = useState(50);
@@ -167,9 +169,10 @@ const DocBuildResultPage: React.FC = () => {
         }
         const promise = (async () => {
             setInstanceLoading(true);
+            setInstanceError(false);
             try {
                 const counts = classCountsRef.current;
-                if (bundleRef.current && wanted.length > 1 && Object.keys(counts).every(k => wanted.includes(k))) {
+                if (bundleRef.current && wanted.length > 1 && Object.keys(counts).every(k => !counts[k] || wanted.includes(k))) {
                     try {
                         const bundle = await projectsApi.getInstanceBundle(pid, signal);
                         if (signal.aborted) return;
@@ -222,6 +225,7 @@ const DocBuildResultPage: React.FC = () => {
                 wanted.forEach(l => loadedClassesRef.current.add(l));
             } catch (e: any) {
                 if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
+                if (!signal.aborted) setInstanceError(true);
                 if (!signal.aborted) message.error(e?.message === 'snapshot_changed'
                     ? '图谱版本已更新，请刷新后重新展开' : '实例分批加载失败，请稍后重试');
             } finally {
@@ -339,6 +343,9 @@ const DocBuildResultPage: React.FC = () => {
         setFusion(undefined);
         setGraphNodes([]);
         setGraphEdges([]);
+        setManualExpandedKeys(new Set());
+        setInstanceLoading(false);
+        setInstanceError(false);
         setTotalInstanceCount(0);
         setClassCounts({});
         loadedClassesRef.current = new Set();
@@ -355,6 +362,12 @@ const DocBuildResultPage: React.FC = () => {
 
     // ── 左侧列表树（与资产中心同款：类 → 实例）──
     const searching = !!treeSearchQuery.trim();
+    const [instanceError, setInstanceError] = useState(false);
+    const searchLabels = useMemo(() => Object.keys(classCounts).filter(k => classCounts[k] > 0), [classCounts]);
+    const searchPending = searching && searchLabels.some(k => !loadedClassesRef.current.has(k));
+    useEffect(() => {
+        if (isLeftPanelExpanded && searching && searchLabels.length) void loadInstances(searchLabels);
+    }, [isLeftPanelExpanded, treeSearchQuery, searchLabels, loadInstances]);
     const visibleKeys = searching ? null : manualExpandedKeys;
     const treeNodes = useMemo(() => {
         if (!isLeftPanelExpanded) return [];
@@ -430,25 +443,22 @@ const DocBuildResultPage: React.FC = () => {
         return keys.length ? keys : [selectedNode.id];
     }, [listTreeData, selectedNode]);
 
+    const applyTreeExpansion = (keys: Set<string>) => {
+        setManualExpandedKeys(keys);
+        setExpandedNodeIds(new Set(keys));
+        const labels = Array.from(keys, k => nodeById.get(k)?.data?.label).filter(Boolean) as string[];
+        if (labels.length && searchLabels.length) void loadInstances(labels);
+    };
     const expandAllInstances = () => {
-        const classIdsWithInstances = new Set<string>();
-        const labels: string[] = [];
-        for (const classNode of classNodes) {
-            const label = classNode.data?.label || '';
-            const total = classCounts[label] ?? (classToInstances.get(String(classNode.id)) || []).length;
-            if (total > 0) {
-                classIdsWithInstances.add(String(classNode.id));
-                if (label) labels.push(label);
-            }
+        const ids = new Set<string>();
+        for (const node of classNodes) {
+            const id = String(node.id);
+            if (classCounts[node.data?.label] || classToInstances.get(id)?.length) ids.add(id);
         }
-        setExpandedNodeIds(classIdsWithInstances);
-        if (!classIdsWithInstances.size) message.info('当前没有实例节点');
-        else void loadInstances(labels);
+        if (!ids.size) message.info('当前没有实例节点');
+        applyTreeExpansion(ids);
     };
-
-    const collapseAllInstances = () => {
-        setExpandedNodeIds(new Set());
-    };
+    const collapseAllInstances = () => applyTreeExpansion(new Set());
 
     // 面包屑：项目名来自 store，未就绪时用「项目详情」占位，避免标题闪变
     const breadcrumbs = [
@@ -734,9 +744,10 @@ const DocBuildResultPage: React.FC = () => {
                                             <Tooltip title={listTreeAllExpanded ? '全部收起' : '全部展开'}>
                                                 <Button type="text" size="small" className="ap-icon-btn"
                                                     icon={listTreeAllExpanded ? <ShrinkOutlined /> : <ExpandOutlined />}
-                                                    onClick={() => setManualExpandedKeys(listTreeAllExpanded
+                                                    aria-label={listTreeAllExpanded ? '全部收起' : '全部展开'}
+                                                    onClick={() => applyTreeExpansion(listTreeAllExpanded
                                                         ? new Set()
-                                                        : new Set(listTreeData.map((n: any) => n.key)))} />
+                                                        : new Set(listExpandableNodes.map((n: any) => n.key)))} />
                                             </Tooltip>
                                         </div>
                                     </div>
@@ -751,8 +762,12 @@ const DocBuildResultPage: React.FC = () => {
                                         prefix={<SearchOutlined style={{ color: '#6E7B99' }} />}
                                     />
                                 </div>
-                                <div className="flex-1 overflow-auto p-2">
-                                    {treeSearchQuery && listTreeData.length === 0 ? (
+                                <div ref={treeViewport.ref} className="graph-tree-viewport min-h-0 flex-1 overflow-auto p-2">
+                                    {searchPending && !instanceError ? (
+                                        <div role="status" className="p-4 text-center text-[#9BC0F7]">正在检索全部实例…</div>
+                                    ) : searchPending ? (
+                                        <Button type="link" onClick={() => void loadInstances(searchLabels)}>实例加载失败，点击重试</Button>
+                                    ) : searching && listTreeData.length === 0 ? (
                                         <EmptyState
                                             tone="dark"
                                             className="h-full min-h-[220px]"
@@ -762,26 +777,10 @@ const DocBuildResultPage: React.FC = () => {
                                             onAction={() => setTreeSearchValue('')}
                                         />
                                     ) : (
-                                        <Tree height={540} virtual
+                                        <Tree height={treeViewport.height} virtual
                                             showIcon
                                             expandedKeys={Array.from(manualExpandedKeys)}
-                                            onExpand={(keys) => {
-                                                const keySet = new Set((keys as string[]).map(String));
-                                                setManualExpandedKeys(keySet);
-                                                const classKeys = Array.from(keySet).filter(k => !k.includes('::inst::'));
-                                                setExpandedNodeIds(prev => {
-                                                    const next = new Set(prev);
-                                                    for (const k of classKeys) {
-                                                        if (keySet.has(k)) next.add(k);
-                                                        else next.delete(k);
-                                                    }
-                                                    return next;
-                                                });
-                                                const labels = classKeys
-                                                    .map(k => nodeById.get(k)?.data?.label)
-                                                    .filter(Boolean) as string[];
-                                                if (labels.length) void loadInstances(labels);
-                                            }}
+                                            onExpand={keys => applyTreeExpansion(new Set(keys.map(String)))}
                                             selectedKeys={treeSelectedKeys}
                                             onSelect={onTreeSelect}
                                             treeData={listTreeData as any}

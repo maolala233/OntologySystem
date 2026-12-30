@@ -66,7 +66,9 @@ src/backend/reports/
 
 # 设计文档与测试（仅本地保留，不入库）
 docs/design/
-src/backend/tests/
+src/backend/tests/*
+!src/backend/tests/reasoning_v2/
+!src/backend/tests/reasoning_v2/*.py
 
 # 本地耗时剖析产物（报告/截图/补丁包，不入库）
 pipeline_profile_*.json
@@ -107,3 +109,6 @@ scripts/model_service_monitor.py
 
 # 结构化数据本体的数据源文件（运行时生成，含真实数据，不入库）
 data_ontology_store/
+
+# 本地生成的验收夹具与截图（可用 scripts/reasoning_v2_fixtures.py 重建，不入库）
+/tests/

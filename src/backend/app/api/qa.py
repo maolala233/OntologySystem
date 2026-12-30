@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, load_only
 
-from app.adapters.provider import build_legacy_llm_config
+from app.adapters.provider import build_legacy_llm_config, resolve_provider, ModelPurpose
 from app.adapters.connectivity import history_sources
 from app.services.qa_paths import entity_scope, previous_scope
 from app.adapters.retrieval import QAResult, RetrievalQuery, RetrievedSource, iter_answer, query_with_repair
@@ -94,24 +94,64 @@ def _build_llm(db: Session, project_id: int,
         # thinking 结构体方言关思考，否则长 prompt 缝合调用稳超 330s 硬闸/吐空壳响应）；
         # llm_timeout/max_retries 作客户端级缺省——QA/诊断等未显式传的调用统一受配置管
         params = row.params or {}
-        return LLMClient(interactive=True, api_key=api_key, base_url=row.base_url, model=row.model_name,
-                         think_mode="disabled" if params.get("disable_think") else None,
-                         default_timeout=params.get("llm_timeout"),
-                         default_max_retries=params.get("max_retries"),
-                         streaming_enabled=params.get("streaming_enabled"))
-    try:
-        cfg = build_legacy_llm_config(db, project_id)
-    except Exception as e:  # noqa: BLE001 —— 无模型配置时确定性问答仍须可用
-        logger.warning(f"[qa] 未解析到问答模型配置，按无模型降级：{e}")
+        base_url, model = row.base_url, row.model_name
+    else:
+        # Resolve the chat row first. Older installations may only have extraction models.
+        try:
+            provider = resolve_provider(ModelPurpose.CHAT, project_id, db=db)
+            base_url, model, api_key = provider.base_url, provider.model_name, provider.api_key
+            params = provider.params or {}
+        except Exception as exc:
+            if getattr(exc, "code", None) != "PROVIDER_UNAVAILABLE":
+                raise
+            try:
+                params = build_legacy_llm_config(db, project_id)
+            except Exception:
+                return None
+            base_url, model, api_key = params.get("base_url"), params.get("model"), params.get("api_key")
+    if not base_url or not model:
         return None
-    if not cfg.get("base_url") or not cfg.get("model"):
-        return None
-    return LLMClient(interactive=True, api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
-                     model=cfg.get("model"),
-                     think_mode="disabled" if cfg.get("disable_think") else None,
-                     default_timeout=cfg.get("llm_timeout"),
-                     default_max_retries=cfg.get("max_retries"),
-                     streaming_enabled=cfg.get("streaming_enabled"))
+    client = LLMClient(interactive=True, api_key=api_key, base_url=base_url, model=model,
+                       think_mode="disabled" if params.get("disable_think") else None,
+                       default_timeout=params.get("llm_timeout") or 45,
+                       default_max_retries=params.get("max_retries"),
+                       streaming_enabled=params.get("streaming_enabled"))
+    client.qa_config_id = model_config_id
+    client.qa_total_timeout = params.get("qa_total_timeout")
+    return client
+
+
+class _QaStream(StreamingResponse):
+    """Keep proxies alive while a synchronous planner waits for its model."""
+    async def stream_response(self, send):
+        lock = asyncio.Lock()
+        started = asyncio.Event()
+        ended = False
+
+        async def serialized(message):
+            nonlocal ended
+            async with lock:
+                await send(message)
+                if message["type"] == "http.response.start":
+                    started.set()
+                elif not message.get("more_body", False):
+                    ended = True
+
+        async def heartbeat():
+            await started.wait()
+            while True:
+                await asyncio.sleep(15)
+                async with lock:
+                    if ended:
+                        return
+                    await send({"type": "http.response.body", "body": b": keepalive\n\n", "more_body": True})
+
+        task = asyncio.create_task(heartbeat())
+        try:
+            await super().stream_response(serialized)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def _sources_out(result: QAResult) -> list[dict]:
@@ -267,6 +307,8 @@ async def ask_question(
     cancel_event = threading.Event()
     done_event = threading.Event()
     query.cancel_event = cancel_event
+    if isinstance(llm, LLMClient):
+        llm.qa_cancel_event = cancel_event
 
     async def _watch_disconnect():
         try:
@@ -282,7 +324,7 @@ async def ask_question(
             return
 
     asyncio.create_task(_watch_disconnect())
-    return StreamingResponse(
+    return _QaStream(
         _sse_stream(db, project_id, user, question, query, llm, conversation_id,
                     done_event=done_event, cancel_event=cancel_event),
         media_type="text/event-stream",
@@ -500,6 +542,48 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
             done_event.set()
 
 
+@router.get("/{project_id}/qa/inference-report")
+def inference_report(project_id: int, snapshot: str = "", category: str = "", term: str = "",
+                     offset: int = 0, limit: int = 10, target: int | None = None,
+                     export: bool = False, direct_only: bool = False, report_id: str = "",
+                     user: User = Depends(require_module("qa")), db: Session = Depends(get_db)):
+    """Read only this project's current snapshot. Never accept a client-supplied cache key."""
+    _ensure_qa_access(db, project_id, user)
+    return _report_response(db, project_id, snapshot, category, term, offset, limit, target, export, direct_only, report_id)
+
+
+def _report_response(db, project_id, snapshot, category, term, offset, limit, target, export, direct_only, report_id=""):
+    from app.services.inference_report import LABELS, get_report
+    from app.services.topology_query import snapshot_id
+    if (category and category not in LABELS) or len(term) > 120 or not 1 <= limit <= 50 or offset < 0:
+        raise APIError("推理报告筛选参数无效", http_status=400)
+    current = snapshot_id(db, project_id)
+    if snapshot and snapshot != current:
+        raise APIError("图谱已更新，请重新获取推理报告", code="QA_SNAPSHOT_CHANGED", http_status=409)
+    query = RetrievalQuery(project_id=project_id, question="项目推理分析", retrieval_snapshot=current)
+    report = get_report(db, query)
+    if report_id and report_id != report.summary.get("report_id"):
+        raise APIError("规则版本已变化，请刷新推理报告", code="QA_SNAPSHOT_CHANGED", http_status=409)
+    group = ("direct" if direct_only else "") if target is not None else category
+    filters = dict(category=group, term=term.strip(), target=target)
+    if not export:
+        return report.page(**filters, offset=offset, limit=limit)
+
+    def stream():
+        # NDJSON keeps source locators, rule provenance and topology in each row.
+        yield json.dumps({"summary": report.summary, "filters": filters}, ensure_ascii=False) + "\n"
+        start = 0
+        while True:
+            page = report.page(**filters, after_id=start, limit=100, recount=False)
+            for item in page["items"]:
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+            if len(page["items"]) < 100:
+                return
+            start = page["items"][-1]["id"]
+    return StreamingResponse(stream(), media_type="application/x-ndjson",
+                             headers={"Content-Disposition": f'attachment; filename="inference-{project_id}.ndjson"'})
+
+
 class RetrievalRequest(BaseModel):
     """对外标准检索请求（2026-11-09）：mode 区分问答/非问答两种输出结构。"""
     question: str
@@ -703,6 +787,61 @@ def qa_conversations(
     return {"items": items[:max(1, min(limit, 200))]}
 
 
+def _restore_visuals(db, project_id, messages, snapshot):
+    """Bounded, read-only compatibility for pre-map answers in the same snapshot."""
+    from app.services import graph_agent as agent
+
+    remaining = 3
+    deadline = None
+    for message in reversed(messages):
+        if not remaining or (deadline and time.monotonic() >= deadline):
+            break
+        old = message["sources"]
+        if (not snapshot or snapshot != message["snapshot_id"] or not old
+                or message["status"] not in ("ok", "repaired")
+                or any(not isinstance(s, dict) or s.get("topology") for s in old)):
+            continue
+        kind = old[0].get("predicate")
+        if kind not in ("记录归属字段", "关联统计范围", "项目结构统计"):
+            continue
+        remaining -= 1
+        try:
+            query = RetrievalQuery(project_id=project_id, question=message["question"])
+            graph = agent.project_path_index(db, query, required=True)
+            if not graph:
+                break
+            deadline = deadline or time.monotonic() + .8
+            state = agent.SessionTools(graph, query, [], db=db)
+            state.deadline = deadline
+            if kind == "记录归属字段":
+                prepared = agent._record_listing(state)
+            elif kind == "关联统计范围":
+                args = agent.rank_args(state)
+                prepared = ("aggregate", "", state.execute("aggregate", args)) if args else None
+            else:
+                prepared = ("overview", "", agent._relationship_overview(state))
+            if not prepared:
+                continue
+            fresh = prepared[2].sources
+            if len(old) != len(fresh) or any(
+                s.get("quote") != new.quote or s.get("predicate") != new.predicate
+                or s.get("source_document_id") != new.source_document_id
+                or s.get("chunk_index") != new.chunk_index
+                or any((s.get("verified_claims") or {}).get(k) != (new.verified_claims or {}).get(k)
+                       for k in ("members", "group_ids"))
+                for s, new in zip(old, fresh)
+            ):
+                continue
+            if agent.connectivity.attach_evidence_maps(state, fresh):
+                message["sources"] = [
+                    dict(s, topology=dict(new.topology, restored=True)) if new.topology else s
+                    for s, new in zip(old, fresh)
+                ]
+        except Exception as exc:
+            logger.warning("Skipping historical QA map: %s", type(exc).__name__)
+            break
+
+
 @router.get("/{project_id}/qa/conversations/{conversation_id}")
 def qa_conversation_detail(
     project_id: int,
@@ -749,6 +888,7 @@ def qa_conversation_detail(
             "structured": getattr(r, "structured", None),
             "created_at": r.created_at.isoformat() if r.created_at else None,
         })
+    _restore_visuals(db, project_id, messages, current_snap)
     return {"id": conversation_id, "title": (rows[0].question or "").strip()[:40] or "未命名对话",
             "messages": messages, "snapshot_id": current_snap, "conversation_id": conversation_id}
 

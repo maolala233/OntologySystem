@@ -13,7 +13,6 @@ import threading
 import time
 from typing import Any, Optional
 
-from sqlalchemy import update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -137,21 +136,32 @@ def run_axiom_suggestions(db: Session, project_id: int,
     ents = db.query(Entity).filter(
         Entity.project_id == project_id,
         Entity.is_class_node.is_(False),
-        Entity.status != "merged",
+        Entity.status.in_(("approved", "auto")),
     ).all()
-    rels = db.query(Relation).filter(Relation.project_id == project_id).all()
-    proj = db.query(Project).filter(Project.id == project_id).first()
-    if proj is None:
-        return {"candidates": 0, "review_created": 0, "deduped": 0, "skipped": "project_not_found"}
-    schema = (proj.graph_data or {}).get("schema") \
-        if isinstance(proj.graph_data, dict) else None
-
+    active_ids = {e.id for e in ents}
+    rels = [r for r in db.query(Relation.subject_id, Relation.predicate, Relation.object_id).filter(
+        Relation.project_id == project_id, Relation.is_class_edge.is_(False),
+        Relation.status.in_(("approved", "auto"))).order_by(Relation.id)
+        if r.subject_id in active_ids and r.object_id in active_ids]
+    metadata = db.query(Project.graph_data["schema"], Project.graph_data["axiom_scan_cache"]).filter(
+        Project.id == project_id).first()
+    if metadata is None:
+        return {"skipped": "project_not_found", "candidates": 0, "review_created": 0}
+    schema = metadata[0] if isinstance(metadata[0], dict) else {}
+    _cache = metadata[1] if isinstance(metadata[1], dict) else {}
     rel_dicts = [{"subject_id": r.subject_id, "predicate": r.predicate,
                   "object_id": r.object_id,
                   "subject_label": "", "object_label": ""}
                  for r in rels]
     # 公理扫描缓存：同一份骨架 + 同类/关系规模 + 同一通道，重复构建不再重跑 LLM。
+    digest = hashlib.sha256()
+    for ent in sorted(ents, key=lambda e: e.id):
+        digest.update(json.dumps([ent.id, ent.class_label, ent.label, ent.props], sort_keys=True,
+                                 default=str, ensure_ascii=False).encode())
+    for rel in rels:
+        digest.update(json.dumps([rel.subject_id, rel.predicate, rel.object_id]).encode())
     cache_key = hashlib.sha256(json.dumps({
+        "policy": 5, "facts_digest": digest.hexdigest(), "schema": schema,
         "channel": channel,
         "classes": sorted(str(c.get("label")) for c in (schema or {}).get("classes") or []
                           if isinstance(c, dict)),
@@ -161,13 +171,10 @@ def run_axiom_suggestions(db: Session, project_id: int,
         "entities": len(ents), "facts": len(rels),
         "doc_rules": len((schema or {}).get("business_rules") or []),
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-    _gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-    _cache = _gd.get("axiom_scan_cache") if isinstance(_gd.get("axiom_scan_cache"), dict) else {}
     if _cache.get("fingerprint") == cache_key and isinstance(_cache.get("result"), dict):
         return {**_cache["result"], "cached": True}
     # 客体/主体标签富化（suggest_inverse_of 用 label 对）
-    index = {e.id: e for e in db.query(Entity).filter(
-        Entity.project_id == project_id).all()}
+    index = {e.id: e for e in ents}
     for r in rel_dicts:
         r["subject_label"] = (index.get(r["subject_id"]) or {}).label or ""
         r["object_label"] = (index.get(r["object_id"]) or {}).label or ""
@@ -195,10 +202,18 @@ def run_axiom_suggestions(db: Session, project_id: int,
                     "cancelled": True}
         _llm_t0 = time.monotonic()
         _llm_stop = threading.Event()
+        checking = threading.Event()
+
+        def start_checks():
+            checking.set()
+            _prog(55, "正在对照本体结构和全图事实校验候选公理…")
 
         def _llm_ticker() -> None:
             while not _llm_stop.wait(10):
                 elapsed = int(time.monotonic() - _llm_t0)
+                if checking.is_set():
+                    _prog(55, f"正在校验候选公理与全图事实，生成及校验已用 {elapsed} 秒")
+                    continue
                 _prog(35, f"统计通道完成 {len(stat_candidates)} 条候选；"
                           f"AI 通道生成中… 已 {elapsed} 秒")
 
@@ -209,7 +224,7 @@ def run_axiom_suggestions(db: Session, project_id: int,
             _llm_thread.start()
         try:
             llm_candidates, llm_stats = _llm_candidates(db, project_id, schema,
-                                                        ent_dicts, rel_dicts, llm)
+                                                        ent_dicts, rel_dicts, llm, on_check=start_checks)
         finally:
             _llm_stop.set()
             if _llm_thread is not None:
@@ -222,6 +237,8 @@ def run_axiom_suggestions(db: Session, project_id: int,
 
     # O4-B20 双通道合并（channel=statistical 时 llm 为空表，合并退化为透传）
     candidates, merged_both = _merge_dual_channel(stat_candidates, llm_candidates)
+    from app.adapters.axiom_gates import gate_declared_conflicts
+    candidates, rejected = gate_declared_conflicts(candidates, schema)
     candidates = _drop_transitive_feature_conflicts(candidates, schema)
 
     # 文档证据锚定：候选涉及的类/关系名回到文档切片找原文共现语句，
@@ -238,9 +255,10 @@ def run_axiom_suggestions(db: Session, project_id: int,
     for r in existing:
         existing_by_key.setdefault(_pending_suggestion_key(r), r)
 
+    reconfirmed = []
     created = deduped = upgraded = 0
     seen_in_run: set[tuple] = set()
-    _prog(85, f"候选合并完成 {len(candidates)} 条（{doc_evidence_attached} 条已锚定文档证据）；物化审核项中…")
+    _prog(85, f"候选合并完成 {len(candidates)} 条（{doc_evidence_attached} 条已锚定文档证据）；正在整理公理依据…")
     if _cancelled():
         return {"candidates": len(candidates), "review_created": 0,
                 "deduped": 0, "cancelled": True}
@@ -248,6 +266,8 @@ def run_axiom_suggestions(db: Session, project_id: int,
         key = _suggestion_key(cand)
         item = existing_by_key.get(key)
         if item is not None:
+            if item.status == "pending" and item.assigned_to is None and item.id not in reconfirmed:
+                reconfirmed.append(item.id)
             if _upgrade_pending(item, cand):
                 upgraded += 1
             deduped += 1
@@ -267,9 +287,9 @@ def run_axiom_suggestions(db: Session, project_id: int,
         ))
         created += 1
     db.commit()
-    result = {"candidates": len(candidates), "review_created": created,
+    result = {"candidates": len(candidates), "review_created": created, "reconfirmed_axiom_ids": reconfirmed,
               "deduped": deduped, "merged_both": merged_both,
-              "upgraded_pending": upgraded,
+              "upgraded_pending": upgraded, "schema_rejections": [r["reason"] for r in rejected[:20]],
               "doc_evidence_attached": doc_evidence_attached,
               "entities_scanned": len(ents),
               "relations_scanned": len(rels)}
@@ -277,12 +297,14 @@ def run_axiom_suggestions(db: Session, project_id: int,
         result["llm"] = llm_stats
     # 缓存结果（raw UPDATE，避免 trigger graph_rows 全量重建）
     try:
-        _gd2 = dict(_gd)
-        _gd2["axiom_scan_cache"] = {"fingerprint": cache_key, "result": result,
-                                    "cached_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        db.execute(update(Project).where(Project.id == project_id).values(graph_data=_gd2))
-        from app.services.graph_revision import bump_graph_version
-        bump_graph_version(db, project_id)
+        from app.services.graph_metadata import patch_metadata
+        gates = (llm_stats or {}).get("gates") or {}
+        if any(isinstance(g, dict) and (g.get("incomplete") or g.get("skipped")) for g in gates.values()):
+            return result
+        if reconfirmed or created or (llm_stats and llm_stats.get("skipped")):
+            return result
+        patch_metadata(db, project_id, axiom_scan_cache={
+            "fingerprint": cache_key, "result": result, "cached_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
         db.commit()
     except Exception:  # noqa: BLE001
         pass
@@ -291,7 +313,7 @@ def run_axiom_suggestions(db: Session, project_id: int,
 
 def _llm_candidates(db: Session, project_id: int, schema: dict | None,
                     ents: list, rel_dicts: list[dict],
-                    llm: Optional[Any]) -> tuple[list[dict], dict]:
+                    llm: Optional[Any], on_check=None) -> tuple[list[dict], dict]:
     """LLM 通道：素材组装 → call_llm(json_schema) → 解析为统一结构候选。"""
     from app.adapters.axiom_llm import (
         AXIOM_OUTPUT_JSON_SCHEMA,
@@ -307,12 +329,32 @@ def _llm_candidates(db: Session, project_id: int, schema: dict | None,
 
     materials = build_materials(schema, ents, rel_dicts)
     system_prompt, user_prompt = build_prompt(materials)
+    # Cache only the model proposal. Re-run all guards against current rows and
+    # re-anchor document evidence, even on a cache hit.
+    cache = None
+    content = None
+    model = getattr(llm, "model", None) or getattr(llm, "model_name", None)
+    if isinstance(model, str) and model:
+        try:
+            from app.services.env_config_service import get_redis_client
+            key = "build:axiom-proposal:" + hashlib.sha256(json.dumps([
+                project_id, model, str(getattr(llm, "base_url", "")),
+                system_prompt, user_prompt, AXIOM_OUTPUT_JSON_SCHEMA
+            ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            cache = get_redis_client(decode_responses=True)
+            raw = cache.get(key)
+            if raw:
+                content = json.loads(raw)
+        except Exception:
+            cache = None
+    cached = content is not None
+    timeout = getattr(llm, "_default_timeout", None) or AXIOM_LLM_TIMEOUT
     try:
-        resp = llm.call_llm(system_prompt=system_prompt, user_prompt=user_prompt,
+        resp = content if cached else llm.call_llm(system_prompt=system_prompt, user_prompt=user_prompt,
                             json_schema=AXIOM_OUTPUT_JSON_SCHEMA,
-                            timeout=AXIOM_LLM_TIMEOUT, max_retries=2)
+                            timeout=timeout, max_retries=1)
     except Exception as e:  # noqa: BLE001 - LLM 失败不阻断统计通道
-        return [], {"skipped": f"llm_call_failed (timeout={AXIOM_LLM_TIMEOUT}s): {e}"}
+        return [], {"skipped": f"llm_call_failed (timeout={timeout}s): {e}"}
 
     # LLMClient.call_llm 实际返回「修复后的解析对象」（如 {"suggestions":[...]}），
     # 从不返回 {"content": ...}；兼容测试桩的 content 形状。
@@ -321,11 +363,24 @@ def _llm_candidates(db: Session, project_id: int, schema: dict | None,
     else:
         content = (resp or {}).get("content") or ""
     candidates, rejected = parse_axiom_suggestions(content, schema)
+    if cache is not None and not cached and candidates and not rejected and isinstance(content, dict):
+        try:
+            wire = json.dumps(content, ensure_ascii=False)
+            if len(wire) <= 64000:
+                cache.setex(key, 86400, wire)
+        except Exception:
+            pass
 
     # O4-B19 机检守门：存在性 → 已声明冲突 → 影子 SHACL → 高风险 owlrl
     from app.adapters.axiom_gates import run_gates
 
+    started = time.monotonic()
+    if on_check:
+        on_check()
     candidates, gate_stats = run_gates(candidates, schema, ents, rel_dicts)
+    import logging
+    logging.getLogger(__name__).info("axiom gates project=%s proposal_cached=%s elapsed=%.1fs passed=%s",
+                                     project_id, cached, time.monotonic()-started, len(candidates))
     return candidates, {"parsed": len(candidates), "parse_rejected": len(rejected),
                         "gates": gate_stats,
                         "rejected_reasons": (gate_stats.get("rejected_reasons") or [])
@@ -365,8 +420,8 @@ def _build_llm(db: Session, project_id: int):
         # disable_think 与抽取主链路同源接线：glm-5 默认思考，长 prompt 下
         # 思考吞掉全部输出预算（311s 全程 0 字节正文，finish_reason=length 截断，
         # 项目 265 公理恒空实测）——必须显式按行参数关思考。
-        return LLMClient(api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
-                         model=cfg.get("model"),
+        return LLMClient(batch_params=cfg, api_key=cfg.get("api_key"), base_url=cfg.get("base_url"),
+                         model=cfg.get("model"), default_timeout=cfg.get("llm_timeout"),
                          think_mode="disabled" if cfg.get("disable_think") else None)
     except Exception:  # noqa: BLE001
         pass
@@ -387,8 +442,8 @@ def _build_llm(db: Session, project_id: int):
         if row is None:
             return None
         api_key = decrypt_str(bytes(row.api_key_encrypted)) if row.api_key_encrypted else ""
-        return LLMClient(api_key=api_key, base_url=row.base_url,
-                         model=row.model_name,
+        return LLMClient(batch_params=row.params, api_key=api_key, base_url=row.base_url,
+                         model=row.model_name, default_timeout=(row.params or {}).get("llm_timeout"),
                          think_mode="disabled"
                          if (row.params or {}).get("disable_think") else None)
     except Exception:  # noqa: BLE001

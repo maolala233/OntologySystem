@@ -10,11 +10,11 @@ import type { PipelineSubStep } from '../../../api/pipeline';
 export const DEFAULT_STEP_LABELS: Record<string, string[]> = {
     parse: ['检查已解析文档', '补写向量', '逐份解析'],
     schema: ['读资料', '识别对象与关系', '整理框架', '识别数据表', '补全跨段落关系', '保存结果'],
-    instances: ['读资料', '识别具体数据', '整理数据归属', '保存数据'],
-    resolution: ['收集对象与属性', '判断是否同一对象', '合并重复对象'],
+    instances: ['读资料', '识别具体数据', '整理数据归属', '保存原始抽取结果'],
+    resolution: ['核对实体身份', '融合身份与关系', '收集剩余对象', '判断同义称呼', '合并重复对象'],
     conflicts: ['检查资料间矛盾', 'AI 判断处理'],
     selfcheck: ['检查框架结构', '自动修正', '复核修正结果'],
-    axioms: ['检查公理规则', '数据规则校验'],
+    axioms: ['检查公理规则', '数据规则校验', '业务规则生成'],
     adjudicate: ['复核结果', '检查能否回答业务问题'],
 };
 
@@ -24,10 +24,10 @@ const DEFAULT_STEP_KEYS: Record<string, string[]> = {
     parse: ['inspect', 'resync', 'parse'],
     schema: ['read', 'extract', 'assemble', 'structure', 'stitch', 'write'],
     instances: ['read', 'extract', 'enrich', 'write'],
-    resolution: ['load', 'detect', 'merge'],
+    resolution: ['identity', 'fusion', 'load', 'detect', 'merge'],
     conflicts: ['scan', 'materialize'],
     selfcheck: ['inspect', 'repair', 'verify'],
-    axioms: ['scan', 'business_rules'],
+    axioms: ['scan', 'data_rules', 'business_rules'],
     adjudicate: ['adjudicate', 'cq_eval'],
 };
 
@@ -38,10 +38,10 @@ const DETAIL_STEP_KEYS: Record<string, string[]> = {
     parse: ['inspect'],
     schema: ['extract', 'structure', 'stitch'],
     instances: ['extract', 'enrich'],
-    resolution: ['load', 'detect', 'merge'],
+    resolution: ['identity', 'fusion', 'load', 'detect', 'merge'],
     conflicts: ['scan', 'materialize'],
     selfcheck: ['verify'],
-    axioms: ['scan', 'business_rules'],
+    axioms: ['scan', 'data_rules', 'business_rules'],
     adjudicate: ['cq_eval'],
 };
 
@@ -105,8 +105,7 @@ export function conciseStageDetail(stageKey: string, detail?: string | null): st
             const a = t.match(/(?:新增或调整|新增公理建议|公理)\s*(\d+)\s*条/);
             const c = t.match(/列级\s*(\d+)/);
             const b = t.match(/业务规则\s*(\d+)/);
-            const rules = (c || b) ? Number(c?.[1] || 0) + Number(b?.[1] || 0) : null;
-            if (a) return `检查了 ${a[1]} 条公理规则` + (rules != null ? `、${rules} 条数据规则` : '');
+            if (a) return [`发现 ${a[1]} 条公理候选`, c && `${c[1]} 条列级规则`, b && `${b[1]} 条业务规则`].filter(Boolean).join(' · ');
             return t.split(/[，,；;]/)[0];
         }
         case 'adjudicate': {
@@ -186,13 +185,20 @@ export function resolveStageSteps({
         steps = candidates.sort(
             (a, b) => stepCompleteness(b) - stepCompleteness(a))[0] || [];
     }
-    steps = steps.filter((x) => x.state !== 'skipped');
+    steps = steps.filter(x => x.state !== 'skipped' || x.key === 'cq_eval')
+        .map(x => x.key === 'cq_eval' && x.state === 'skipped' && !x.result
+            ? { ...x, result: '本轮未执行能力问题评测' } : x);
     if (status === 'done') {
         // 阶段已完成 ⇒ 所有小步都已完成（2026-12-07 用户反馈）：后端只在阶段进行中
         // 推送「当前阶段」的小步帧，阶段切换后本机缓存里可能停在这一阶段的中间帧
         //（第一步 done、后两步还是 pending）；以前只把 running 提升为 done，
         // pending 就留在「未开始」的灰点上，看起来像这一步没跑完。
-        steps = steps.map((sp) => ({ ...sp, state: 'done' as const, percent: 100 }));
+        steps = steps.map(sp => sp.state === 'skipped' || sp.state === 'failed' ? sp : { ...sp, state: 'done' as const, percent: 100 });
+        // SSE 可能在最后一帧到达前切换阶段。已落库的框架可直接查明细。
+        if (stageKey === 'schema') {
+            steps = steps.map(sp => sp.key === 'extract' && sp.state === 'done'
+                ? { ...sp, detail_available: true } : sp);
+        }
     } else if (status === 'cancelled') {
         // 停止时 worker 被 SIGTERM 杀掉，不会再把 running 小步写成终态；
         // 前端补一层归一，否则“识别具体数据”会一直转圈（2026-12-07 反馈）。

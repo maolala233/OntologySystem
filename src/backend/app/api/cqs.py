@@ -160,10 +160,13 @@ def cq_coverage(project_id: int, db: Session = Depends(get_db),
     链接由管线 adjudicate 阶段 attach（词法匹配）；本接口只读聚合。
     """
     require_project_role(project_id, "viewer", user, db)
-    proj = _proj_or_404(db, project_id)
+    from app.infrastructure.database import Project
     from app.services import cq_coverage as coverage_service
 
-    schema = ((proj.graph_data or {}).get("schema") if isinstance(proj.graph_data, dict) else {}) or {}
+    row = db.query(Project.graph_data["schema"]).filter(Project.id == project_id).first()
+    if row is None:
+        raise NotFoundError(f"项目不存在: {project_id}")
+    schema = row[0] if isinstance(row[0], dict) else {}
     return coverage_service.coverage_report(db, project_id, schema)
 
 

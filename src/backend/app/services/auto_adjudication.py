@@ -97,11 +97,24 @@ def _rule_low_priority_close(item):
     return ("approve", None, "AI 自动留痕关闭：低风险项，以现状为准（不改动图谱数据）")
 
 
+_HIGH_RISK_AXIOMS = frozenset({
+    "functional", "inverse_functional", "cardinality", "disjoint_with",
+    "subclass_of", "equivalent_classes", "unique", "transitive",
+    "symmetric", "inverse_of", "subproperty_of",
+})
+
+
 def _rule_axiom_suggestion(item):
-    """公理建议：候选在物化前已过五道机检闸（axiom_gates.run_gates），
-    low/medium 自动申报；申报后一致性复验不通过会自动撤回（见 _adjudicate_axioms）。"""
+    """公理建议：低风险候选过机检闸后可自动申报；高风险公理（函数/逆函数/
+    互斥/基数/子类/等价类）不得仅凭统计 100% 或模型赞同自动启用，保留为候选等待
+    明确授权（payload.authorized 或人工批准）。"""
     if item.priority in ("critical", "high"):
         return None
+    payload = item.payload or {}
+    kind = str(payload.get("kind") or "")
+    if kind in _HIGH_RISK_AXIOMS:
+        if not (payload.get("authorized") is True or payload.get("human_approved") is True):
+            return None
     return ("approve", None, "AI 自动申报公理：候选已过五道机检闸（可撤销）")
 
 
@@ -234,9 +247,9 @@ def _expected_axiom_key(kind: str, payload: dict) -> Optional[str]:
     def _pair(a: str, b: str) -> str:
         return f"{min(a, b)}|{max(a, b)}"
 
-    if kind == "functional":
+    if kind in ("functional", "inverse_functional", "transitive", "symmetric"):
         p = str(payload.get("predicate") or "").strip()
-        return f"functional:{p}" if p else None
+        return f"{kind}:{p}" if p else None
     if kind == "inverse_of":
         ps = [str(x or "").strip() for x in (payload.get("predicates") or [])[:2]]
         if len(ps) == 2 and ps[0] and ps[1] and ps[0] != ps[1]:
@@ -315,7 +328,7 @@ def _axiom_undo_plan(db: Session, proj, payload: dict) -> tuple[Callable[[], Non
 
 def _adjudicate_axioms(db: Session, items: list, level: str, budget_left_fn=None) -> dict:
     """批量核验仍逐条复验和撤销，仅将大图、审计和裁决合为一次事务。"""
-    if len(items) < 2 or not getattr(db, "info", {}).get("defer_graph_rows"):
+    if (len(items) < 2 and not getattr(db, "info", {}).get("axiom_review_votes")) or not getattr(db, "info", {}).get("defer_graph_rows"):
         return _check_axioms(db, items, level, budget_left_fn)
     db.info["axiom_batch"] = True
     try:
@@ -327,6 +340,8 @@ def _adjudicate_axioms(db: Session, items: list, level: str, budget_left_fn=None
         db.rollback()
         import logging
         logging.getLogger(__name__).warning("公理批量写入失败，回退单条裁决", exc_info=True)
+        # Locks were lost on rollback. Do not reuse decisions on a changed snapshot.
+        db.info.pop("axiom_review_votes", None)
     finally:
         db.info.pop("axiom_batch", None)
     return _check_axioms(db, items, level, budget_left_fn)
@@ -359,7 +374,9 @@ def _check_axioms(db: Session, items: list, level: str,
         ents = [dict(r._mapping) for r in db.query(
             Entity.id, Entity.label, Entity.class_label, Entity.status).filter(Entity.project_id == proj.id)]
         rels = [dict(r._mapping) for r in db.query(
-            Relation.subject_id, Relation.predicate, Relation.object_id).filter(Relation.project_id == proj.id)]
+            Relation.subject_id, Relation.predicate, Relation.object_id).filter(
+                Relation.project_id == proj.id, Relation.is_class_edge.is_(False),
+                Relation.status.in_(("auto", "approved")))]
         return ents, rels
 
     batch = bool(getattr(db, "info", {}).get("axiom_batch"))
@@ -375,20 +392,44 @@ def _check_axioms(db: Session, items: list, level: str,
         if budget_left_fn is not None and budget_left_fn() <= 0:
             break  # 阶段预算耗尽：剩余公理项留待下次（已申报的照常收尾）
         payload = item.payload or {}
+        vote = db.info.get("axiom_review_votes", {}).get(item.id)
         rule = _rule_axiom_suggestion(item)
+        if vote and item.status == "pending" and item.assigned_to is None and not rule:
+            if vote["decision"] in ("OBSERVE", "REJECT"):
+                observe = vote["decision"] == "OBSERVE"
+                note = ("仅保留样本观察。 " if observe else "模型未采纳。 ") + vote["reason"]
+                _decide_item_fn()(item, SYSTEM_ACTOR, "reject", note=note, db=db)
+                _mark_auto(item, "axiom_observe" if observe else "axiom_reject")
+                if not batch:
+                    db.commit()
+                continue
+            if vote["decision"] == "DECLARE":
+                payload = {**payload, "source": "llm", "evidence": {
+                    **(payload["evidence"] if isinstance(payload.get("evidence"), dict) else {}), **vote["evidence"],
+                    "model_review": vote["reason"], "shadow_passed": True}}
+                item.payload = payload
+                rule = ("approve", None, "模型复核与试算通过。 " + vote["reason"])
         if rule is None:
             continue
         _, _edited, note = rule
         undo, axiom_key = _axiom_undo_plan(db, proj, payload)
         try:
             decide = _decide_item_fn()
-            decide(item, SYSTEM_ACTOR, "approve", note=note, db=db)
+            result = decide(item, SYSTEM_ACTOR, "approve", note=note, db=db)
+            if ((result or {}).get("effect") or {}).get("skipped"):
+                _mark_auto(item, "axiom_skipped")
+                item.result_ref = {**item.result_ref, "note": result["effect"]["skipped"]}
+                if not batch:
+                    db.commit()
+                continue
         except Exception:  # noqa: BLE001 —— 单条申报失败不阻断其余
             if batch:
                 raise
             db.rollback()
             continue
         _mark_auto(item, "axiom_auto_declare")
+        if not batch:
+            db.commit()
         if axiom_key:
             item.result_ref = {**(item.result_ref or {}), "axiom_key": axiom_key}
         risky = str(payload.get("kind") or "") not in _AXIOM_SAFE_KINDS
@@ -528,7 +569,8 @@ def _llm_for_adjudication(db: Session, project_id: int, model_config_id=None):
         from app.infrastructure.llm_client import LLMClient
 
         cfg = resolve_provider(ModelPurpose.EXTRACT, project_id=project_id, db=db, config_id=model_config_id)
-        return LLMClient(api_key=cfg.api_key, base_url=cfg.base_url, model=cfg.model_name,
+        return LLMClient(batch_params=cfg.params, api_key=cfg.api_key, base_url=cfg.base_url, model=cfg.model_name,
+                         default_timeout=(cfg.params or {}).get("llm_timeout") or 300,
                          think_mode="disabled" if (cfg.params or {}).get("disable_think") else None)
     except Exception:  # noqa: BLE001
         return None
@@ -544,8 +586,10 @@ def _slim_item(item, reason_cap: int = 160) -> dict:
         cluster = payload.get("cluster") or {}
         if payload.get("identity_conflicts"):
             slim["identity_conflicts"] = payload["identity_conflicts"]
-        slim["members"] = (cluster.get("member_labels")
-                           or payload.get("duplicate_ids") or [])[:8]
+        members = cluster.get("member_labels") or payload.get("duplicate_ids") or []
+        slim["members"] = members[:8]
+        if len(members) > 8:
+            slim["incomplete"] = True
         slim["similarity"] = cluster.get("similarity") or payload.get("similarity")
         slim["layer"] = str(payload.get("layer") or cluster.get("layer") or "")
         mc = payload.get("member_classes")
@@ -600,28 +644,98 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
     by_type: dict[str, int] = {}
     item_by_id = {i.id: i for i in items}
 
+    # Never cache row IDs or apply a verdict to a different source record.
+    from app.services.identity_choices import FORMAT
+    from app.services.identity_discovery import digest
+    choice_prompt = FORMAT + "判断同义称呼。跨类同名、成员不完整、只有相似度或缺少依据不得选A。"
+    cache = None
+    cache_keys = {}
+    if any(i.item_type == "entity_merge" for i in items):
+        try:
+            from app.services.env_config_service import get_redis_client
+            cache = get_redis_client(decode_responses=True)
+            namespace = digest([choice_prompt, model_config_id, llm.model, llm.base_url, classes, props])
+            for item in items:
+                source = (item.payload or {}).get("source_hash") if item.item_type == "entity_merge" else None
+                if source:
+                    slim = _slim_item(item)
+                    slim.pop("id")
+                    cache_keys[item.id] = f"build:synonym:{project_id}:" + digest([namespace, source, slim])
+        except Exception:
+            cache = None
+
     def _call_batch(batch: list) -> tuple[list, list | None]:
         """只做 LLM 调用（无 DB），供线程池并发执行。"""
         user_prompt = ("【本体类清单】" + "、".join(classes[:150]) +
                        "\n【关系清单】" + "、".join(props[:150]) +
                        "\n【待审核项】\n" +
                        json.dumps(batch, ensure_ascii=False))
+        def timeout():
+            limit = float(getattr(llm, "_default_timeout", None) or ADJUDICATOR_TIMEOUT)
+            return min(limit, max(.1, budget_left_fn())) if budget_left_fn else limit
+        if batch and all(entry["type"] == "entity_merge" for entry in batch):
+            from app.services.identity_choices import choice_limit, parse_choices
+
+            pending = {str(i): entry for i, entry in enumerate(batch)}
+            answers = []
+            eligible = {k: cache_keys[e["id"]] for k, e in pending.items() if e["id"] in cache_keys}
+            if cache is not None and eligible:
+                try:
+                    for k, code in zip(eligible, cache.mget(list(eligible.values()))):
+                        if code in ("A", "B"):
+                            entry = pending.pop(k)
+                            answers.append(dict(id=entry["id"], action="approve" if code == "A" else "reject",
+                                                reason="复用同一证据的模型判断，" + ("确认同义" if code == "A" else "保持独立")))
+                except Exception:
+                    pass
+            updates = {}
+            for _ in range(2):
+                if not pending or (budget_left_fn and budget_left_fn() <= 1):
+                    break
+                data = {k: {field: val for field, val in entry.items()
+                            if field not in ("id", "type", "priority")} for k, entry in pending.items()}
+                try:
+                    raw = llm.call_llm_text(
+                        system_prompt=choice_prompt,
+                        user_prompt=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                        stream=False, max_tokens=choice_limit(len(data)), max_retries=1, timeout=timeout())
+                    codes = parse_choices(raw.get("content") if isinstance(raw, dict) else raw, pending)
+                except Exception:
+                    break
+                for key, code in codes.items():
+                    entry = pending.pop(key)
+                    if code == "A" and (entry.get("incomplete") or entry.get("identity_conflicts")
+                                        or len(entry["members"]) < 2):
+                        code = "C"
+                    reason = {"A": "模型确认同义称呼", "B": "模型判断为不同对象", "C": "依据不足，保持独立"}[code]
+                    answers.append(dict(id=entry["id"], action="approve" if code == "A" else "reject", reason=reason))
+                    if key in eligible and code in ("A", "B"):
+                        updates[eligible[key]] = code
+            if cache is not None and updates:
+                try:
+                    with cache.pipeline(transaction=False) as pipe:
+                        for key, code in updates.items():
+                            pipe.setex(key, 86400, code)
+                        pipe.execute()
+                except Exception:
+                    pass
+            return batch, answers or None
         verdicts = None
         try:
             resp = llm.call_llm(system_prompt=ADJUDICATOR_SYSTEM_PROMPT,
                                 user_prompt=user_prompt,
                                 json_schema=_ADJUDICATOR_JSON_SCHEMA,
-                                max_retries=1, timeout=ADJUDICATOR_TIMEOUT)
+                                max_retries=1, timeout=timeout())
             verdicts = resp.get("verdicts") if isinstance(resp, dict) else None
         except Exception:  # noqa: BLE001 —— 走文本通道兜底
             verdicts = None
-        if not isinstance(verdicts, list):
+        if not isinstance(verdicts, list) and (not budget_left_fn or budget_left_fn() > 1):
             try:
                 from app.adapters.axiom_llm import _coerce_json
 
                 raw = llm.call_llm_text(system_prompt=ADJUDICATOR_SYSTEM_PROMPT,
                                         user_prompt=user_prompt,
-                                        max_retries=1, timeout=ADJUDICATOR_TIMEOUT)
+                                        max_retries=1, timeout=timeout())
                 content = raw.get("content") if isinstance(raw, dict) else raw
                 data = _coerce_json(content)
                 verdicts = data.get("verdicts") if isinstance(data, dict) else None
@@ -630,30 +744,20 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
         return batch, verdicts if isinstance(verdicts, list) else None
 
     snapshots = [_slim_item(i) for i in items]
-    batches = [snapshots[i:i + ADJUDICATOR_MAX_ITEMS]
-               for i in range(0, len(items), ADJUDICATOR_MAX_ITEMS)]
-    results: list[tuple[int, tuple[list, list | None]]] = []
-    if batches:
-        # 并发抓取模型判断，落盘仍在主线程串行（db session 不跨线程）。
-        from concurrent.futures import ThreadPoolExecutor
-
-        _workers = min(4, len(batches))
-        with ThreadPoolExecutor(max_workers=_workers) as ex:
-            from concurrent.futures import FIRST_COMPLETED, wait
-
-            inflight = {}
-            cursor = 0
-            while inflight or cursor < len(batches):
-                while cursor < len(batches) and len(inflight) < _workers:
-                    if budget_left_fn is not None and budget_left_fn() <= 0:
-                        cursor = len(batches)
-                        break
-                    inflight[ex.submit(_call_batch, batches[cursor])] = cursor
-                    cursor += 1
-                if inflight:
-                    done, _ = wait(inflight, return_when=FIRST_COMPLETED)
-                    for future in done:
-                        results.append((inflight.pop(future), future.result()))
+    if not (db.new or db.dirty or db.deleted):
+        db.commit()  # Release the read transaction during the remote model call.
+    # Keep merge choices separate from tasks requiring structured edits.
+    batches = []
+    for entry in snapshots:
+        if (not batches or len(batches[-1]) >= ADJUDICATOR_MAX_ITEMS
+                or (entry["type"] == "entity_merge") != (batches[-1][0]["type"] == "entity_merge")):
+            batches.append([])
+        batches[-1].append(entry)
+    from app.services.model_batches import ModelBatches
+    from functools import partial
+    scheduler = ModelBatches(llm)
+    completed = scheduler.run([partial(_call_batch, batch) for batch in batches], budget_left_fn)
+    results = [(i, result) for i, result in enumerate(completed) if result is not None]
 
     for _, (batch, verdicts) in sorted(results):
         allowed = {entry["id"] for entry in batch}
@@ -696,7 +800,8 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
                         or "merge_into_predicate" in edited and edited["merge_into_predicate"] not in props):
                     continue
                 db.refresh(item, with_for_update=True)
-                if item.status != "pending" or _slim_item(item) != next(b for b in batch if b["id"] == decision_id):
+                if (item.status != "pending" or item.assigned_to is not None
+                        or _slim_item(item) != next(b for b in batch if b["id"] == decision_id)):
                     db.rollback()
                     continue
                 _mark_auto(item, f"llm_review:{item.item_type}")
@@ -715,7 +820,8 @@ def _llm_adjudicate(db: Session, project_id: int, items: list,
                 db.rollback()
         failed += len(allowed)
     failed += len(items) - sum(len(batch) for _, (batch, _) in results)
-    return {"llm_adjudicated": approved + rejected, "llm_approved": approved,
+    return {"parallel_peak": scheduler.peak, "parallel_limit": scheduler.limit,
+            "llm_adjudicated": approved + rejected, "llm_approved": approved,
             "llm_rejected": rejected, "by_type": by_type,
             **({"failed": failed} if failed else {})}
 
@@ -726,7 +832,8 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                           skip_priority: Optional[tuple[str, ...]] = None,
                           min_review_id: Optional[int] = None,
                           include_high: bool = False, model_config_id=None,
-                          build_task_id: str | None = None, build_stage: str | None = None) -> dict:
+                          build_task_id: str | None = None, build_stage: str | None = None,
+                          reconfirmed_axiom_ids=None, exclude_types=(), reconfirmed_merge_ids=None) -> dict:
     """对项目 pending 审核项跑一遍自动裁决（claimed 不动——可能正被人看着）。
 
     item_types：只处理指定审核类型（分歧调和阶段先做一次冲突裁决，避免全部
@@ -764,12 +871,26 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             db_deferred = False
         from app.infrastructure.database import ReviewItem
 
+        # Only revisit unclaimed candidates independently rediscovered on this scan.
+        reconfirmed = set(reconfirmed_axiom_ids or [])
         def eligible_items():
             q = db.query(ReviewItem).filter_by(project_id=project_id, status="pending")
             if min_review_id is not None:
-                q = q.filter(ReviewItem.id > int(min_review_id))
+                scope = ReviewItem.id > int(min_review_id)
+                if reconfirmed:
+                    scope = scope | ((ReviewItem.item_type == "axiom_suggestion")
+                                     & ReviewItem.assigned_to.is_(None) & ReviewItem.id.in_(reconfirmed))
+                if reconfirmed_merge_ids:
+                    scope = scope | ((ReviewItem.item_type == "entity_merge")
+                                     & ReviewItem.assigned_to.is_(None)
+                                     & ReviewItem.id.in_(reconfirmed_merge_ids))
+                q = q.filter(scope)
             if item_types:
                 q = q.filter(ReviewItem.item_type.in_(list(item_types)))
+            if exclude_types:
+                q = q.filter(~ReviewItem.item_type.in_(tuple(exclude_types)))
+            if build_task_id:
+                q = q.filter(ReviewItem.assigned_to.is_(None))
             if skip_priority:
                 q = q.filter(~ReviewItem.priority.in_(list(skip_priority)))
             eligible = []
@@ -797,8 +918,71 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
 
         # 公理项走申报+复验专用通道；其余按规则表
         axiom_items = [it for it in pending if it.item_type == "axiom_suggestion"]
-        axiom_res = _adjudicate_axioms(db, axiom_items, lvl,
-                                       budget_left_fn=_budget_left)
+        votes = {}
+        if lvl == "llm" and axiom_items:
+            from app.services.reasoning_v2.model_review import review_axioms
+            # Priority affects scheduling only in a model-led build. A declaration
+            # still requires evidence, consistent types and a successful shadow run.
+            reviewable = [it for it in axiom_items if it.assigned_to is None
+                          and (include_high or it.priority not in ("critical", "high"))
+                          and not _rule_axiom_suggestion(it)]
+            reviewable.sort(key=lambda it: (it.priority not in ("critical", "high"), it.id))
+            if reviewable:
+                initial_ids = {it.id for it in pending}
+                client = _llm_for_adjudication(db, project_id, model_config_id)
+                if not client and model_config_id is None:
+                    from app.services.axiom_suggestion_service import _build_llm
+                    client = _build_llm(db, project_id)
+                try:
+                    votes = review_axioms(db, project_id, reviewable, client, _budget_left)
+                except Exception as exc:
+                    import logging
+                    db.rollback()
+                    logging.getLogger(__name__).warning("公理复核未完成，保留候选 %s", type(exc).__name__)
+                pending = [it for it in eligible_items() if it.id in initial_ids]
+                axiom_items = [it for it in pending if it.item_type == "axiom_suggestion"]
+                if votes:
+                    current = db.query(ReviewItem).filter(
+                        ReviewItem.project_id == project_id, ReviewItem.status == "pending",
+                        ReviewItem.assigned_to.is_(None), ReviewItem.id.in_(votes.keys())).populate_existing().with_for_update().all()
+                    votes = {it.id: votes[it.id] for it in current
+                             if it.payload == votes[it.id]["candidate"]
+                             and (include_high or it.priority not in ("critical", "high"))}
+                    axiom_items = [it for it in axiom_items if it.status == "pending"]
+        archive_ids = [it.id for it in axiom_items if build_task_id and min_review_id is not None
+                       and (it.id > int(min_review_id) or it.id in reconfirmed) and it.assigned_to is None]
+        db.info["axiom_review_votes"] = votes
+        try:
+            axiom_res = _adjudicate_axioms(db, axiom_items, lvl, budget_left_fn=_budget_left)
+        finally:
+            db.info.pop("axiom_review_votes", None)
+
+        # 仅归档本轮自动构建产生且无人认领的未确认项，不改变历史记录。
+        if build_task_id and min_review_id is not None and axiom_items and lvl in ("llm", "fast"):
+            ids = archive_ids
+            for start in range(0, len(ids), 100):
+                previous_batch = db.info.get("axiom_batch")
+                db.info["axiom_batch"] = True
+                try:
+                    unresolved = (db.query(ReviewItem).filter(
+                        ReviewItem.project_id == project_id, ReviewItem.status == "pending",
+                        ReviewItem.assigned_to.is_(None), ReviewItem.item_type == "axiom_suggestion",
+                        ReviewItem.id.in_(ids[start:start + 100]))
+                        .order_by(ReviewItem.id).populate_existing().with_for_update().all())
+                    for it in unresolved:
+                        _decide_item_fn()(it, SYSTEM_ACTOR, "reject", db=db,
+                            note="本轮未取得可启用的判断结果，仅保留发现依据，不参与推理。")
+                        _mark_auto(it, "axiom_unconfirmed")
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    import logging
+                    logging.getLogger(__name__).exception("公理观察记录归档失败 project=%s", project_id)
+                finally:
+                    if previous_batch is None:
+                        db.info.pop("axiom_batch", None)
+                    else:
+                        db.info["axiom_batch"] = previous_batch
 
         by_type: dict[str, int] = {"axiom_suggestion": axiom_res["approved"]}
         auto_approved = axiom_res["approved"]
@@ -819,6 +1003,10 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                     auto_approved += 1
                 except Exception:  # noqa: BLE001
                     db.rollback()
+                continue
+            # Similarity is a retrieval signal. A pending identity decision in
+            # a build requires a model verdict, regardless of its score.
+            if lvl == "llm" and build_task_id and item.item_type == "entity_merge":
                 continue
             if lvl == "llm" and include_high and (item.priority in ("high", "critical")
                                                    or (item.payload or {}).get("identity_conflicts")):
@@ -855,7 +1043,7 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
                     continue
                 # R28/R30：骨架演化项由 _rule_schema_change 在规则表阶段决策
                 # （留/删/保持现状），fast 循环不再二次处理，避免把刚 rejected 的项又 approve。
-                if item.item_type == "schema_change":
+                if item.item_type in ("schema_change", "axiom_suggestion"):
                     continue
                 if item.item_type == "entity_merge":
                     payload = item.payload or {}
@@ -884,7 +1072,7 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             except Exception:  # noqa: BLE001
                 db.rollback()
             db.expire_all()
-            leftover = eligible_items()
+            leftover = [it for it in eligible_items() if it.item_type != "axiom_suggestion"]
             leftover_before = len(leftover)
             # 过期合并项先关闭，别送进 LLM（否则模型批准后会触发已删除实体合并）
             stale_items = [it for it in leftover if _is_stale_merge(db, it)]
@@ -918,7 +1106,7 @@ def run_auto_adjudication(project_id: int, db: Optional[Session] = None,
             except Exception:  # noqa: BLE001
                 db.rollback()
             db.expire_all()
-            still_pending = eligible_items()
+            still_pending = [it for it in eligible_items() if it.item_type != "axiom_suggestion"]
             decide3 = _decide_item_fn()
             for item in still_pending:
                 try:

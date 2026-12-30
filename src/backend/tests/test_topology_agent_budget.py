@@ -129,6 +129,7 @@ def test_timeout_after_tool_returns_bounded_partial_and_contract(monkeypatch):
     assert not result.failed and result.sources
     assert result.retrieval_trace[-1]["quality"] == "fallback"
     assert result.result["status"] in ("partial", "unavailable")
+    assert any("超时" in (t.get("what") or "") for t in result.retrieval_trace)
     assert m.calls <= 2
 
 

@@ -8,7 +8,7 @@ export const UPLOAD_ACCEPT = UPLOAD_EXTS.map((e) => `.${e}`).join(',');
 export const UPLOAD_TYPE_LABEL = 'Word / Excel / CSV / PPT / PDF';
 
 /** 单文件大小上限（MB）——前端校验；后端另有独立上限 */
-export const MAX_UPLOAD_MB = 10;
+export const MAX_UPLOAD_MB = 25;
 /** 提示文案中的上限描述 */
 export const MAX_UPLOAD_LABEL = `${MAX_UPLOAD_MB}MB`;
 /** 单文件字节上限 */

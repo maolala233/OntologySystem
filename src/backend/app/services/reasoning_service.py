@@ -274,11 +274,21 @@ def _run_rules(db: Session, project: Project, nodes: list[dict], edges: list[dic
         rules_q = rules_q.filter(OntologyRule.id.in_(rule_ids))
     rules = rules_q.all()
     discovery = (project.graph_data or {}).get("identity_discovery") or {}
-    templates = [] if rule_ids else discovery.get("paths", [])
+    from app.services.identity_discovery import merged_paths
+    templates = [] if rule_ids else merged_paths(
+        discovery.get("paths"), ((project.graph_data or {}).get("reasoning_v2_discovery") or {}).get("patterns"))
     if not rules and not templates:
         return []
 
-    parent_map = _build_parent_map(nodes, edges)
+    from app.services.reasoning_v2.store import load_rules
+    from app.services.reasoning_v2.rules import legacy_rule_to_v2
+    plan = load_rules(db, project.id)
+    effective = {r.fingerprint() for r in plan if r.state == "active"}
+    rules = [r for r in rules if legacy_rule_to_v2(r, project_id=project.id).fingerprint() in effective]
+    parent_map = {}
+    for ax in plan:
+        if ax.kind == "subclass" and ax.state == "active":
+            parent_map.setdefault(ax.meta["child"], []).append(ax.meta["parent"])
     ents = db.query(Entity).filter(
         Entity.project_id == project.id,
         Entity.is_class_node.is_(False),
@@ -435,7 +445,7 @@ def mine_rule_suggestions(db: Session, project: Project,
 def llm_rule_suggestions(db: Session, project: Project,
                          llm: Optional[Any] = None,
                          max_rules: int = 10,
-                         doc_rules: Optional[list[dict]] = None) -> tuple[list[dict], dict]:
+                         doc_rules: Optional[list[dict]] = None, cancel=None) -> tuple[list[dict], dict]:
     """LLM 规则抽取通道（S9 追加，规则版 O4 双通道）：素材组装 → call_llm → 解析+存在性门禁。
 
     IF 侧（主语类/谓词/宾语类）必须逐字命中画布 schema / 实例关系谓词白名单；
@@ -450,21 +460,25 @@ def llm_rule_suggestions(db: Session, project: Project,
     graph_data = project.graph_data if isinstance(project.graph_data, dict) else {}
     schema = graph_data.get("schema") if isinstance(graph_data.get("schema"), dict) else None
 
-    ents = db.query(Entity).filter(
-        Entity.project_id == project.id,
-        Entity.is_class_node.is_(False),
-        Entity.status.in_(("auto", "approved")),
-    ).all()
+    # Project only the columns needed to match typed endpoints. Keep samples
+    # balanced across signatures instead of sending all instance attributes.
+    ents = db.query(Entity.id, Entity.class_label, Entity.label).filter(
+        Entity.project_id == project.id, Entity.is_class_node.is_(False),
+        Entity.status.in_(("auto", "approved"))).order_by(Entity.id).all()
     index = {e.id: e for e in ents}
-    rel_dicts = [{"subject_id": r.subject_id, "predicate": r.predicate,
-                  "object_id": r.object_id,
-                  "subject_label": (index.get(r.subject_id).label if index.get(r.subject_id) else "") or "",
-                  "object_label": (index.get(r.object_id).label if index.get(r.object_id) else "") or ""}
-                 for r in db.query(Relation).filter(
-                     Relation.project_id == project.id,
-                     Relation.is_class_edge.is_(False),
-                     Relation.status.in_(("auto", "approved"))).all()
-                 if r.subject_id in index and r.object_id in index]
+    rel_dicts, sampled = [], set()
+    counts = Counter()
+    for a, pred, b in db.query(Relation.subject_id, Relation.predicate, Relation.object_id).filter(
+            Relation.project_id == project.id, Relation.is_class_edge.is_(False),
+            Relation.status.in_(("auto", "approved"))).order_by(Relation.id).yield_per(2000):
+        if a == b or a not in index or b not in index:
+            continue
+        key = index[a].class_label, pred, index[b].class_label
+        counts[key] += 1
+        if counts[key] <= 3 and len(rel_dicts) < 600:
+            rel_dicts.append(dict(subject_id=a, predicate=pred, object_id=b,
+                                  subject_label=index[a].label, object_label=index[b].label))
+            sampled.update((a, b))
 
     if llm is None:
         llm = _build_rule_llm(db, project.id)
@@ -473,51 +487,65 @@ def llm_rule_suggestions(db: Session, project: Project,
 
     from app.adapters.conflicts import _as_ent
 
-    materials = build_materials(schema, [_as_ent(e) for e in ents], rel_dicts)
-    if doc_rules:
-        # 素材预算控制：文档级规则最多带 30 条（每条已 ≤300 字符）
-        # 上限 15 条：素材越大模型生成越慢（万字符 prompt 实测 10 分钟级），且
-        # 规则候选本就 ≤10 条/轮，先验素材按代表性截断即可
-        materials["doc_rules"] = [
-            {"statement": str(r.get("statement") or "")[:300],
-             "evidence": str(r.get("evidence") or "")[:200]}
-            for r in doc_rules[:15] if isinstance(r, dict) and r.get("statement")
-        ]
-    system_prompt, user_prompt = build_rule_prompt(materials)
+    materials = build_materials(schema, [_as_ent(e) for e in ents if e.id in sampled], rel_dicts)
+    materials["typed_support"] = [[*key, count] for key, count in counts.most_common(80)]
+    # Render the common sample once; bound each prompt, not the entire source set.
     from app.services.axiom_suggestion_service import AXIOM_LLM_TIMEOUT
-    try:
-        resp = llm.call_llm(system_prompt=system_prompt, user_prompt=user_prompt,
-                            json_schema=RULE_OUTPUT_JSON_SCHEMA,
-                            timeout=AXIOM_LLM_TIMEOUT, max_retries=2)
-    except Exception as e:  # noqa: BLE001 - LLM 失败不阻断统计通道
-        return [], {"skipped": f"llm_call_failed (timeout={AXIOM_LLM_TIMEOUT}s): {e}"}
-
-    if isinstance(resp, dict) and "rules" in resp:
-        content: Any = resp
-    else:
-        content = (resp or {}).get("content") or ""
-
-    # 已有规则同键去重（采纳过的不再荐）
-    existing = db.query(OntologyRule).filter(OntologyRule.project_id == project.id).all()
     from app.adapters.resolution import normalize_label
+    existing = db.query(OntologyRule).filter(OntologyRule.project_id == project.id).all()
     existing_keys = {(normalize_label(r.if_subject_class), normalize_label(r.if_predicate),
                       normalize_label(r.if_object_class), normalize_label(r.then_predicate))
                      for r in existing}
-    candidates, rejected = parse_rule_suggestions(
-        content, schema,
-        relation_predicates=[d["predicate"] for d in rel_dicts],
-        existing_keys=existing_keys)
-    observed = {(index[d["subject_id"]].class_label, d["predicate"], index[d["object_id"]].class_label)
-                for d in rel_dicts if d["subject_id"] in index and d["object_id"] in index}
+    samples = [{"statement": str(r["statement"])[:300], "evidence": str(r.get("evidence") or "")[:200]}
+               for r in doc_rules or [] if isinstance(r, dict) and r.get("statement")]
+    candidates, rejected = [], []
+    import time
+    from app.services.model_batches import ModelBatches
+    scheduler = ModelBatches(llm, cancel)
+    deadline = time.monotonic() + 300
+    def generate(i):
+        data = {**materials, "doc_rules": samples[i:i+15]} if samples else materials
+        system_prompt, user_prompt = build_rule_prompt(data)
+        try:
+            return llm.call_llm(system_prompt=system_prompt, user_prompt=user_prompt,
+                                json_schema=RULE_OUTPUT_JSON_SCHEMA,
+                                timeout=min(float(getattr(llm, "_default_timeout", None) or AXIOM_LLM_TIMEOUT),
+                                            max(.1, deadline-time.monotonic())), max_retries=1)
+        except Exception:
+            return None
+
+    offsets = list(range(0, max(len(samples), 1), 15))
+    if cancel and not (db.new or db.dirty or db.deleted):
+        db.commit()
+    replies = scheduler.run([lambda i=i: generate(i) for i in offsets], lambda: deadline-time.monotonic()-1)
+    uncovered = failures = 0
+    for i, resp in zip(offsets, replies):
+        if not isinstance(resp, dict):
+            uncovered += len(samples[i:i+15])
+            failures += 1
+            continue
+        content = resp if isinstance(resp, dict) and "rules" in resp else (resp or {}).get("content", "")
+        batch, errors = parse_rule_suggestions(
+            content, schema, relation_predicates=[d["predicate"] for d in rel_dicts],
+            existing_keys=existing_keys)
+        rejected.extend(errors)
+        for item in batch:
+            existing_keys.add(tuple(normalize_label(item[k]) for k in
+                                    ("if_subject_class", "if_predicate", "if_object_class", "then_predicate")))
+            candidates.append(item)
+    observed = counts
     valid = []
     for candidate in candidates:
         if (candidate["if_subject_class"], candidate["if_predicate"], candidate["if_object_class"]) in observed:
+            candidate["support"] = observed[candidate["if_subject_class"], candidate["if_predicate"], candidate["if_object_class"]]
             valid.append(candidate)
         else:
             rejected.append("缺少同类型有向事实支撑：" + candidate["name"])
     candidates = valid
     stats = {"parsed": len(candidates), "parse_rejected": len(rejected),
-             "rejected_reasons": rejected[:5]}
+             "rejected_reasons": rejected[:5], "parallel_peak": scheduler.peak}
+    if failures:
+        stats.update(skipped="llm_call_failed", uncovered=uncovered, failed_batches=failures)
     return candidates, stats
 
 

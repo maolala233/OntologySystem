@@ -150,8 +150,19 @@ def gate_declared_conflicts(candidates: list[dict],
     parent_map = {lbl: list((c or {}).get("parent_classes") or [])
                   for lbl, c in classes_by_label.items()}
 
+    from app.services.reasoning_v2.rules import build_schema_context
+    ctx = build_schema_context(schema)
+    for a, b in (tuple(pair) for pair in declared_equiv if len(pair) == 2):
+        ctx.parents.setdefault(a, set()).add(b)
+        ctx.parents.setdefault(b, set()).add(a)
     survivors, rejected = [], []
     for cand in candidates:
+        kind = cand.get("kind")
+        if kind in ("symmetric", "transitive", "inverse_of"):
+            pair = cand.get("predicates") if kind == "inverse_of" else [cand.get("predicate")] * 2
+            if not pair or len(pair) != 2 or not ctx.supports_composition(*pair, transitive=kind == "transitive"):
+                rejected.append({"candidate": cand, "reason": f"{kind} 的端点类型不匹配，无法按声明方向组合"})
+                continue
         reason = _declared_conflict_reason(cand, ops_by_label, classes_by_label,
                                            declared_disjoint, declared_equiv, parent_map)
         if reason:
@@ -275,23 +286,23 @@ def gate_shadow_shacl(candidates: list[dict], schema: dict | None,
         base = detect_shacl_conflicts(ents, rels, schema, entity_index)
         stats["validations"] += 1
         stats["baseline_violations"] = len(base)
-    except Exception as e:  # noqa: BLE001 —— 基线失败则整闸放行（不阻断）
-        stats["skipped"] = f"baseline_failed: {e}"
-        return candidates, [], stats
+    except Exception as e:  # noqa: BLE001
+        stats.update(skipped=f"baseline_failed: {e}", incomplete=True)
+        return [], [{"candidate": c, "reason": "影子校验基线不可用，暂不启用"} for c in candidates], stats
 
-    def _viol(s: dict) -> int:
+    def _viol(s: dict) -> int | None:
         stats["validations"] += 1
         try:
             return len(detect_shacl_conflicts(ents, rels, s, entity_index))
         except Exception:  # noqa: BLE001
-            stats["shape_error"] = True
-            return 0
+            stats.update(shape_error=True, incomplete=True)
+            return None
 
     batch_schema = schema
     for cand in candidates:
         batch_schema = apply_candidate_to_schema(batch_schema, cand)
     batch_n = _viol(batch_schema)
-    new_viol = batch_n - len(base)
+    new_viol = batch_n - len(base) if batch_n is not None else SHADOW_NEW_VIOLATION_LIMIT
     stats["batch_violations"] = batch_n
     if new_viol < SHADOW_NEW_VIOLATION_LIMIT:
         return candidates, [], stats
@@ -301,6 +312,9 @@ def gate_shadow_shacl(candidates: list[dict], schema: dict | None,
     for cand in candidates:
         solo_schema = apply_candidate_to_schema(schema, cand)
         solo_n = _viol(solo_schema)
+        if solo_n is None:
+            rejected.append({"candidate": cand, "reason": "影子校验未完成，暂不启用"})
+            continue
         solo_new = solo_n - len(base)
         if solo_new >= SHADOW_NEW_VIOLATION_LIMIT or \
                 (not base and solo_n >= SHADOW_ABSOLUTE_LIMIT):
@@ -309,6 +323,7 @@ def gate_shadow_shacl(candidates: list[dict], schema: dict | None,
                                        f"（基线 {len(base)} → 影子 {solo_n}）"})
         else:
             survivors.append(cand)
+            schema = solo_schema
     return survivors, rejected, stats
 
 
@@ -388,7 +403,7 @@ def gate_owlrl_consistency(candidates: list[dict], schema: dict | None,
                            entity_index: dict | None = None
                            ) -> tuple[list[dict], list[dict], dict]:
     """仅 HIGH 风险候选：公理并入副本图（含真实 ABox）跑 owlrl，出现基线之外的
-    owl:Nothing 即逻辑矛盾；批量不过则逐条定位。owlrl 缺失时整闸放行。"""
+    owl:Nothing 即逻辑矛盾；批量不过则逐条定位。owlrl 缺失时暂不启用高风险候选。"""
     schema = schema or {}
     high = [c for c in candidates if KIND_META.get(c.get("kind"), {}).get("risk") == "high"]
     low = [c for c in candidates if KIND_META.get(c.get("kind"), {}).get("risk") != "high"]
@@ -398,43 +413,94 @@ def gate_owlrl_consistency(candidates: list[dict], schema: dict | None,
     try:
         import owlrl  # noqa: F401
     except Exception:  # noqa: BLE001
-        stats["skipped"] = "owlrl_unavailable"
-        return candidates, [], stats
+        stats.update(skipped="owlrl_unavailable", incomplete=True)
+        return low, [{"candidate": c, "reason": "未安装 owlrl，高风险公理暂不启用"} for c in high], stats
 
+    # Cache only successful, contradiction-free closures. Key by the exact RDF
+    # terms consumed by OWL RL, including literal types, not row counts or labels.
+    import hashlib
+    import time
+    import rdflib
+    started = time.monotonic()
+    clean = set()
+    stats.update(closures=0, cache_hits=0)
     def _inconsistency_ids(s: dict) -> frozenset:
         """不一致信号集：owl:Nothing 实例 + owlrl error_messages（disjoint 共同实例等
         规则走 add_error 而非产出 Nothing 三元组，两路都要查）。空集 = 一致。"""
-        g = _fact_graph(s, ents or [], rels or [], entity_index)
+        # This OWL graph declares only object predicates. Unrelated text literals
+        # cannot participate in its class, cardinality or identity inferences.
+        # Retain all individuals and edges, including attributes sharing a predicate.
+        predicates = {str(op["label"]) for op in s.get("object_properties") or []
+                      if isinstance(op, dict) and op.get("label")}
+        projected = [{**row, "props": {k: v for k, v in (row.get("props") or {}).items()
+                                       if str(k) in predicates}} for row in (ents or [])]
+        g = _fact_graph(s, projected, rels or [], entity_index)
+        cache = None
+        key = None
+        if len(g) >= 1000:
+            version = ("owl-consistency-v2", getattr(owlrl, "__version__", ""), rdflib.__version__)
+            digest = hashlib.sha256(repr(version).encode())
+            for triple in sorted(hashlib.sha256(repr(t).encode()).digest() for t in g):
+                digest.update(triple)
+            key = "ontology:owl:clean:" + digest.hexdigest()
+            try:
+                from app.services.env_config_service import get_redis_client
+                cache = get_redis_client(decode_responses=True)
+                if key in clean or cache.get(key) == "clean":
+                    stats["cache_hits"] += 1
+                    stats["seconds"] = round(time.monotonic() - started, 2)
+                    return frozenset()
+            except Exception:
+                cache = None
         try:
+            stats["closures"] += 1
             closure = owlrl.OWLRL_Semantics(g, axioms=True, daxioms=True, rdfs=True)
             closure.closure()
-        except Exception:  # noqa: BLE001 —— 病态图按全量矛盾处理（宁可错拒）
+            sig = set(_owl_nothing_ids(g))
+            sig.update("error:" + str(msg) for msg in closure.error_messages or ())
+        except Exception:
+            stats["incomplete"] = True
             return frozenset({"*"})
-        sig = set(_owl_nothing_ids(g))
-        if closure.error_messages:
-            sig.add("*")
+        finally:
+            stats["seconds"] = round(time.monotonic() - started, 2)
+        if not sig and key:
+            clean.add(key)
+            if cache is not None:
+                try:
+                    cache.setex(key, 86400, "clean")
+                except Exception:
+                    pass
         return frozenset(sig)
-
-    base_ids = _inconsistency_ids(schema)
-    stats["baseline_nothing"] = len(base_ids)
-    if base_ids == {"*"}:
-        stats["skipped"] = "baseline_expand_failed"
-        return candidates, [], stats
 
     batch = schema
     for cand in high:
         batch = apply_candidate_to_schema(batch, cand)
-    if not (_inconsistency_ids(batch) - base_ids):
-        stats["checked"] = len(high)
+    # A clean combined closure has no new violation relative to any baseline.
+    batch_ids = _inconsistency_ids(batch)
+    stats["checked"] = len(high)
+    if not batch_ids:
+        return candidates, [], stats
+    base_ids = _inconsistency_ids(schema)
+    stats["baseline_nothing"] = len(base_ids)
+    if "*" in base_ids:
+        return low, [{"candidate": c, "reason": "公理基线未能完成校验，暂不启用"} for c in high], stats
+    if not (batch_ids - base_ids):
         return candidates, [], stats
 
     survivors, rejected = low, []
     for cand in high:
-        if _inconsistency_ids(apply_candidate_to_schema(schema, cand)) - base_ids:
+        trial = apply_candidate_to_schema(schema, cand)
+        signals = batch_ids if len(high) == 1 else _inconsistency_ids(trial)
+        if "*" in signals:
+            rejected.append({"candidate": cand, "reason": "一致性校验未完成，暂不启用"})
+        elif signals - base_ids:
             rejected.append({"candidate": cand,
                              "reason": "owlrl 一致性: 并入后实例陷入 owl:Nothing（逻辑矛盾）"})
         else:
             survivors.append(cand)
+            # Keep already accepted siblings in subsequent trials: candidates
+            # can be individually consistent but contradictory together.
+            schema = trial
     stats["checked"] = len(high)
     return survivors, rejected, stats
 
