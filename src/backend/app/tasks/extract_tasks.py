@@ -1707,8 +1707,9 @@ def _build_instance_edges(relations: list, by_label: dict,
     doc_by_idx = {c["index"]: c.get("doc") or "" for c in (chunks or [])}
     for r in relations:
         def endpoint(label):
-            return by_label.get((r.chunk_index, label, r.evidence),
-                                by_label.get((r.chunk_index, label), by_label.get(label)))
+            chunk = getattr(r, "chunk_index", None)
+            return by_label.get((chunk, label, getattr(r, "evidence", None)),
+                                by_label.get((chunk, label), by_label.get(label)))
         s = endpoint(r.subject_label)
         o = endpoint(r.object_label)
         if s is None or o is None:
@@ -2542,8 +2543,9 @@ def run_axiom_suggestion_task(self, project_id: int, channel: str = "all",
     统计后 / LLM 返回后 / 物化前——取消即不物化任何审核项（已入画布数据零影响）。
     """
     task_id = self.request.id
+    queue = (getattr(self.request, "delivery_info", None) or {}).get("routing_key") or "extract"
     set_task_progress(task_id, "queued", 5, "公理扫描已入队",
-                      {"project_id": project_id}, queue="extract")
+                      {"project_id": project_id}, queue=queue)
     db = None
     try:
         from app.infrastructure.database import SessionLocal
@@ -2559,12 +2561,15 @@ def run_axiom_suggestion_task(self, project_id: int, channel: str = "all",
             if extra:
                 _acc.update(extra)
             set_task_progress(task_id, "extracting", pct, msg, dict(_acc),
-                              queue="extract")
+                              queue=queue)
 
         stats = run_axiom_suggestions(
             db, project_id, channel=channel,
             progress_cb=_prog,
             is_cancelled_fn=lambda: is_cancelled(task_id))
+        if queue == "axioms":
+            import resource
+            stats["worker_peak_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
         stats["project_id"] = project_id  # 进度查询端点按 stats.project_id 对账，缺失即 404
         if stats.get("cancelled"):
             finish_task_progress(task_id, "cancelled", "已取消（未物化任何审核项）",
@@ -2592,6 +2597,12 @@ def run_axiom_suggestion_task(self, project_id: int, channel: str = "all",
 
 def dispatch_axiom_suggestion(project_id: int, channel: str = "all") -> dict:
     """派发 AI 公理扫描（详见 _dispatch）。返回 {"mode", "task_id"}。"""
+    import os
+    if os.getenv("AXIOM_ISOLATED_WORKER") == "1":
+        job = run_axiom_suggestion_task.apply_async(
+            args=(project_id,), kwargs={"channel": channel, "review_baseline": _review_baseline(project_id)},
+            queue="axioms", expires=900, time_limit=7200, soft_time_limit=7140)
+        return {"mode": "celery", "task_id": job.id}
     return _dispatch(
         run_axiom_suggestion_task,
         (project_id,),

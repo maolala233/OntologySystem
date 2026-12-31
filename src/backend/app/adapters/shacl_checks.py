@@ -72,6 +72,13 @@ def build_data_graph(ents: list[dict], rels: list[dict], schema: dict,
     classes_by_id = {c.get("id"): c for c in classes if c.get("id")}
 
     g = Graph()
+    # All instances of a class share the same ancestor set in this graph.
+    ancestors = {}
+    def types_for(label):
+        if label not in ancestors:
+            ancestors[label] = _class_ancestors(label, classes_by_label, classes_by_id)
+        return ancestors[label]
+
     for c in classes:
         label = c.get("label")
         if not label:
@@ -96,7 +103,7 @@ def build_data_graph(ents: list[dict], rels: list[dict], schema: dict,
         node = _inst_ref(eid)
         inst_by_id[eid] = {"uri": str(e.get("uri") or ""), "label": str(e.get("label") or ""),
                            "class_label": cls}
-        for anc in _class_ancestors(cls, classes_by_label, classes_by_id):
+        for anc in types_for(cls):
             g.add((node, RDF.type, _cls_ref(anc)))
         for k, v in (e.get("props") or {}).items():
             if v in (None, ""):
@@ -122,7 +129,7 @@ def build_data_graph(ents: list[dict], rels: list[dict], schema: dict,
                     inst_by_id[eid] = {"uri": str(info.get("uri") or ""),
                                        "label": str(info.get("label") or ""),
                                        "class_label": cls}
-                    for anc in _class_ancestors(cls, classes_by_label, classes_by_id):
+                    for anc in types_for(cls):
                         g.add((node, RDF.type, _cls_ref(anc)))
         g.add((s_node, _prop_ref(pred), o_node))
     return g, inst_by_id
@@ -360,7 +367,8 @@ def detect_shacl_conflicts(ents: list, rels: list, schema: dict | None = None,
     schema = schema or {}
     if not (schema.get("classes") or schema.get("object_properties")):
         return []
-    if len(ents) + len(rels) + sum(len(e.get("props") or {}) for e in ents) > MAX_DATA_TRIPLES:
+    from app.adapters.axiom_scope import fits
+    if not fits(schema, ents, rels, entity_index):
         return _indexed_validation(ents, rels, schema, entity_index or {})
     try:
         from pyshacl import validate

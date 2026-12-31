@@ -193,13 +193,14 @@ const SAMPLE_QUESTIONS = [
     '这些实体之间是如何关联的？',
 ];
 
-const CONV_ID_KEY = QA_LAST_PROJECT_ID_KEY;
 
-// 会话列表模块级缓存（按项目隔离）：进入页面先用上次的列表立即渲染、后台静默刷新，
-// 返回再进入时左侧完全没有加载痕迹；首次进入则在数据回来前留白。删除/新会话后随刷新更新。
-let convCache: Record<number, QaConversationItem[]> = {};
 
-export default function QaPage() {
+
+
+import { OpsHome, OpsEvidence } from '../features/qa/OpsEvidence';
+import ProjectOverview from '../features/qa/ProjectOverview';
+
+export default function QaPage({ ops = false }: { ops?: boolean }) {
     const navigate = useNavigate();
     const [projects, setProjects] = useState<Pick<ProjectData, 'id' | 'name'>[]>([]);
     // 项目列表未回来前不展示「还没有可用项目」，否则空状态先错后对、整体跳一下
@@ -208,6 +209,8 @@ export default function QaPage() {
     const [models, setModels] = useState<QaModelItem[]>([]);
     const [modelId, setModelId] = useState<number | null>(null);
 
+    const CONV_ID_KEY = ops ? QA_LAST_PROJECT_ID_KEY + ".ops" : QA_LAST_PROJECT_ID_KEY;
+    const convCache = useRef<Record<number, QaConversationItem[]>>({}).current;
     const [conversations, setConversations] = useState<QaConversationItem[]>([]);
     // 会话列表是否已就绪：未就绪时列表区留白（不画骨架/空状态），就绪后才下「暂无」的结论
     const [convsReady, setConvsReady] = useState(false);
@@ -336,7 +339,7 @@ export default function QaPage() {
     const loadConversations = useCallback(async (pid: number) => {
         const seq = ++convSeqRef.current;
         try {
-            const list = await listQaConversations(pid, 50);
+            const list = await listQaConversations(pid, 50, ops);
             if (seq === convSeqRef.current) {
                 convCache[pid] = list; // 供下次进入页面立即渲染
                 setConversations(list);
@@ -490,7 +493,7 @@ export default function QaPage() {
         if (convOpenTimerRef.current) clearTimeout(convOpenTimerRef.current);
         convOpenTimerRef.current = setTimeout(() => setConvOpening(true), 180);
         try {
-            const detail = await getQaConversation(projectId, convId);
+            const detail = await getQaConversation(projectId, convId, ops);
             setActiveConvId(detail.id);
             forceBottomRef.current = true;
             /**
@@ -560,7 +563,7 @@ export default function QaPage() {
     const removeConversation = useCallback(async (convId: string) => {
         if (projectId == null) return;
         try {
-            await deleteQaConversation(projectId, convId);
+            await deleteQaConversation(projectId, convId, ops);
             // 删除不可恢复，给一条成功回执；和文档/项目/CQ 的删除提示保持同一套措辞
             message.success('对话已删除');
             if (activeConvId === convId) newConversation();
@@ -583,7 +586,7 @@ export default function QaPage() {
         // 新对话：客户端生成 uuid，首问后即成会话（后端按此分组落库）
         let convId = activeConvId;
         if (!convId) {
-            convId = uuid();
+            convId = ops ? 'ops-' + uuid().replace(/-/g,'') : uuid();
             setActiveConvId(convId);
         }
         // 本次问询的代号：下面所有异步回调（SSE 帧、轮询、落库回执）都先比对这个值，
@@ -676,6 +679,7 @@ export default function QaPage() {
                 // 落历史（2026-12-11）：结构化链路不经过 /qa 的 SSE，答案只进 data_query_history，
                 // 左侧「历史问答」读的是 QaHistory → 问完就"消失"。这里显式补一条轮次再刷新列表。
                 void recordQaTurn(projectId, {
+                    ops_view: ops,
                     question: q,
                     answer: result.answer,
                     conversation_id: convId || undefined,
@@ -790,6 +794,7 @@ export default function QaPage() {
                     signal: controller.signal,
                     conversation_id: convId,
                     model_config_id: modelId,
+                    ops_view: ops,
                 },
             );
             // 正常结束但没有 done 帧：补刷缓冲区尾部
@@ -825,10 +830,11 @@ export default function QaPage() {
             }
             let conv = activeConvId;
             if (!conv) {
-                conv = uuid();
+                conv = ops ? 'ops-' + uuid().replace(/-/g,'') : uuid();
                 setActiveConvId(conv);
             }
             void recordQaTurn(projectId, {
+                    ops_view: ops,
                 question: lastTurn.question,
                 answer: (lastTurn.answer || '').trim() || '（已停止生成）',
                 conversation_id: conv,
@@ -1083,7 +1089,7 @@ export default function QaPage() {
                 }
             `}</style>
             {/* 全站顶栏：面包屑 + 账号（与工作台/我的项目/资产中心共用，切页不再「失去顶栏」） */}
-            <Navbar breadcrumbs={[{ title: '首页', path: '/' }, { title: '工具' }, { title: '本体问答' }]} />
+            <Navbar breadcrumbs={[{ title: '首页', path: '/' }, { title: '工具' }, { title: ops ? '科运问答' : '本体问答' }]} />
 
             {/* 内容区留白（2026-11-25）：右侧保持通栏不加，左 / 上 / 下补齐到二级页的
                 16px（<640）/ 24px（>=640）。内部已有 12px 上 / 12px 左 / 16px 下，
@@ -1273,7 +1279,8 @@ export default function QaPage() {
                                 )}
                                 <span className="mx-1 h-4 w-px shrink-0 bg-[#E4EBF7]" aria-hidden />
                                 <div className="flex min-w-0 items-center gap-1.5 px-1">
-                                    {!structMode && <span className="shrink-0 rounded-full bg-[#eaf1ff] px-2 py-1 text-xs font-medium text-[#315dcc]">本体智能体</span>}
+                                    {ops && <ProjectOverview key={projectId} id={projectId ?? null} />}
+                                    {!ops && !structMode && <span className="shrink-0 rounded-full bg-[#eaf1ff] px-2 py-1 text-xs font-medium text-[#315dcc]">本体智能体</span>}
                                     <span className="shrink-0 text-[13px] font-semibold text-[#3D4B66]">对话模型</span>
                                     <Select
                                         value={modelId ?? undefined}
@@ -1300,7 +1307,11 @@ export default function QaPage() {
                         style={{ WebkitMaskImage: edgeMask, maskImage: edgeMask }}
                         className="flex-1 overflow-auto px-6 pb-2 [overflow-anchor:none] [scrollbar-gutter:stable_both-edges]"
                     >
-                        {turns.length === 0 && (
+                        {ops && turns.length === 0 && <OpsHome name={activeProjectName} choose={q=>{
+                            setQuestion(q);
+                            requestAnimationFrame(()=>inputRef.current?.focus());
+                        }}/>}
+                        {!ops && turns.length === 0 && (
                             <div className="flex h-full flex-col items-center justify-center px-6 text-center">
                                 <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-3"
                                   style={{ background: 'linear-gradient(135deg, #5B8DEF, #8B5CF6)' }}>
@@ -1381,7 +1392,7 @@ export default function QaPage() {
                                 const breakdown = sourceBreakdown(turn.sources);
                                 const currentStep = turn.trace?.[turn.trace.length - 1];
                                 const report = turn.sources[0]?.verified_claims?.report;
-                                const mapOpen = turn.mapOpen ?? (i === turns.length - 1);
+                                const mapOpen = turn.mapOpen ?? (i === turns.length - 1 && !ops);
                                 const mapCount = turn.sources.reduce((n, s) => n + (s.topology?.routes?.length ?? 0), 0);
                                 const preview = displayed.find(s => s.ref_type === 'graph_edge' && s.object_count && s.subject);
                                 return (
@@ -1460,7 +1471,7 @@ export default function QaPage() {
                                                                 <div className="mb-1 font-medium">规则推导（非原始事实）</div>
                                                                 {meta.result.inferences.map((inf, ii) => (
                                                                     <div key={ii} className="leading-5">
-                                                                        {inf.rule || `规则 #${inf.rule_id ?? ''}`}
+                                                                        {inf.rule || (inf.rule_id != null ? `规则 #${inf.rule_id}` : '本体推导')}
                                                                         {inf.conclusion?.predicate ? ` → ${inf.conclusion.predicate}` : ''}
                                                                         {inf.conclusion?.src || inf.conclusion?.dst
                                                                             ? `：${inf.conclusion.src || ''} → ${inf.conclusion.dst || ''}` : ''}
@@ -1480,15 +1491,19 @@ export default function QaPage() {
                                                             />
                                                         ) : (
                                                             <>
+                                                                {ops && turn.answer && <div className="mb-2 mt-2 flex items-center gap-2 text-sm font-semibold text-[#135269]">
+                                                                    <span className="h-4 w-1 rounded bg-teal-500" />分析结论
+                                                                    <span className="text-xs font-normal text-slate-500">{turn.sources.length} 条依据</span></div>}
                                                                 {turn.answer && (
                                                                     <MarkdownAnswer
-                                                                        content={turn.answer}
+                                                                        content={ops && mapCount > 0 ? turn.answer.replace(/```mermaid[\s\S]*?```/gi, '').trim() || '关联链路见下方拓扑图。' : turn.answer}
                                                                         sourceCount={turn.sources.length}
                                                                         onCite={n => handleCite(i, n)}
                                                                     />
                                                                 )}
                                                                 {!turn.streaming && turn.sources[0]?.verified_claims?.inventory &&
                                                                     <RecordInventory data={turn.sources[0].verified_claims.inventory} />}
+                                                                {ops && !turn.streaming && mapCount > 0 && <OpsEvidence answer={turn.answer || ""} sources={turn.sources} cite={n=>handleCite(i,n)} />}
                                                                 {!turn.streaming && <AggregateDetails sources={turn.sources} onCite={n => handleCite(i, n)} />}
                                                                 {!turn.streaming && !turn.answer && (
                                                                     <div className="text-sm text-[#8A94AB]">（模型未返回内容）</div>
@@ -1672,7 +1687,7 @@ export default function QaPage() {
                                     autoFocus
                                     value={question}
                                     onChange={e => setQuestion(e.target.value)}
-                                    placeholder={projectId == null ? '请先选择一个项目…' : '向本体知识图谱提问…'}
+                                    placeholder={projectId == null ? '请先选择一个项目…' : ops ? '输入系统、设备或 IP，查询承载关系或依赖路径…' : '向本体知识图谱提问…'}
                                     variant="borderless"
                                     autoSize={{ minRows: 2, maxRows: 6 }}
                                     disabled={busy}

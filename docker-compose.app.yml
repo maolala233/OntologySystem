@@ -39,6 +39,12 @@ services:
     ports:
       - "3001:3001"
     environment:
+      AXIOM_ISOLATED_WORKER: "1"
+      BUILD_MAX_ACTIVE: "${BUILD_MAX_ACTIVE:-1}"
+      BUILD_HOST_RESERVE_MB: "${BUILD_HOST_RESERVE_MB:-2048}"
+      BUILD_START_MB: "${BUILD_START_MB:-768}"
+      BUILD_QUEUE_TIMEOUT: "${BUILD_QUEUE_TIMEOUT:-3600}"
+      AXIOM_MAX_FACTS: "${AXIOM_MAX_FACTS:-16000}"
       TZ: Asia/Shanghai
       # ---- 图库 ----
       NEO4J_URI: bolt://neo4j:7687
@@ -192,13 +198,21 @@ services:
       minio-business:
         condition: service_healthy
 
-  worker-extract:
+  worker-extract: &extract_worker
+    mem_limit: ${EXTRACT_MEMORY_LIMIT:-4g}
+    memswap_limit: ${EXTRACT_MEMORY_LIMIT:-4g}
     image: ontology-backend:latest
     container_name: ontology-worker-extract
     profiles: ["workers"]
     restart: always
-    command: celery -A app.tasks.celery_app worker -Q extract -c 8 -l info -n extract@%h
+    command: celery -A app.tasks.celery_app worker -Q extract -c ${EXTRACT_CONCURRENCY:-2} --max-tasks-per-child=1 -l info -n extract@%h
     environment:
+      AXIOM_ISOLATED_WORKER: "1"
+      BUILD_MAX_ACTIVE: "${BUILD_MAX_ACTIVE:-1}"
+      BUILD_HOST_RESERVE_MB: "${BUILD_HOST_RESERVE_MB:-2048}"
+      BUILD_START_MB: "${BUILD_START_MB:-768}"
+      BUILD_QUEUE_TIMEOUT: "${BUILD_QUEUE_TIMEOUT:-3600}"
+      AXIOM_MAX_FACTS: "${AXIOM_MAX_FACTS:-16000}"
       TZ: Asia/Shanghai
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
@@ -224,6 +238,13 @@ services:
         condition: service_healthy
       minio-business:
         condition: service_healthy
+
+  worker-axioms:
+    <<: *extract_worker
+    container_name: ontology-worker-axioms
+    mem_limit: ${AXIOM_MEMORY_LIMIT:-2g}
+    memswap_limit: ${AXIOM_MEMORY_LIMIT:-2g}
+    command: celery -A app.tasks.celery_app worker -Q axioms -c 1 --max-tasks-per-child=1 -l info -n axioms@%h
 
   worker-graph:
     image: ontology-backend:latest

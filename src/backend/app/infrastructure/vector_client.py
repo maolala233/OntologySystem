@@ -45,6 +45,9 @@ class VectorStoreManager:
                 https_proxy = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY')
                 
                 proxy_to_use = https_proxy or http_proxy
+                from urllib.request import proxy_bypass
+                if proxy_bypass(urlparse(self.embedding_base_url).hostname or ""):
+                    proxy_to_use = None
                 
                 if proxy_to_use:
                     # 检查是否为 SOCKS 代理

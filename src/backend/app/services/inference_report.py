@@ -187,6 +187,7 @@ class Report:
         self._flush()
         self.sql.executescript("""
         CREATE INDEX by_category ON entries(category,qty DESC,id);
+        CREATE INDEX by_source ON entries(a,category);
         CREATE INDEX by_target ON entries(b,category);
         CREATE INDEX by_category_id ON entries(category,id);
         """)
@@ -195,7 +196,7 @@ class Report:
                             elapsed_ms=round((time.monotonic() - self.created) * 1000))
 
     def page(self, category="", term="", offset=0, limit=10, *, paths=True, target=None,
-             recount=True, after_id=None, direct_only=False):
+             recount=True, after_id=None, direct_only=False, focus=None, rule_key=""):
         terms, params = [], []
         if target is not None:
             if direct_only:
@@ -208,6 +209,12 @@ class Report:
         if category:
             terms.append("category=?")
             params.append(category)
+        if focus is not None:
+            terms.append("(a=? OR b=?)")
+            params.extend([focus, focus])
+        if rule_key:
+            terms.append("json_extract(extra, '$.rule_id')=?")
+            params.append(rule_key)
         if term:
             terms.append(
                 "instr(lower(subject||' '||predicate||' '||object||' '||reason),lower(?))>0")
@@ -572,7 +579,7 @@ def _publish_shared(path, report):
                 pass
 
 
-def get_report(db, query, graph=None, deadline=None):
+def get_report(db, query, graph=None, deadline=None, *, overview=False):
     from app.services.topology_query import snapshot_id
     pid = query.project_id
     snap = query.retrieval_snapshot or snapshot_id(db, pid)
@@ -580,8 +587,12 @@ def get_report(db, query, graph=None, deadline=None):
     digest = rule_digest(rules)
     scope = (getattr(query, "knowledge_domain", None), getattr(query, "use_inferred", True))
     key = (db.get_bind(), pid, snap, ENGINE_VERSION, digest, scope, WORK, STRUCT_WORK, LIMIT)
+    if overview:
+        # A bounded preview including its coverage flags can be paged repeatedly.
+        # Never serve this cache to regular QA callers.
+        key += ("overview.v1",)
     gate = _BUILD[pid % len(_BUILD)]
-    stop = min(deadline or float("inf"), time.monotonic() + 25)
+    stop = min(deadline or float("inf"), time.monotonic() + (75 if overview else 25))
     while not gate.acquire(timeout=.2):
         check_cancel(query)
         if time.monotonic() > stop:
@@ -612,8 +623,10 @@ def get_report(db, query, graph=None, deadline=None):
         report = _build_report(db, pid, snap, gs, query, stop, rules, digest)
         # A short agent time budget must not poison later interactive reports.
         if not report.summary.get("execution_complete", report.summary["complete"]):
-            return report
-        _publish_shared(shared, report)
+            if not overview:
+                return report
+        else:
+            _publish_shared(shared, report)
         with _LOCK:
             for previous in list(_CACHE):
                 if (previous[:2] == key[:2] and previous[2] != snap) or time.monotonic() - _CACHE[previous].created >= 600:

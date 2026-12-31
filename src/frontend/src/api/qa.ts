@@ -305,6 +305,7 @@ export interface AskStreamHandlers {
 }
 
 export interface AskOptions {
+    ops_view?: boolean;
     top_k?: number;
     use_graph?: boolean;
     use_inferred?: boolean;
@@ -332,6 +333,7 @@ export async function askQuestionStream(
         body: JSON.stringify({
             question,
             stream: true,
+            ...(options?.ops_view ? { ops_view: true } : {}),
             top_k: options?.top_k ?? 12,
             use_graph: options?.use_graph ?? true,
             use_inferred: options?.use_inferred ?? true,
@@ -439,6 +441,7 @@ export async function askQuestionJson(
         ...(options?.knowledge_domain ? { knowledge_domain: options.knowledge_domain } : {}),
         model_config_id: options?.model_config_id,
         conversation_id: options?.conversation_id,
+        ops_view: options?.ops_view,
     }, { timeout: 0, signal: options?.signal });
     return resp.data;
 }
@@ -482,18 +485,18 @@ export interface QaModelItem {
     is_default: boolean;
 }
 
-export async function listQaConversations(projectId: number, limit = 50): Promise<QaConversationItem[]> {
-    const resp = await apiClient.get(`/api/projects/${projectId}/qa/conversations`, { params: { limit } });
+export async function listQaConversations(projectId: number, limit = 50, ops = false): Promise<QaConversationItem[]> {
+    const resp = await apiClient.get(`/api/projects/${projectId}/qa/conversations`, { params: { limit, ops_view: ops } });
     return resp.data.items ?? [];
 }
 
-export async function getQaConversation(projectId: number, conversationId: string): Promise<QaConversationDetail> {
-    const resp = await apiClient.get(`/api/projects/${projectId}/qa/conversations/${conversationId}`);
+export async function getQaConversation(projectId: number, conversationId: string, ops = false): Promise<QaConversationDetail> {
+    const resp = await apiClient.get(`/api/projects/${projectId}/qa/conversations/${conversationId}`, { params: { ops_view: ops } });
     return resp.data;
 }
 
-export async function deleteQaConversation(projectId: number, conversationId: string): Promise<void> {
-    await apiClient.delete(`/api/projects/${projectId}/qa/conversations/${conversationId}`);
+export async function deleteQaConversation(projectId: number, conversationId: string, ops = false): Promise<void> {
+    await apiClient.delete(`/api/projects/${projectId}/qa/conversations/${conversationId}`, { params: { ops_view: ops } });
 }
 
 /**
@@ -506,6 +509,7 @@ export async function deleteQaConversation(projectId: number, conversationId: st
 export async function recordQaTurn(
     projectId: number,
     body: {
+        ops_view?: boolean;
         question: string;
         answer?: string | null;
         conversation_id?: string;

@@ -21,7 +21,9 @@ export interface BuildDecisions {
 
 export interface PipelineStageState {
     same_type_predicates?: number;
-    owl_check?: { checked?: number; closures?: number; cache_hits?: number; seconds?: number; incomplete?: boolean; skipped?: string; rejected?: number };
+    peak_rss_mb?: number;
+    worker_peak_mb?: number;
+    owl_check?: { batches?: number; batch_limit?: number; scope?: string; deferred?: number; checked?: number; closures?: number; cache_hits?: number; seconds?: number; incomplete?: boolean; skipped?: string; rejected?: number };
     report_write?: { state: 'running' | 'failed' | 'done'; seconds?: number };
     identity_summary?: {
         delta?: Record<string, { reused: number; inserted: number; updated: number; deleted: number }> | null;

@@ -36,7 +36,7 @@ const AppLayout: React.FC = () => {
 
     // 子菜单收纳（R8）：进入子页自动展开其所在分组；用户可手动收起/展开（onOpenChange 受控）
     const parentOfPath: Record<string, string> = {
-        '/qa': 'tools', '/tools/reports': 'tools', '/tools/ppt': 'tools', '/tools/mcp': 'tools',
+        '/qa': 'tools', '/tools/ops-qa': 'tools', '/tools/reports': 'tools', '/tools/ppt': 'tools', '/tools/mcp': 'tools',
         '/domain-management': 'system-config',
         '/admin/users': 'system-config', '/admin/modules': 'system-config',
         '/admin/model-configs': 'system-config', '/admin/env-configs': 'system-config',
@@ -128,6 +128,7 @@ const AppLayout: React.FC = () => {
     const toolChildren = [
         ...(hasModule('qa') ? [
             { key: '/qa', icon: <BookOutlined />, label: '本体问答' },
+            { key: '/tools/ops-qa', icon: <BookOutlined />, label: '科运问答' },
         ] : []),
         ...(hasModule('report') ? [
             { key: '/tools/reports', icon: <FileTextOutlined />, label: '报告生成' },

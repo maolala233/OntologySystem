@@ -965,7 +965,7 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
         ].filter(Boolean).join(' · ')
         : runningNow
         ? [
-            runningStage ? `当前阶段：${stageLabel(runningStage)}` : '构建进行中',
+            s?.status === 'queued' ? (s.message || '等待构建资源') : runningStage ? `当前阶段：${stageLabel(runningStage)}` : '构建进行中',
             overallElapsed != null ? `已用 ${fmtClock(overallElapsed)}` : '',
         ].filter(Boolean).join(' · ')
         : '';
@@ -1465,14 +1465,23 @@ const PipelinePanel: React.FC<Props> = ({ projectId, signal = 0, built, onPipeSt
                             );
                         })()
                     )}
+                    {!!activeStage?.peak_rss_mb && (
+                        <details className="mt-2 text-xs text-slate-500">
+                            <summary className="cursor-pointer">资源使用</summary>
+                            <div className="mt-1">构建进程内存峰值（每秒采样） {activeStage.peak_rss_mb} MiB</div>
+                            {!!activeStage.worker_peak_mb && <div>独立公理进程峰值 {activeStage.worker_peak_mb} MiB</div>}
+                        </details>
+                    )}
                     {activeStage?.owl_check && (
                         <div className="mt-3 rounded-lg bg-indigo-50/60 px-3 py-2 text-xs leading-6 text-slate-700">
                             <strong>公理约束与一致性校验</strong>
                             {activeStage.owl_check.skipped || activeStage.owl_check.incomplete
-                                ? <span className="ml-2 text-amber-700">部分校验未完成</span>
+                                ? <span className="ml-2 text-amber-700">{activeStage.owl_check.skipped === 'fact_limit'
+                                    ? '关联数据超过单批安全容量，未完成校验的候选未启用'
+                                    : '部分校验未完成'}</span>
                                 : <span className="ml-2">高风险检查 {activeStage.owl_check.checked ?? 0} 条 · 拦截 {activeStage.owl_check.rejected ?? 0} 条</span>}
                             {activeStage.owl_check.seconds != null && <span className="ml-2">
-                                全图推理 {activeStage.owl_check.closures ?? 0} 次 · 复用 {activeStage.owl_check.cache_hits ?? 0} 次 · {activeStage.owl_check.seconds} 秒
+                                {activeStage.owl_check.scope === 'partitioned' ? '分批推理' : '全图推理'} {activeStage.owl_check.closures ?? 0} 次 · 复用 {activeStage.owl_check.cache_hits ?? 0} 次 · {activeStage.owl_check.seconds} 秒
                             </span>}
                         </div>
                     )}

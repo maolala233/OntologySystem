@@ -159,6 +159,7 @@ def _sources_out(result: QAResult) -> list[dict]:
 
 
 class QaRequest(BaseModel):
+    ops_view: bool = False
     question: str = Field(min_length=1, max_length=MAX_QUESTION_LEN)
     top_k: int = Field(default=12, ge=1, le=30)
     use_graph: bool = True
@@ -228,13 +229,33 @@ def _followup(question, sources, prev_question=""):
     return question
 
 
+def _app_conversation(value, ops):
+    if not value:
+        return "ops-" + uuid.uuid4().hex if ops else str(uuid.uuid4())
+    if ops and not value.lower().startswith("ops-"):
+        # Map a client UUID into the application namespace, without changing other apps.
+        try:
+            return "ops-" + uuid.UUID(value).hex
+        except ValueError:
+            raise APIError("科运会话标识无效", code="QA_BAD_CONVERSATION", http_status=400)
+    if not ops and value.lower().startswith("ops-"):
+        raise APIError("对话不存在", code="QA_CONVERSATION_NOT_FOUND", http_status=404)
+    return value
+
+
+def _app_history(ops):
+    from sqlalchemy import func, or_
+    tagged = func.lower(QaHistory.conversation_id).like("ops-%")
+    return tagged if ops else or_(QaHistory.conversation_id.is_(None), ~tagged)
+
+
 def _prepare_qa(db: Session, project_id: int, body: QaRequest, user: User):
     """同步准备：权限、追问上下文、检索参数与模型客户端（在线程池执行，避免阻塞事件循环）。"""
     _ensure_qa_access(db, project_id, user)
     question = body.question.strip()
     if not question:
         raise APIError("问题不能为空", code="QA_EMPTY_QUESTION", http_status=400)
-    conversation_id = body.conversation_id or str(uuid.uuid4())
+    conversation_id = _app_conversation(body.conversation_id, body.ops_view)
     if len(conversation_id) > 36 or not all(
             c.isalnum() or c == "-" for c in conversation_id):
         raise APIError("conversation_id 格式非法", code="QA_BAD_CONVERSATION", http_status=400)
@@ -266,7 +287,7 @@ def _prepare_qa(db: Session, project_id: int, body: QaRequest, user: User):
         top_k=max(1, min(body.top_k, 30)),
         use_graph=body.use_graph,
         use_inferred=body.use_inferred, include_candidates=body.include_candidates,
-        graph_agent=body.graph_agent, qa_mode=body.qa_mode,
+        graph_agent=body.graph_agent, qa_mode=body.qa_mode, ops_view=body.ops_view,
         knowledge_domain=body.knowledge_domain, structured_spec=body.query_spec,
     )
     llm = _build_llm(db, project_id, body.model_config_id)
@@ -443,6 +464,7 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
     """SSE 生成器（07 §4）：event: token（增量）→ event: done（sources/confidence/耗时）。"""
     answer_parts: list[str] = []
     result: QAResult | None = None
+    history_finalized = False
     early_sources = []
     current_trace = []
     t0 = time.time()
@@ -488,6 +510,7 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
             elif kind == "error":
                 _save_failed_history(db, project_id, user.id, question, str(payload),
                                      conversation_id=conversation_id, sources=early_sources or None, trace=interrupted("failed"))
+                history_finalized = True
                 yield _sse("error", {"message": str(payload)})
                 return
             elif kind == "done":
@@ -505,6 +528,7 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
                            "sources": len(result.sources),
                            "conversation_id": conversation_id})
         db.commit()  # log_action 同事务写入，SSE 生成器结束会话 close 不 commit
+        history_finalized = True
         if not early_sources:
             yield _sse("sources", {"sources": _sources_out(result)})
         logger.info("[qa-timing] project=%s first_token_ms=%s total_ms=%d sources=%d quality=%s",
@@ -514,6 +538,8 @@ def _sse_stream(db: Session, project_id: int, user: User, question: str,
         yield _sse("done", {**payload, "history_id": hist.id,
                             "conversation_id": conversation_id})
     except GeneratorExit:
+        if history_finalized:
+            raise
         # 客户端断开（点了停止 / 关页面）：流式生成器被 close，走不到上面的落库。
         # 已产出的内容按 stopped 记一条，会话才不会凭空消失。
         if cancel_event is not None:
@@ -682,13 +708,15 @@ def qa_history(
     conversation_id: str | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_module("qa")),
+    ops_view: bool = False,
 ):
     """问答历史（03 §15）：问题/答案/引用/模型/耗时，倒序；可按对话过滤。"""
     _ensure_qa_access(db, project_id, user)
-    q = db.query(QaHistory).filter(QaHistory.project_id == project_id, QaHistory.user_id == user.id)
+    q = db.query(QaHistory).filter(_app_history(ops_view)).filter(QaHistory.project_id == project_id, QaHistory.user_id == user.id)
     if conversation_id:
         q = q.filter(QaHistory.conversation_id == conversation_id)
-    rows = q.order_by(QaHistory.id.desc()).limit(max(1, min(limit, MAX_HISTORY))).all()
+    ids = [k for k, in q.with_entities(QaHistory.id).order_by(QaHistory.id.desc()).limit(max(1, min(limit, MAX_HISTORY)))]
+    rows = sorted(q.filter(QaHistory.id.in_(ids)).all(), key=lambda row: -row.id) if ids else []
     from app.services.topology_query import snapshot_id as _current_snapshot
 
     current_snap = _current_snapshot(db, project_id)
@@ -755,18 +783,18 @@ def qa_conversations(
     limit: int = 50,
     db: Session = Depends(get_db),
     user: User = Depends(require_module("qa")),
+    ops_view: bool = False,
 ):
     """对话列表（R8）：当前用户在本项目的会话分组，标题取首问，按最近时间倒序。"""
     _ensure_qa_access(db, project_id, user)
-    rows = (
-        db.query(QaHistory)
-        .filter(QaHistory.project_id == project_id,
-                QaHistory.user_id == user.id,
-                QaHistory.conversation_id.isnot(None))
-        .order_by(QaHistory.id.desc())
-        .limit(2000)
-        .all()
-    )
+    from sqlalchemy import func
+    # Sort only lightweight previews, never the saved source paths and graph JSON.
+    rows = (db.query(QaHistory.conversation_id, QaHistory.created_at,
+                     func.substr(QaHistory.question, 1, 100).label("question"),
+                     func.substr(QaHistory.answer, 1, 80).label("answer"))
+            .filter(_app_history(ops_view), QaHistory.project_id == project_id,
+                    QaHistory.user_id == user.id, QaHistory.conversation_id.isnot(None))
+            .order_by(QaHistory.id.desc()).limit(2000).all())
     convs: dict[str, dict] = {}
     for r in rows:
         c = convs.get(r.conversation_id)
@@ -848,17 +876,18 @@ def qa_conversation_detail(
     conversation_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(require_module("qa")),
+    ops_view: bool = False,
 ):
     """对话详情（R8）：该会话全部轮次正序（问题/答案/引用/模型/耗时）。"""
     _ensure_qa_access(db, project_id, user)
     rows = (
-        db.query(QaHistory)
+        db.query(QaHistory).filter(_app_history(ops_view))
         .filter(QaHistory.project_id == project_id,
                 QaHistory.user_id == user.id,
                 QaHistory.conversation_id == conversation_id)
-        .order_by(QaHistory.id.asc())
         .all()
     )
+    rows.sort(key=lambda row: row.id)
     if not rows:
         raise APIError("对话不存在", code="QA_CONVERSATION_NOT_FOUND", http_status=404)
     from app.services.topology_query import snapshot_id as _current_snapshot
@@ -896,6 +925,7 @@ def qa_conversation_detail(
 class QaTurnRequest(BaseModel):
     """外部链路的问答轮次（结构化数据本体问答走这个入口落历史）。"""
 
+    ops_view: bool = False
     question: str = Field(min_length=1, max_length=MAX_QUESTION_LEN)
     answer: str | None = None
     conversation_id: str | None = None
@@ -928,7 +958,7 @@ def qa_record_turn(
     question = body.question.strip()
     if not question:
         raise APIError("问题不能为空", code="QA_EMPTY_QUESTION", http_status=400)
-    conversation_id = body.conversation_id or str(uuid.uuid4())
+    conversation_id = _app_conversation(body.conversation_id, body.ops_view)
     if len(conversation_id) > 36 or not all(
             c.isalnum() or c == "-" for c in conversation_id):
         raise APIError("conversation_id 格式非法", code="QA_BAD_CONVERSATION",
@@ -962,11 +992,12 @@ def qa_conversation_delete(
     conversation_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(require_module("qa")),
+    ops_view: bool = False,
 ):
     """删除对话（R8）：仅删自己的会话轮次。"""
     _ensure_qa_access(db, project_id, user)
     deleted = (
-        db.query(QaHistory)
+        db.query(QaHistory).filter(_app_history(ops_view))
         .filter(QaHistory.project_id == project_id,
                 QaHistory.user_id == user.id,
                 QaHistory.conversation_id == conversation_id)

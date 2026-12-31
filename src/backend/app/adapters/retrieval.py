@@ -159,6 +159,7 @@ class QAResult(BaseModel):
 
 
 class RetrievalQuery(BaseModel):
+    ops_view: bool = False
     retrieval_snapshot: str | None = Field(default=None, exclude=True)
     trace_id: str | None = Field(default=None, exclude=True)
     previous_scope: dict | None = Field(default=None, exclude=True)

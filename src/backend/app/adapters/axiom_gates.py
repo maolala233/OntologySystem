@@ -278,6 +278,8 @@ def gate_shadow_shacl(candidates: list[dict], schema: dict | None,
 
     只操作 schema 副本与 ABox 只读图，绝不触碰画布。返回 (幸存, 拒绝, 统计)。
     """
+    if not candidates:
+        return [], [], {"enabled": True, "validations": 0}
     from app.adapters.shacl_checks import detect_shacl_conflicts
 
     schema = schema or {}
@@ -400,7 +402,7 @@ def _owl_nothing_ids(graph: Any) -> frozenset:
 
 def gate_owlrl_consistency(candidates: list[dict], schema: dict | None,
                            ents: list | None = None, rels: list | None = None,
-                           entity_index: dict | None = None
+                           entity_index: dict | None = None, *, on_partition=None
                            ) -> tuple[list[dict], list[dict], dict]:
     """仅 HIGH 风险候选：公理并入副本图（含真实 ABox）跑 owlrl，出现基线之外的
     owl:Nothing 即逻辑矛盾；批量不过则逐条定位。owlrl 缺失时暂不启用高风险候选。"""
@@ -409,6 +411,18 @@ def gate_owlrl_consistency(candidates: list[dict], schema: dict | None,
     low = [c for c in candidates if KIND_META.get(c.get("kind"), {}).get("risk") != "high"]
     if not high:
         return candidates, [], {"enabled": True, "checked": 0}
+    from app.adapters.axiom_scope import ScopeOverflow, partitions, fits, fact_limit
+    batch = schema
+    for cand in high:
+        batch = apply_candidate_to_schema(batch, cand)
+    predicates = {str(op["label"]) for op in batch.get("object_properties") or []
+                  if isinstance(op, dict) and op.get("label")}
+    ents = [{**row, "props": {k: v for k, v in (row.get("props") or {}).items()
+                              if str(k) in predicates}} for row in (ents or [])]
+    rels = rels or []
+    # Freeze the adaptive budget for all trials of this particular gate.
+    limit = fact_limit()
+    scope = "full" if fits(batch, ents, rels, entity_index, limit=limit) else "partitioned"
     stats: dict[str, Any] = {"enabled": True}
     try:
         import owlrl  # noqa: F401
@@ -422,42 +436,98 @@ def gate_owlrl_consistency(candidates: list[dict], schema: dict | None,
     import time
     import rdflib
     started = time.monotonic()
+    class BoundedClosure(owlrl.OWLRL_Semantics):
+        def store_triple(self, triple):
+            # Limit sameAs fanout even on small but dense identity groups.
+            if len(self.graph) + len(self.added_triples) >= 150000:
+                raise ScopeOverflow("closure_limit")
+            super().store_triple(triple)
+
+    # Reuse the partition plan, not multiple materialized RDF graphs.
+    # Entries only contain references to existing immutable input rows.
+    plan = []
+    plan_complete = False
+    def batches():
+        nonlocal plan_complete
+        if plan_complete:
+            yield from plan
+            return
+        plan.clear()
+        for part in partitions(batch, ents, rels, entity_index, limit=limit):
+            plan.append(part)
+            yield part
+        plan_complete = True
+
     clean = set()
-    stats.update(closures=0, cache_hits=0)
+    cache = None
+    if not entity_index and len(ents) + len(rels) >= 1000:
+        try:
+            from app.services.env_config_service import get_redis_client
+            cache = get_redis_client(decode_responses=True)
+        except Exception:
+            pass
+    stats.update(batch_limit=limit, reused_facts=0)
+    stats.update(closures=0, cache_hits=0, scope=scope, entities=len(ents), relations=len(rels))
     def _inconsistency_ids(s: dict) -> frozenset:
         """不一致信号集：owl:Nothing 实例 + owlrl error_messages（disjoint 共同实例等
         规则走 add_error 而非产出 Nothing 三元组，两路都要查）。空集 = 一致。"""
-        # This OWL graph declares only object predicates. Unrelated text literals
-        # cannot participate in its class, cardinality or identity inferences.
-        # Retain all individuals and edges, including attributes sharing a predicate.
-        predicates = {str(op["label"]) for op in s.get("object_properties") or []
-                      if isinstance(op, dict) and op.get("label")}
-        projected = [{**row, "props": {k: v for k, v in (row.get("props") or {}).items()
-                                       if str(k) in predicates}} for row in (ents or [])]
-        g = _fact_graph(s, projected, rels or [], entity_index)
-        cache = None
+        if scope == "full":
+            return _check_graph(s, ents, rels)
+        import gc
+        signals = set()
+        try:
+            # Keep boundaries stable across the combined, baseline and solo runs.
+            for nodes, edges in batches():
+                stats["batches"] = stats.get("batches", 0) + 1
+                if on_partition:
+                    on_partition(stats["batches"])
+                previous = stats["closures"]
+                result = _check_graph(s, nodes, edges)
+                if previous != stats["closures"]:
+                    gc.collect()
+                if "*" in result:
+                    return result
+                signals.update(result)
+                if len(signals) > 10000:
+                    raise ScopeOverflow("too many contradiction witnesses")
+        except ScopeOverflow:
+            stats.update(skipped="fact_limit", incomplete=True)
+            return frozenset({"*"})
+        return frozenset(signals)
+
+    def _check_graph(s, projected, edges):
+        nonlocal cache
         key = None
-        if len(g) >= 1000:
-            version = ("owl-consistency-v2", getattr(owlrl, "__version__", ""), rdflib.__version__)
-            digest = hashlib.sha256(repr(version).encode())
-            for triple in sorted(hashlib.sha256(repr(t).encode()).digest() for t in g):
-                digest.update(triple)
+        # Hash before RDF allocation. Use the entire schema and typed endpoints,
+        # including the boundary replicas. A schema change invalidates all blocks.
+        if cache is not None:
+            version = ("owl-input-v3", getattr(owlrl, "__version__", ""), rdflib.__version__)
+            digest = hashlib.sha256(repr((version, s)).encode())
+            for row in sorted(projected, key=lambda e: repr(e.get("id"))):
+                digest.update(repr(("node", row.get("id"), row.get("class_label"),
+                                    row.get("props"))).encode())
+            for edge in sorted(repr(("edge", r.get("subject_id"), r.get("predicate"),
+                                     r.get("object_id"))) for r in edges):
+                digest.update(edge.encode())
             key = "ontology:owl:clean:" + digest.hexdigest()
             try:
-                from app.services.env_config_service import get_redis_client
-                cache = get_redis_client(decode_responses=True)
                 if key in clean or cache.get(key) == "clean":
                     stats["cache_hits"] += 1
+                    stats["reused_facts"] += len(edges) + len(projected)
                     stats["seconds"] = round(time.monotonic() - started, 2)
                     return frozenset()
             except Exception:
                 cache = None
+        g = _fact_graph(s, projected, edges, entity_index)
         try:
             stats["closures"] += 1
-            closure = owlrl.OWLRL_Semantics(g, axioms=True, daxioms=True, rdfs=True)
+            closure = BoundedClosure(g, axioms=True, daxioms=True, rdfs=True)
             closure.closure()
             sig = set(_owl_nothing_ids(g))
             sig.update("error:" + str(msg) for msg in closure.error_messages or ())
+        except ScopeOverflow:
+            stats.update(incomplete=True, skipped="fact_limit")
+            return frozenset({"*"})
         except Exception:
             stats["incomplete"] = True
             return frozenset({"*"})
@@ -472,11 +542,11 @@ def gate_owlrl_consistency(candidates: list[dict], schema: dict | None,
                     pass
         return frozenset(sig)
 
-    batch = schema
-    for cand in high:
-        batch = apply_candidate_to_schema(batch, cand)
     # A clean combined closure has no new violation relative to any baseline.
     batch_ids = _inconsistency_ids(batch)
+    if "*" in batch_ids:
+        stats.update(checked=0, incomplete=True, deferred=len(high))
+        return low, [{"candidate": c, "reason": "一致性校验未完成，暂不启用"} for c in high], stats
     stats["checked"] = len(high)
     if not batch_ids:
         return candidates, [], stats
@@ -746,7 +816,7 @@ def gate_data_contradiction(candidates: list[dict], schema: dict | None,
 
 def run_gates(candidates: list[dict], schema: dict | None,
               ents: list, rels: list,
-              entity_index: dict | None = None) -> tuple[list[dict], dict]:
+              entity_index: dict | None = None, *, on_partition=None) -> tuple[list[dict], dict]:
     """六道闸流水线。返回 (幸存候选, 各闸统计)。
 
     ents/rels 支持 ORM 行或 _as_ent 归一形状（内部统一归一）。
@@ -778,7 +848,7 @@ def run_gates(candidates: list[dict], schema: dict | None,
     stats["shadow_shacl"] = {**shacl_stats, "rejected": len(rej3)}
     rejected = rejected + rej3
     survivors, rej4, owl_stats = gate_owlrl_consistency(survivors, schema,
-                                                        e_dicts, r_dicts, entity_index)
+                                                        e_dicts, r_dicts, entity_index, on_partition=on_partition)
     stats["owlrl"] = {**owl_stats, "rejected": len(rej4)}
     rejected = rejected + rej4
     stats["rejected_reasons"] = [r["reason"] for r in rejected][:20]

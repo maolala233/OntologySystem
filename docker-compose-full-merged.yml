@@ -32,6 +32,12 @@ services:
         condition: service_healthy
         required: true
     environment:
+      AXIOM_ISOLATED_WORKER: "1"
+      BUILD_MAX_ACTIVE: "${BUILD_MAX_ACTIVE:-1}"
+      BUILD_HOST_RESERVE_MB: "${BUILD_HOST_RESERVE_MB:-2048}"
+      BUILD_START_MB: "${BUILD_START_MB:-768}"
+      BUILD_QUEUE_TIMEOUT: "${BUILD_QUEUE_TIMEOUT:-3600}"
+      AXIOM_MAX_FACTS: "${AXIOM_MAX_FACTS:-16000}"
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       DOCLING_ARTIFACTS_PATH: /opt/docling-models
@@ -523,7 +529,9 @@ services:
         target: /var/lib/milvus
         bind:
           create_host_path: true
-  worker-extract:
+  worker-extract: &extract_worker
+    mem_limit: ${EXTRACT_MEMORY_LIMIT:-4g}
+    memswap_limit: ${EXTRACT_MEMORY_LIMIT:-4g}
     command:
       - celery
       - -A
@@ -532,7 +540,8 @@ services:
       - -Q
       - extract
       - -c
-      - "8"
+      - "${EXTRACT_CONCURRENCY:-2}"
+      - --max-tasks-per-child=1
       - -l
       - info
       - -n
@@ -546,6 +555,12 @@ services:
         condition: service_healthy
         required: true
     environment:
+      AXIOM_ISOLATED_WORKER: "1"
+      BUILD_MAX_ACTIVE: "${BUILD_MAX_ACTIVE:-1}"
+      BUILD_HOST_RESERVE_MB: "${BUILD_HOST_RESERVE_MB:-2048}"
+      BUILD_START_MB: "${BUILD_START_MB:-768}"
+      BUILD_QUEUE_TIMEOUT: "${BUILD_QUEUE_TIMEOUT:-3600}"
+      AXIOM_MAX_FACTS: "${AXIOM_MAX_FACTS:-16000}"
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       MINIO_ACCESS_KEY: minioadmin
@@ -583,6 +598,13 @@ services:
         read_only: true
         bind:
           create_host_path: true
+  worker-axioms:
+    <<: *extract_worker
+    container_name: ontology-worker-axioms
+    mem_limit: ${AXIOM_MEMORY_LIMIT:-2g}
+    memswap_limit: ${AXIOM_MEMORY_LIMIT:-2g}
+    command: celery -A app.tasks.celery_app worker -Q axioms -c 1 --max-tasks-per-child=1 -l info -n axioms@%h
+
   worker-graph:
     command:
       - celery

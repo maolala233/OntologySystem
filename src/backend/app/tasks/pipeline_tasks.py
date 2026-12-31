@@ -998,7 +998,38 @@ def _run_stage_task(task, stage_key: str, stages: list[dict], task_id: str,
                               cur.get("stats") or {})
     except Exception:  # noqa: BLE001 —— 快照推送失败不阻断阶段
         pass
-    res = task.apply(kwargs=kwargs, task_id=sub_id)
+    if stage_key == "axioms" and os.getenv("AXIOM_ISOLATED_WORKER") == "1":
+        # Separate queue only: the waiting pipeline must never occupy the
+        # worker slot needed by its child. Send IDs, never the graph.
+        import gc
+        from app.tasks.extract_tasks import is_cancelled, request_cancel
+        gc.collect()
+        try:
+            import ctypes
+            ctypes.CDLL(None).malloc_trim(0)
+        except (AttributeError, OSError):
+            pass
+        if is_cancelled(task_id):
+            raise _PipelineCancelled()
+        res = task.apply_async(kwargs=kwargs, task_id=sub_id, queue="axioms",
+                               expires=900, time_limit=7200, soft_time_limit=7140)
+        deadline = time.monotonic() + 8160
+        try:
+            while not res.ready():
+                if is_cancelled(task_id):
+                    raise _PipelineCancelled()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("独立公理校验超时")
+                time.sleep(1)
+        except Exception:
+            try:
+                request_cancel(sub_id)
+                res.revoke(terminate=False)
+            except Exception:
+                logger.warning("无法撤销独立公理任务 %s", sub_id, exc_info=True)
+            raise
+    else:
+        res = task.apply(kwargs=kwargs, task_id=sub_id)
     if res.failed():
         err = res.result
         msg = str(getattr(err, "message", None) or err)[:300]
@@ -1628,6 +1659,8 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
     task_id = self.request.id
     options = options or {}
     stages = _stages_reset()
+    from app.services.build_resources import BuildResources
+    resources = BuildResources(stages, None)
     _stage_index = {k: i for i, (k, _) in enumerate(STAGE_DEFS)}
 
     from app.tasks.extract_tasks import is_cancelled  # noqa: F811 —— _prog 的停止中判定也要用
@@ -1642,6 +1675,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 return
         except Exception:  # noqa: BLE001 —— Redis 抖动不能反过来打断进度上报
             pass
+        resources.sample()
         _sync_stage_times(stages, current=stage_key)
         base = _stage_index[stage_key]
         frac = (pct_in_stage if pct_in_stage is not None else (1.0 if status_change else 0.0))
@@ -1659,6 +1693,8 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
 
         if is_cancelled(task_id):
             raise _PipelineCancelled()
+        if resources.lost.is_set():
+            raise RuntimeError("构建资源租约已失效，已停止后续处理")
 
     restart = bool(options.get("restart"))
     depth = str(options.get("depth") or DEFAULT_DEPTH)
@@ -1783,7 +1819,24 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
             db.expire_all()
 
         try:
-            proj = db.query(Project).filter(Project.id == project_id).first()
+            from sqlalchemy.orm import defer
+            resources.client = _redis()
+            waiting_since = time.monotonic()
+            while True:
+                _cancel_check()
+                if resources.admit():
+                    break
+                if time.monotonic() - waiting_since > int(os.getenv("BUILD_QUEUE_TIMEOUT", "3600")):
+                    raise TimeoutError("构建资源等待超时，未执行本轮构建")
+                set_task_progress(task_id, "queued", 0, "正在等待可用构建资源，资源释放后自动开始",
+                                  {"project_id": project_id, "pipeline": True, "stages": stages},
+                                  queue="extract", status="queued")
+                for _ in range(5):
+                    time.sleep(1)
+                    _cancel_check()
+            resources.start()
+            summary["resource_wait_seconds"] = round(time.monotonic() - waiting_since, 2)
+            proj = db.query(Project).options(defer(Project.graph_data)).filter(Project.id == project_id).first()
             if proj is None:
                 if _prof is not None:
                     _prof.status = "failed"
@@ -2267,9 +2320,12 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 _fresh_read()
                 st = _stage(stages, "schema")
                 profile_stage_begin("schema", "提炼概念")
-                proj = db.query(Project).filter(Project.id == project_id).first()
-                gd = proj.graph_data if isinstance(proj.graph_data, dict) else {}
-                schema = gd.get("schema") if isinstance(gd.get("schema"), dict) else {}
+                proj = db.query(Project).options(defer(Project.graph_data)).filter(Project.id == project_id).first()
+                schema, prior_health = db.query(
+                    Project.graph_data["schema"], Project.graph_data["raw_extraction"]["health"]
+                ).filter(Project.id == project_id).one()
+                schema = schema if isinstance(schema, dict) else {}
+                prior_health = prior_health if isinstance(prior_health, dict) else {}
                 # R28 三态：锁定 / 增量演化 / 全量抽取
                 from datetime import datetime as _dt
 
@@ -2292,7 +2348,6 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                 ]
                 deleted_doc_ids = sorted(prev_sources - active_doc_ids)
                 has_schema = bool(schema.get("classes"))
-                prior_health = (gd.get("raw_extraction") or {}).get("health") or {}
                 if (prior_health.get("schema") or {}).get("failed_chunks"):
                     restart = True
                 # 删除后补传不能只做增量合并，否则被删除的概念仍会保留。
@@ -2380,7 +2435,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     )
 
                     _merged, _diff = _merge_schema(schema, {}, active_doc_ids=active_doc_ids)
-                    _gd = dict(gd)
+                    _gd = dict(proj.graph_data or {})
                     _gd["schema"] = _merged
                     proj.graph_data = _gd
                     from sqlalchemy.orm.attributes import flag_modified as _flag
@@ -2451,6 +2506,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     profile_stage_end("schema", status="done",
                                       detail=st.get("detail") or "完成")
 
+                # Release the old snapshot before materialising a second instance graph.
+                gd = _gd = None
+                _fresh_read()
                 # ── 阶段 3：实例抽取 ──
                 _cancel_check()
                 st = _stage(stages, "instances")
@@ -2739,6 +2797,8 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     axiom_res = _run_stage_task(tasks["axioms"], "axioms", stages, task_id,
                                                 project_id=project_id, channel="all")
                     _check_stage_result(axiom_res, "axioms")
+                    if axiom_res.get("worker_peak_mb"):
+                        st["worker_peak_mb"] = axiom_res["worker_peak_mb"]
                     summary["reconfirmed_axiom_ids"] = axiom_res.get("reconfirmed_axiom_ids") or []
                     owl = ((axiom_res.get("llm") or {}).get("gates") or {}).get("owlrl") or {}
                     shadow = ((axiom_res.get("llm") or {}).get("gates") or {}).get("shadow_shacl") or {}
@@ -2748,7 +2808,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                         owl = {**owl, "closures": 0, "cache_hits": 1, "seconds": 0}
                     if owl:
                         st["owl_check"] = {k: owl[k] for k in (
-                            "checked", "closures", "cache_hits", "seconds", "incomplete", "skipped", "rejected"
+                            "checked", "closures", "cache_hits", "seconds", "incomplete", "skipped", "rejected", "scope", "deferred", "batches", "batch_limit"
                         ) if k in owl}
                     if (axiom_res.get("llm") or {}).get("skipped") or axiom_res.get("skipped"):
                         st["status"] = "skipped"
@@ -2778,9 +2838,8 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     try:
                         from app.infrastructure.database import Project as _P
 
-                        _dr_n = int((((db.query(_P).filter(_P.id == project_id).first()
-                                       .graph_data or {}).get("schema") or {})
-                                     .get("data_rules")) or 0)
+                        rules = db.query(_P.graph_data["schema"]["data_rules"]).filter(_P.id == project_id).scalar()
+                        _dr_n = len(rules) if isinstance(rules, list) else int(rules or 0)
                         if _dr_n:
                             st["detail"] += f"；数据规则校验：列级 {_dr_n} 条（明细见「映射与规则」）"
                     except Exception:  # noqa: BLE001 —— 仅展示增强
@@ -2791,6 +2850,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                     raise  # 取消传导：不得当作阶段失败吞掉
                 except Exception as e:  # noqa: BLE001 —— 公理扫描失败不阻碍自动裁决其余项
                     st["status"] = "failed"
+                    st["owl_check"] = {"incomplete": True, "skipped": "scan_failed"}
                     st["detail"] = f"公理扫描失败（不影响其余结果）: {str(e)[:120]}"
                     _prog("axioms", st["detail"],
                           _silent_overall("axioms", "scan", 100) / 100)
@@ -3575,6 +3635,7 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                **_prof_extra()})
             except Exception:  # noqa: BLE001 —— 收尾补写失败不影响进程退出
                 pass
+            resources.close()
             if db is not None:
                 db.close()
             release_pipeline_lock(project_id)  # celery 模式的锁清理（inline 在线程 finally 兜底）
@@ -3629,6 +3690,9 @@ def run_pipeline(self, project_id: int, trigger_user_id: Optional[int] = None,
                                     **_prof_extra()})
         return {"status": "failed", "reason": reason}
     finally:
+        summary["peak_rss_mb"] = resources.peak
+        summary["stage_resources"] = {st["key"]: {k: st[k] for k in
+            ("peak_rss_mb", "worker_peak_mb", "duration_seconds") if k in st} for st in stages}
         # 剖析收尾：无论成功/失败/取消都落一个完整的本地 JSON（含未闭合阶段）
         try:
             # 兜底：BaseException（KeyboardInterrupt/SystemExit 等）或异常退出没走
@@ -3753,8 +3817,8 @@ def dispatch_pipeline_run(project_id: int, trigger_user_id: Optional[int] = None
     # 预写「已入队」进度：锁存在即进度可查，幂等判定不依赖 worker 已开工
     set_task_progress(task_id, "queued", 0, "管线已入队",
                       {"project_id": project_id, "pipeline": True,
-                       "stages": _stages_reset()},
-                      queue="extract")
+                       "stages": _stages_reset(), "broker_pending": True},
+                      queue="extract", status="queued")
 
     # 登记入队时刻：run_pipeline 一开始据此算「排队/派发等待」（只用于剖析，
     # 不参与幂等/定时判定；下划线键不对外暴露）
@@ -3764,7 +3828,7 @@ def dispatch_pipeline_run(project_id: int, trigger_user_id: Optional[int] = None
               "options": options}
     if _worker_alive():
         try:
-            run_pipeline.apply_async(kwargs=kwargs, task_id=task_id)
+            run_pipeline.apply_async(kwargs=kwargs, task_id=task_id, expires=int(os.getenv("BUILD_QUEUE_TIMEOUT", "3600")))
             return {"mode": "celery", "task_id": task_id, "already_running": False}
         except Exception as e:  # noqa: BLE001 —— 派发失败降级进程内（锁继续沿用）
             logger.warning(f"[pipeline dispatch] Celery 派发失败，降级进程内执行: {e}")
@@ -4175,6 +4239,8 @@ def _progress_alive(prog: Optional[dict],
         return True
     if prog.get("status") in ("completed", "failed", "cancelled"):
         return False
+    if prog.get("status") == "queued" and (prog.get("stats") or {}).get("broker_pending"):
+        stale_seconds = max(stale_seconds, int(os.getenv("BUILD_QUEUE_TIMEOUT", "3600")))
     return int(time.time()) - int(prog.get("updated_at") or 0) <= stale_seconds
 
 

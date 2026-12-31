@@ -80,6 +80,7 @@ function App() {
                         <Route path="asset-center/:projectId" element={<RequireModule module="asset_center"><AssetDetailPage /></RequireModule>} />
                         {/* M5 R8 本体问答独立页面（对话分组 + 模型选择） */}
                         <Route path="qa" element={<RequireModule module="qa"><QaPage /></RequireModule>} />
+                        <Route path="tools/ops-qa" element={<RequireModule module="qa"><QaPage key="ops" ops /></RequireModule>} />
                         {/* R8 工具层：报告/PPT 生成 + MCP 服务控制台。
                             报告与 PPT 复用同一个 ReportsPage：显式 key 强制换页重挂载，
                             否则两个路由会复用组件实例——在报告页生成的主题建议、主题、结果、

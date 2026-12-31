@@ -112,3 +112,8 @@ data_ontology_store/
 
 # 本地生成的验收夹具与截图（可用 scripts/reasoning_v2_fixtures.py 重建，不入库）
 /tests/
+
+!src/backend/tests/test_build_resources.py
+!src/backend/tests/test_axiom_memory.py
+!src/backend/tests/test_cq_stability.py
+!src/backend/tests/test_lateral_topology.py

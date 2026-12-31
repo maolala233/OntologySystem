@@ -133,16 +133,17 @@ def run_axiom_suggestions(db: Session, project_id: int,
     _prog = progress_cb or (lambda pct, msg, extra=None: None)
     _cancelled = is_cancelled_fn or (lambda: False)
 
-    ents = db.query(Entity).filter(
+    ents = db.query(Entity.id, Entity.uri, Entity.label, Entity.class_label,
+                    Entity.props, Entity.confidence, Entity.status).filter(
         Entity.project_id == project_id,
         Entity.is_class_node.is_(False),
         Entity.status.in_(("approved", "auto")),
     ).all()
     active_ids = {e.id for e in ents}
-    rels = [r for r in db.query(Relation.subject_id, Relation.predicate, Relation.object_id).filter(
+    rels = (r for r in db.query(Relation.subject_id, Relation.predicate, Relation.object_id).filter(
         Relation.project_id == project_id, Relation.is_class_edge.is_(False),
-        Relation.status.in_(("approved", "auto"))).order_by(Relation.id)
-        if r.subject_id in active_ids and r.object_id in active_ids]
+        Relation.status.in_(("approved", "auto"))).order_by(Relation.id).yield_per(2048)
+        if r.subject_id in active_ids and r.object_id in active_ids)
     metadata = db.query(Project.graph_data["schema"], Project.graph_data["axiom_scan_cache"]).filter(
         Project.id == project_id).first()
     if metadata is None:
@@ -158,17 +159,17 @@ def run_axiom_suggestions(db: Session, project_id: int,
     for ent in sorted(ents, key=lambda e: e.id):
         digest.update(json.dumps([ent.id, ent.class_label, ent.label, ent.props], sort_keys=True,
                                  default=str, ensure_ascii=False).encode())
-    for rel in rels:
-        digest.update(json.dumps([rel.subject_id, rel.predicate, rel.object_id]).encode())
+    for rel in rel_dicts:
+        digest.update(json.dumps([rel["subject_id"], rel["predicate"], rel["object_id"]]).encode())
     cache_key = hashlib.sha256(json.dumps({
-        "policy": 5, "facts_digest": digest.hexdigest(), "schema": schema,
+        "policy": 6, "facts_digest": digest.hexdigest(), "schema": schema,
         "channel": channel,
         "classes": sorted(str(c.get("label")) for c in (schema or {}).get("classes") or []
                           if isinstance(c, dict)),
         "relations": sorted(str(o.get("label")) for o in
                             (schema or {}).get("object_properties") or []
                             if isinstance(o, dict)),
-        "entities": len(ents), "facts": len(rels),
+        "entities": len(ents), "facts": len(rel_dicts),
         "doc_rules": len((schema or {}).get("business_rules") or []),
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     if _cache.get("fingerprint") == cache_key and isinstance(_cache.get("result"), dict):
@@ -184,6 +185,7 @@ def run_axiom_suggestions(db: Session, project_id: int,
 
     ent_dicts = [_as_ent(e) for e in ents]
 
+    del index, active_ids
     stat_candidates: list[dict] = []
     if channel in ("statistical", "all"):
         _prog(20, "统计通道推断中…")
@@ -202,18 +204,10 @@ def run_axiom_suggestions(db: Session, project_id: int,
                     "cancelled": True}
         _llm_t0 = time.monotonic()
         _llm_stop = threading.Event()
-        checking = threading.Event()
-
-        def start_checks():
-            checking.set()
-            _prog(55, "正在对照本体结构和全图事实校验候选公理…")
 
         def _llm_ticker() -> None:
             while not _llm_stop.wait(10):
                 elapsed = int(time.monotonic() - _llm_t0)
-                if checking.is_set():
-                    _prog(55, f"正在校验候选公理与全图事实，生成及校验已用 {elapsed} 秒")
-                    continue
                 _prog(35, f"统计通道完成 {len(stat_candidates)} 条候选；"
                           f"AI 通道生成中… 已 {elapsed} 秒")
 
@@ -224,12 +218,12 @@ def run_axiom_suggestions(db: Session, project_id: int,
             _llm_thread.start()
         try:
             llm_candidates, llm_stats = _llm_candidates(db, project_id, schema,
-                                                        ent_dicts, rel_dicts, llm, on_check=start_checks)
+                                                        ent_dicts, rel_dicts, llm)
         finally:
             _llm_stop.set()
             if _llm_thread is not None:
                 _llm_thread.join(timeout=1)
-        _prog(70, f"AI 通道返回 {len(llm_candidates)} 条候选；合并与机检守门中…",
+        _prog(50, f"AI 通道返回 {len(llm_candidates)} 条候选；合并与机检守门中…",
               {"candidates": len(stat_candidates) + len(llm_candidates)})
         if _cancelled():
             return {"candidates": 0, "review_created": 0, "deduped": 0,
@@ -237,8 +231,21 @@ def run_axiom_suggestions(db: Session, project_id: int,
 
     # O4-B20 双通道合并（channel=statistical 时 llm 为空表，合并退化为透传）
     candidates, merged_both = _merge_dual_channel(stat_candidates, llm_candidates)
-    from app.adapters.axiom_gates import gate_declared_conflicts
-    candidates, rejected = gate_declared_conflicts(candidates, schema)
+    # Run once after merging so statistical candidates cannot reintroduce
+    # an axiom rejected by the model channel's consistency check.
+    from app.adapters.axiom_gates import run_gates
+    _prog(55, "正在对照全量事实校验合并后的候选公理…")
+    def partition_progress(number):
+        if _cancelled():
+            raise InterruptedError("用户已取消公理校验")
+        _prog(60, f"正在分批校验全量事实，已开始第 {number} 批")
+
+    candidates, gates = run_gates(candidates, schema, ent_dicts, rel_dicts,
+                                  on_partition=partition_progress)
+    llm_stats = {**(llm_stats or {}), "gates": gates}
+    llm_stats["rejected_reasons"] = (gates.get("rejected_reasons") or []) + (llm_stats.get("rejected_reasons") or [])
+    if _cancelled():
+        return {"candidates": 0, "review_created": 0, "cancelled": True}
     candidates = _drop_transitive_feature_conflicts(candidates, schema)
 
     # 文档证据锚定：候选涉及的类/关系名回到文档切片找原文共现语句，
@@ -289,10 +296,10 @@ def run_axiom_suggestions(db: Session, project_id: int,
     db.commit()
     result = {"candidates": len(candidates), "review_created": created, "reconfirmed_axiom_ids": reconfirmed,
               "deduped": deduped, "merged_both": merged_both,
-              "upgraded_pending": upgraded, "schema_rejections": [r["reason"] for r in rejected[:20]],
+              "upgraded_pending": upgraded, "schema_rejections": gates.get("rejected_reasons", []),
               "doc_evidence_attached": doc_evidence_attached,
               "entities_scanned": len(ents),
-              "relations_scanned": len(rels)}
+              "relations_scanned": len(rel_dicts)}
     if llm_stats is not None:
         result["llm"] = llm_stats
     # 缓存结果（raw UPDATE，避免 trigger graph_rows 全量重建）
@@ -313,7 +320,7 @@ def run_axiom_suggestions(db: Session, project_id: int,
 
 def _llm_candidates(db: Session, project_id: int, schema: dict | None,
                     ents: list, rel_dicts: list[dict],
-                    llm: Optional[Any], on_check=None) -> tuple[list[dict], dict]:
+                    llm: Optional[Any]) -> tuple[list[dict], dict]:
     """LLM 通道：素材组装 → call_llm(json_schema) → 解析为统一结构候选。"""
     from app.adapters.axiom_llm import (
         AXIOM_OUTPUT_JSON_SCHEMA,
@@ -371,20 +378,8 @@ def _llm_candidates(db: Session, project_id: int, schema: dict | None,
         except Exception:
             pass
 
-    # O4-B19 机检守门：存在性 → 已声明冲突 → 影子 SHACL → 高风险 owlrl
-    from app.adapters.axiom_gates import run_gates
-
-    started = time.monotonic()
-    if on_check:
-        on_check()
-    candidates, gate_stats = run_gates(candidates, schema, ents, rel_dicts)
-    import logging
-    logging.getLogger(__name__).info("axiom gates project=%s proposal_cached=%s elapsed=%.1fs passed=%s",
-                                     project_id, cached, time.monotonic()-started, len(candidates))
     return candidates, {"parsed": len(candidates), "parse_rejected": len(rejected),
-                        "gates": gate_stats,
-                        "rejected_reasons": (gate_stats.get("rejected_reasons") or [])
-                        + rejected[:5]}
+                        "rejected_reasons": rejected[:5]}
 
 
 def _attach_doc_evidence(db: Session, project_id: int, candidates: list[dict]) -> int:

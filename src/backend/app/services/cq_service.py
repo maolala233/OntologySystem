@@ -221,6 +221,8 @@ def _judge_cq_answers(llm, cqs: list, evidence: dict[int, str]) -> dict[int, dic
             resp = llm.call_llm(system_prompt=_CQ_JUDGE_SYSTEM, user_prompt=prompt,
                                 max_retries=1, timeout=budget)
             data = resp if isinstance(resp, dict) else _coerce_json(resp)
+            if isinstance(data, dict) and "answerable" not in data and isinstance(data.get("content"), str):
+                data = _coerce_json(data["content"])
             if not isinstance(data, dict) or "answerable" not in data:
                 remaining = deadline - time.monotonic()
                 if remaining < 1:
@@ -451,14 +453,16 @@ def cq_eval_fingerprint(db: Session, project_id: int) -> str:
 
     schema = db.query(Project.graph_data["schema"]).filter_by(id=project_id).scalar() or {}
     cqs = list_cqs(db, project_id, enabled_only=True)
+    judge = _build_cq_llm(db, project_id)
     data = {
+        "provider": [getattr(judge, k, None) for k in ("model", "base_url", "think_mode")],
         "entities": tuple(db.query(func.count(Entity.id), func.max(Entity.id),
                                    func.max(Entity.updated_at)).filter_by(project_id=project_id).one()),
         "relations": tuple(db.query(func.count(Relation.id), func.max(Relation.id))
                            .filter_by(project_id=project_id).one()),
         "schema": schema,
         "cqs": [[c.id, c.question, c.answer_criteria, c.sparql] for c in cqs],
-        "judge": "cq_source_scope_v19",
+        "judge": "cq_source_scope_v20",
         "documents":tuple(db.query(func.count(DocumentChunk.id),func.max(DocumentChunk.id))
                           .join(UploadedDocument,DocumentChunk.document_id==UploadedDocument.id)
                           .filter(UploadedDocument.project_id==project_id,UploadedDocument.deleted_at.is_(None)).one()),
@@ -548,6 +552,40 @@ def _row_evidence(question, rows, total):
         budget -= len(line)+1
     return {"_evidence": "\n".join(lines), "rows_shown":len(lines),
             "list_incomplete": exhaustive and len(lines)<total}
+
+
+def _stable_judge(db, project_id, trigger, llm, questions, evidence, rows):
+    """Reuse only identical model inputs. Always run post-judgment scope checks."""
+    if trigger != "auto_post_extract" or not getattr(llm, "model", None):
+        return _judge_cq_answers(llm, questions, evidence)
+    last = (db.query(CqEvaluation.results).filter_by(project_id=project_id, trigger=trigger)
+            .order_by(CqEvaluation.id.desc()).limit(1).scalar() or [])
+    saved = {r["judge_key"]: r["judge_value"] for r in last
+             if r.get("judged") and r.get("judge_key") and isinstance(r.get("judge_value"), dict)}
+    grouped = {}
+    for q in questions:
+        payload = [1, llm.model, getattr(llm, "base_url", ""), getattr(llm, "think_mode", None),
+                   _CQ_JUDGE_SYSTEM, LABELS[kind(q.question, q.answer_criteria)],
+                   q.question, q.answer_criteria, evidence[int(q.id)][:CQ_JUDGE_EVIDENCE_CHARS]]
+        key = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
+        grouped.setdefault(key, []).append(q)
+    fresh = _judge_cq_answers(llm, [qs[0] for k, qs in grouped.items() if k not in saved], evidence)
+    result = {}
+    indexed = {int(r["cq_id"]): r for r in rows}
+    for key, qs in grouped.items():
+        value = saved.get(key, fresh.get(int(qs[0].id)))
+        if not value:
+            continue
+        for q in qs:
+            cid = int(q.id)
+            result[cid] = value
+            if isinstance(value.get("answerable"), bool) and not value.get("unjudged"):
+                keep = {k: value[k] for k in ("answerable", "coverage", "answer", "missing",
+                        "missing_quote", "scope_quote", "set_complete", "example_quote",
+                        "premise", "rule", "reasoning", "conditions_checked") if k in value}
+                if len(json.dumps(keep, ensure_ascii=False)) <= 5000:
+                    indexed[cid].update(judge_key=key, judge_value=keep, judge_reused=key in saved)
+    return result
 
 
 def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
@@ -727,9 +765,9 @@ def evaluate_cqs(db: Session, project_id: int, trigger: str = "manual",
                 r["attribute_sample"] = True
         _llm = _build_cq_llm(db, project_id)
         pending_ids = {int(r["cq_id"]) for r in pending}
-        _verdicts = _judge_cq_answers(
-            _llm, [c for c in cqs if int(c.id) in pending_ids],
-            {int(r["cq_id"]): str(r.get("_evidence") or "") for r in pending})
+        _verdicts = _stable_judge(
+            db, project_id, trigger, _llm, [c for c in cqs if int(c.id) in pending_ids],
+            {int(r["cq_id"]): str(r.get("_evidence") or "") for r in pending}, pending)
         _by_id = {int(c.id): c for c in cqs}
         for r in pending:
             v = _verdicts.get(int(r["cq_id"]))

@@ -28,7 +28,8 @@ _STEP_FIELDS = ("key", "label", "state", "percent", "detail_available")
 _TERMINAL = ("completed", "failed", "cancelled")
 # 每阶段只留时间线需要的字段（前端按 key/label/status 渲染、按耗时汇总）
 _STAGE_FIELDS = ("key", "label", "status", "detail", "started_at", "finished_at",
-                 "duration_seconds", "identity_summary", "same_type_predicates")
+                 "duration_seconds", "identity_summary", "same_type_predicates",
+                 "peak_rss_mb", "worker_peak_mb", "owl_check")
 
 
 def _clip(value: Any, limit: int = MAX_MESSAGE) -> str:

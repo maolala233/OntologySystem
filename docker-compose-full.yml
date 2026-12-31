@@ -9,7 +9,7 @@
 #
 # ★ 与 docker-compose.app.yml 的差异：
 #   1. 去掉了全部 profiles（app/workers/monitor）—— 本文件就是"全都要"，
-#      一条命令把中间件、Web、四个队列 worker、beat、前端全部拉起。
+#      一条命令把中间件、Web、各队列 worker、beat、前端全部拉起。
 #   2. 端口沿用 middleware 文件默认值（3309/6379，旧栈容器已停、端口空闲，
 #      新栈复用 ./volumes/mysql 同一份数据，开发库连接串不变）；
 #      backend 宿主端口 3002（避开可能的本地 dev uvicorn 3001）。
@@ -27,10 +27,32 @@
 #   （与开发环境一致，保证 DB 里已加密的模型 api_key 可以解密）。
 # ==============================================================================
 
-include:
-  - docker-compose-middleware.yml
-
+# middleware 文件也含应用服务，仅继承中间件，避免重复声明 worker。
 services:
+  etcd:
+    extends: {file: docker-compose-middleware.yml, service: etcd}
+  minio:
+    extends: {file: docker-compose-middleware.yml, service: minio}
+  standalone:
+    extends: {file: docker-compose-middleware.yml, service: standalone}
+  neo4j:
+    extends: {file: docker-compose-middleware.yml, service: neo4j}
+  mysql:
+    extends: {file: docker-compose-middleware.yml, service: mysql}
+  redis:
+    extends: {file: docker-compose-middleware.yml, service: redis}
+  minio-business:
+    extends: {file: docker-compose-middleware.yml, service: minio-business}
+  minio-init:
+    extends: {file: docker-compose-middleware.yml, service: minio-init}
+  oxigraph:
+    extends: {file: docker-compose-middleware.yml, service: oxigraph}
+  elasticsearch:
+    extends: {file: docker-compose-middleware.yml, service: elasticsearch}
+  kibana:
+    extends: {file: docker-compose-middleware.yml, service: kibana}
+  adminer:
+    extends: {file: docker-compose-middleware.yml, service: adminer}
   # ==========================================================================
   # Web 后端（uvicorn，多 worker 数见 UVICORN_WORKERS）
   # ==========================================================================
@@ -40,6 +62,12 @@ services:
     ports:
       - "3002:3001"
     environment:
+      AXIOM_ISOLATED_WORKER: "1"
+      BUILD_MAX_ACTIVE: "${BUILD_MAX_ACTIVE:-1}"
+      BUILD_HOST_RESERVE_MB: "${BUILD_HOST_RESERVE_MB:-2048}"
+      BUILD_START_MB: "${BUILD_START_MB:-768}"
+      BUILD_QUEUE_TIMEOUT: "${BUILD_QUEUE_TIMEOUT:-3600}"
+      AXIOM_MAX_FACTS: "${AXIOM_MAX_FACTS:-16000}"
       TZ: Asia/Shanghai
       # ---- 图库 ----
       NEO4J_URI: bolt://neo4j:7687
@@ -152,12 +180,20 @@ services:
       minio-business:
         condition: service_healthy
 
-  worker-extract:
+  worker-extract: &extract_worker
+    mem_limit: ${EXTRACT_MEMORY_LIMIT:-4g}
+    memswap_limit: ${EXTRACT_MEMORY_LIMIT:-4g}
     image: ontology-backend:latest
     container_name: ontology-worker-extract
     restart: always
-    command: celery -A app.tasks.celery_app worker -Q extract -c 8 -l info -n extract@%h
+    command: celery -A app.tasks.celery_app worker -Q extract -c ${EXTRACT_CONCURRENCY:-2} --max-tasks-per-child=1 -l info -n extract@%h
     environment:
+      AXIOM_ISOLATED_WORKER: "1"
+      BUILD_MAX_ACTIVE: "${BUILD_MAX_ACTIVE:-1}"
+      BUILD_HOST_RESERVE_MB: "${BUILD_HOST_RESERVE_MB:-2048}"
+      BUILD_START_MB: "${BUILD_START_MB:-768}"
+      BUILD_QUEUE_TIMEOUT: "${BUILD_QUEUE_TIMEOUT:-3600}"
+      AXIOM_MAX_FACTS: "${AXIOM_MAX_FACTS:-16000}"
       TZ: Asia/Shanghai
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
@@ -182,6 +218,13 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+  worker-axioms:
+    <<: *extract_worker
+    container_name: ontology-worker-axioms
+    mem_limit: ${AXIOM_MEMORY_LIMIT:-2g}
+    memswap_limit: ${AXIOM_MEMORY_LIMIT:-2g}
+    command: celery -A app.tasks.celery_app worker -Q axioms -c 1 --max-tasks-per-child=1 -l info -n axioms@%h
 
   worker-graph:
     image: ontology-backend:latest

@@ -20,7 +20,7 @@ from app.core.exceptions import APIError, NotFoundError
 from app.infrastructure.database import Project, ReviewItem, User
 from app.tasks.pipeline_tasks import (
     PIPELINE_STALE_MESSAGE,
-    PIPELINE_STALE_SECONDS,
+    _progress_alive,
     build_stage_subs,
     build_sub_steps,
     cancel_scheduled_pipeline,
@@ -189,7 +189,7 @@ def pipeline_status_endpoint(
             prog = None
             tid = None
     if prog is not None and prog.get("status") in ("running", "queued") \
-            and int(time.time()) - int(prog.get("updated_at") or 0) > PIPELINE_STALE_SECONDS:
+            and not _progress_alive(prog):
         # 仅当死任务正是锁持有者时才清锁（显式查询更老任务不动当前运行）
         if pipeline_running_task_id(project_id) == tid:
             # 心跳已超时也可能只是 LLM 长调用阻塞了心跳线程，任务本身还在跑：
@@ -220,7 +220,7 @@ def pipeline_status_endpoint(
                 if force_finish_cancel_timeout(project_id, last_tid, last_prog):
                     last_prog = get_task_progress(last_tid)
             stale_running = last_prog is not None and last_prog.get("status") in ("running", "queued") \
-                and int(time.time()) - int(last_prog.get("updated_at") or 0) > PIPELINE_STALE_SECONDS
+                and not _progress_alive(last_prog)
             if last_prog is not None and not stale_running:
                 tid, prog = last_tid, last_prog
     if prog is None:

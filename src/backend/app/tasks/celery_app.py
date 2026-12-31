@@ -34,6 +34,7 @@ celery_app.conf.update(
     task_queues=(
         Queue("parse"),
         Queue("extract"),
+        Queue("axioms"),
         Queue("graph"),
         Queue("rdf"),
         Queue("data_semantic"),
